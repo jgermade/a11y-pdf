@@ -5,20 +5,25 @@
 //!
 //! Scope (see `ROADMAP/2026-11-30/checker-scope.md`): file structure, catalog and
 //! metadata, pages, the logical structure tree, and marked content with Unicode text
-//! (via `hayro-interpret`); fonts follow.
+//! (via `hayro-interpret`), and the fonts used for text with their glyph-level usage.
 
 pub mod content;
 mod diagnostic;
 mod document;
+pub mod fonts;
 mod lexer;
 mod objref;
 pub mod structure;
 pub mod syntax;
 pub mod text;
 
-pub use content::{ContentStats, ContentStream, MarkedContent, PageContent};
+pub use content::{ContentAnalysis, ContentStats, ContentStream, MarkedContent, PageContent};
 pub use diagnostic::{Diagnostic, DiagnosticCode};
 pub use document::{Catalog, Document, Encryption, LoadError, LoadErrorKind, PageInfo};
+pub use fonts::{
+    CidFontInfo, CidSystemInfo, CidToGidMap, EmbeddedProgram, FontEncoding, FontFileKey, FontInfo,
+    FontKey, FontUsage,
+};
 pub use hayro_syntax;
 pub use objref::{ObjRef, Severity};
 pub use structure::{ElemId, ParentTreeValue, RoleResolution, StructElem, StructKid, StructTree};

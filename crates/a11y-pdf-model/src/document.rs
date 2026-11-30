@@ -5,7 +5,7 @@ use std::sync::Arc;
 use hayro_syntax::object::{Array, Dict, Name, Stream, String as PdfString};
 use hayro_syntax::{DecryptionError, LoadPdfError, Pdf, PdfData};
 
-use crate::content::{self, PageContent};
+use crate::content::{self, ContentAnalysis, Fonts, PageContent};
 use crate::objref::ObjRef;
 use crate::structure::StructTree;
 use crate::syntax::{self, SyntaxReport};
@@ -238,13 +238,25 @@ impl Document {
 
     /// Marked content and text of every page.
     pub fn page_contents(&self) -> Vec<PageContent> {
+        self.analyze_content().pages
+    }
+
+    /// Interprets the content of every page once: classified content per page, and the
+    /// fonts used to show text with their glyph-level usage.
+    pub fn analyze_content(&self) -> ContentAnalysis {
         let cache = hayro_interpret::InterpreterCache::new();
-        self.pdf
+        let mut fonts = Fonts::default();
+        let pages = self
+            .pdf
             .pages()
             .iter()
             .enumerate()
-            .map(|(i, page)| content::read_page(page, i, &cache))
-            .collect()
+            .map(|(i, page)| content::read_page(page, i, &cache, &mut fonts))
+            .collect();
+        ContentAnalysis {
+            pages,
+            fonts: fonts.infos,
+        }
     }
 
     /// The logical structure tree, if the document has one.

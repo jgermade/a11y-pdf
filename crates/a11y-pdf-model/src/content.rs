@@ -3,15 +3,15 @@
 //! Content is classified as tagged (inside marked content with an MCID), artifact, or
 //! untagged, with its text decoded to Unicode by `hayro-interpret`.
 //!
-//! `hayro-interpret` does not report when it enters or leaves a form XObject, but MCIDs
-//! are scoped per content stream (`StructParents` of the page or of the form). An own walk
-//! over the operators records, in execution order, which stream every marked-content
-//! sequence belongs to; the interpreter's marked-content events are then matched against
-//! that list one by one.
+//! `hayro-interpret` does not report when it enters or leaves a form XObject, nor which
+//! font dictionary a glyph comes from. An own walk over the operators records, in
+//! execution order, the content stream of every marked-content sequence and the font and
+//! character codes of every text-showing operator. The interpreter's events are matched
+//! against those lists: marked content one by one, glyph runs by their character codes.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
-use hayro_interpret::font::GlyphRun;
+use hayro_interpret::font::{Glyph, GlyphRun};
 use hayro_interpret::hayro_cmap::BfString;
 use hayro_interpret::kurbo::{Affine, BezPath, Rect};
 use hayro_interpret::{
@@ -24,9 +24,12 @@ use hayro_syntax::object::{Dict, Name, Object};
 use hayro_syntax::page::{Page, Resources};
 
 use crate::diagnostic::{Diagnostic, DiagnosticCode as Code};
+use crate::fonts::{FontCodec, FontInfo, FontKey, read_font};
 use crate::objref::ObjRef;
 
 const MAX_FORM_DEPTH: usize = 32;
+/// How many text-showing operators ahead a glyph run may match (skipping hidden ones).
+const SHOW_LOOKAHEAD: usize = 64;
 
 /// The content stream a marked-content sequence belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -102,12 +105,75 @@ impl PageContent {
     }
 }
 
+/// Pages and fonts read from the content of a document.
+#[derive(Debug, Clone, Default)]
+pub struct ContentAnalysis {
+    /// Classified content per page.
+    pub pages: Vec<PageContent>,
+    /// Fonts used to show text, in order of first use.
+    pub fonts: Vec<FontInfo>,
+}
+
+impl ContentAnalysis {
+    /// Finds a font by key.
+    pub fn font(&self, key: &FontKey) -> Option<&FontInfo> {
+        self.fonts.iter().find(|f| &f.key == key)
+    }
+}
+
+/// Fonts seen so far, shared across pages.
+#[derive(Default)]
+pub(crate) struct Fonts {
+    pub(crate) infos: Vec<FontInfo>,
+    codecs: Vec<FontCodec>,
+    index: HashMap<FontKey, usize>,
+}
+
 /// A marked-content sequence as seen by the operator walk.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct WalkEvent {
+struct MarkEvent {
     stream: ContentStream,
     tag: String,
     mcid: Option<i64>,
+}
+
+/// A text-showing operator as seen by the operator walk.
+struct ShowEvent {
+    font: Option<usize>,
+    codes: Vec<u32>,
+    /// The shown strings, concatenated.
+    bytes: Vec<u8>,
+}
+
+impl ShowEvent {
+    /// Whether a glyph run with these codes comes from this operator. Besides the codes
+    /// computed by the walk, the raw bytes read one or two at a time are accepted, so that
+    /// runs still match when the interpreter splits codes differently (for example with an
+    /// invalid CMap).
+    fn matches(&self, codes: &[u32]) -> bool {
+        let one_byte = || {
+            codes.len() == self.bytes.len()
+                && codes
+                    .iter()
+                    .zip(&self.bytes)
+                    .all(|(&c, &b)| c == u32::from(b))
+        };
+        let two_bytes = || {
+            codes.len() * 2 == self.bytes.len()
+                && codes
+                    .iter()
+                    .zip(self.bytes.chunks_exact(2))
+                    .all(|(&c, b)| c == u32::from(u16::from_be_bytes([b[0], b[1]])))
+        };
+        self.codes == codes || one_byte() || two_bytes()
+    }
+}
+
+/// The part of the graphics state the walk tracks.
+#[derive(Debug, Clone, Copy, Default)]
+struct TextState {
+    font: Option<usize>,
+    render_mode: i64,
 }
 
 fn mcid_of(properties: &Object<'_>, resources: &Resources<'_>) -> Option<i64> {
@@ -125,84 +191,184 @@ fn is_form(dict: &Dict<'_>) -> bool {
     dict.get::<Name<'_>>(b"Subtype").as_deref() == Some(b"Form".as_slice())
 }
 
-fn walk(
-    data: &[u8],
-    resources: &Resources<'_>,
-    stream: ContentStream,
-    visiting: &mut Vec<ObjRef>,
-    out: &mut Vec<WalkEvent>,
-) {
-    let mut ops = TypedIter::new(data);
-    while let Some(op) = ops.next() {
-        match op {
-            TypedInstruction::BeginMarkedContent(bmc) => out.push(WalkEvent {
-                stream,
-                tag: bmc.0.as_str().to_string(),
-                mcid: None,
-            }),
-            TypedInstruction::BeginMarkedContentWithProperties(bdc) => out.push(WalkEvent {
-                stream,
-                tag: bdc.0.as_str().to_string(),
-                mcid: mcid_of(bdc.1, resources),
-            }),
-            TypedInstruction::XObject(x) => {
-                let Some(form) = resources.get_x_object(x.0) else {
-                    continue;
-                };
-                let id = ObjRef::from(form.obj_id());
-                if !is_form(form.dict())
-                    || visiting.contains(&id)
-                    || visiting.len() >= MAX_FORM_DEPTH
-                {
-                    continue;
+struct Walker<'f> {
+    page: usize,
+    fonts: &'f mut Fonts,
+    marks: Vec<MarkEvent>,
+    shows: Vec<ShowEvent>,
+    visiting: Vec<ObjRef>,
+}
+
+impl Walker<'_> {
+    fn walk(
+        &mut self,
+        data: &[u8],
+        resources: &Resources<'_>,
+        stream: ContentStream,
+        mut state: TextState,
+    ) {
+        let mut saved = Vec::new();
+        let mut ops = TypedIter::new(data);
+        while let Some(op) = ops.next() {
+            match op {
+                TypedInstruction::SaveState(_) => saved.push(state),
+                TypedInstruction::RestoreState(_) => {
+                    if let Some(s) = saved.pop() {
+                        state = s;
+                    }
                 }
-                let Ok(form_data) = form.decoded() else {
-                    continue;
-                };
-                let form_resources = form
-                    .dict()
-                    .get::<Dict<'_>>(b"Resources")
-                    .map_or_else(|| resources.clone(), Resources::new);
-                visiting.push(id);
-                walk(
-                    &form_data,
-                    &form_resources,
-                    ContentStream::Form(id),
-                    visiting,
-                    out,
-                );
-                visiting.pop();
+                TypedInstruction::TextFont(tf) => state.font = self.font(resources, tf.0, stream),
+                TypedInstruction::TextRenderingMode(tr) => state.render_mode = tr.0.as_i64(),
+                TypedInstruction::ShowText(t) => self.show(state, &[t.0.as_bytes()]),
+                TypedInstruction::NextLineAndShowText(t) => self.show(state, &[t.0.as_bytes()]),
+                TypedInstruction::ShowTextWithParameters(t) => self.show(state, &[t.2.as_bytes()]),
+                TypedInstruction::ShowTexts(items) => {
+                    let strings: Vec<_> = items
+                        .0
+                        .iter::<Object<'_>>()
+                        .filter_map(|o| match o {
+                            Object::String(s) => Some(s),
+                            _ => None,
+                        })
+                        .collect();
+                    let parts: Vec<&[u8]> = strings.iter().map(|s| s.as_bytes()).collect();
+                    self.show(state, &parts);
+                }
+                TypedInstruction::BeginMarkedContent(bmc) => self.marks.push(MarkEvent {
+                    stream,
+                    tag: bmc.0.as_str().to_string(),
+                    mcid: None,
+                }),
+                TypedInstruction::BeginMarkedContentWithProperties(bdc) => {
+                    self.marks.push(MarkEvent {
+                        stream,
+                        tag: bdc.0.as_str().to_string(),
+                        mcid: mcid_of(bdc.1, resources),
+                    })
+                }
+                TypedInstruction::XObject(x) => {
+                    let Some(form) = resources.get_x_object(x.0) else {
+                        continue;
+                    };
+                    let id = ObjRef::from(form.obj_id());
+                    if !is_form(form.dict())
+                        || self.visiting.contains(&id)
+                        || self.visiting.len() >= MAX_FORM_DEPTH
+                    {
+                        continue;
+                    }
+                    let Ok(form_data) = form.decoded() else {
+                        continue;
+                    };
+                    let form_resources = form
+                        .dict()
+                        .get::<Dict<'_>>(b"Resources")
+                        .map_or_else(|| resources.clone(), Resources::new);
+                    self.visiting.push(id);
+                    self.walk(&form_data, &form_resources, ContentStream::Form(id), state);
+                    self.visiting.pop();
+                }
+                _ => {}
             }
-            _ => {}
         }
+    }
+
+    fn font(
+        &mut self,
+        resources: &Resources<'_>,
+        name: &Name<'_>,
+        stream: ContentStream,
+    ) -> Option<usize> {
+        let key = match resources.fonts.get_ref(name.as_ref()) {
+            Some(r) => FontKey::Obj(ObjRef::from(r)),
+            None => FontKey::Direct {
+                page: self.page,
+                stream,
+                name: name.as_str().to_string(),
+            },
+        };
+        if let Some(&i) = self.fonts.index.get(&key) {
+            return Some(i);
+        }
+        let dict = resources.fonts.get::<Dict<'_>>(name.as_ref())?;
+        let i = self.fonts.infos.len();
+        self.fonts
+            .infos
+            .push(read_font(&dict, key.clone(), name.as_str()));
+        self.fonts.codecs.push(FontCodec::new(&dict));
+        self.fonts.index.insert(key, i);
+        Some(i)
+    }
+
+    fn show(&mut self, state: TextState, parts: &[&[u8]]) {
+        let codes: Vec<u32> = parts
+            .iter()
+            .flat_map(|bytes| match state.font {
+                Some(i) => self.fonts.codecs[i].codes(bytes),
+                None => bytes.iter().map(|&b| u32::from(b)).collect(),
+            })
+            .collect();
+        if codes.is_empty() {
+            return;
+        }
+        if let Some(i) = state.font {
+            let usage = &mut self.fonts.infos[i].usage;
+            usage.pages.insert(self.page);
+            usage.codes += codes.len();
+            if state.render_mode == 3 {
+                usage.invisible_codes += codes.len();
+            }
+        }
+        self.shows.push(ShowEvent {
+            font: state.font,
+            codes,
+            bytes: parts.concat(),
+        });
     }
 }
 
-/// Reads and classifies the content of a page.
+/// Reads and classifies the content of a page, adding the fonts it uses to `fonts`.
 pub(crate) fn read_page<'a>(
     page: &Page<'a>,
     index: usize,
     cache: &InterpreterCache<'a>,
+    fonts: &mut Fonts,
 ) -> PageContent {
-    let mut events = Vec::new();
+    let mut walker = Walker {
+        page: index,
+        fonts,
+        marks: Vec::new(),
+        shows: Vec::new(),
+        visiting: Vec::new(),
+    };
     if let Some(data) = page.page_stream() {
-        walk(
+        walker.walk(
             data,
             page.resources(),
             ContentStream::Page,
-            &mut Vec::new(),
-            &mut events,
+            TextState::default(),
         );
     }
+    let Walker {
+        marks,
+        shows,
+        fonts,
+        ..
+    } = walker;
 
     let mut device = Classifier {
         content: PageContent {
             index,
             ..Default::default()
         },
-        events,
-        next_event: 0,
+        fonts,
+        marks,
+        next_mark: 0,
         aligned: true,
+        shows,
+        next_show: 0,
+        last_run: None,
+        unattributed_runs: 0,
         stack: Vec::new(),
         by_key: BTreeMap::new(),
     };
@@ -219,8 +385,17 @@ pub(crate) fn read_page<'a>(
         settings,
     );
     interpret_page(page, &mut ctx, &mut device);
-    if device.aligned && device.next_event != device.events.len() {
+    if device.aligned && device.next_mark != device.marks.len() {
         device.misaligned();
+    }
+    if device.unattributed_runs > 0 {
+        device.content.diagnostics.push(Diagnostic::new(
+            Code::FontUnresolved,
+            format!(
+                "page {}: {} glyph runs could not be attributed to a font dictionary",
+                index, device.unattributed_runs
+            ),
+        ));
     }
     device.content
 }
@@ -233,22 +408,43 @@ struct Open {
 }
 
 /// Where drawn content goes.
+#[derive(Clone, Copy)]
 enum Target {
     Marked(usize),
     Artifact,
     Untagged,
 }
 
-struct Classifier {
+fn stats_of(content: &mut PageContent, target: Target) -> &mut ContentStats {
+    match target {
+        Target::Marked(i) => &mut content.marked[i].stats,
+        Target::Artifact => &mut content.artifacts,
+        Target::Untagged => &mut content.untagged,
+    }
+}
+
+/// Signature of the last glyph run, to recognize the stroke half of fill-and-stroke text.
+struct LastRun {
+    codes: Vec<u32>,
+    transforms: Vec<[f64; 6]>,
+    fill: bool,
+}
+
+struct Classifier<'f> {
     content: PageContent,
-    events: Vec<WalkEvent>,
-    next_event: usize,
+    fonts: &'f mut Fonts,
+    marks: Vec<MarkEvent>,
+    next_mark: usize,
     aligned: bool,
+    shows: Vec<ShowEvent>,
+    next_show: usize,
+    last_run: Option<LastRun>,
+    unattributed_runs: usize,
     stack: Vec<Open>,
     by_key: BTreeMap<(ContentStream, i64), usize>,
 }
 
-impl Classifier {
+impl Classifier<'_> {
     fn misaligned(&mut self) {
         self.aligned = false;
         self.content.diagnostics.push(Diagnostic::new(
@@ -276,38 +472,86 @@ impl Classifier {
             .map_or(Target::Untagged, |&i| Target::Marked(i))
     }
 
-    fn stats(&mut self) -> &mut ContentStats {
-        match self.target() {
-            Target::Marked(i) => &mut self.content.marked[i].stats,
-            Target::Artifact => &mut self.content.artifacts,
-            Target::Untagged => &mut self.content.untagged,
-        }
+    /// Finds the text-showing operator that produced a run with these codes.
+    fn attribute(&mut self, codes: &[u32]) -> Option<Option<usize>> {
+        let end = (self.next_show + SHOW_LOOKAHEAD).min(self.shows.len());
+        let j = (self.next_show..end).find(|&j| self.shows[j].matches(codes))?;
+        self.next_show = j + 1;
+        Some(self.shows[j].font)
     }
 }
 
-impl<'a> Device<'a> for Classifier {
+impl<'a> Device<'a> for Classifier<'_> {
     fn draw_path(&mut self, _: &BezPath, _: DrawProps<'a>, _: &DrawMode) {
-        self.stats().paths += 1;
+        let target = self.target();
+        stats_of(&mut self.content, target).paths += 1;
     }
 
     fn push_clip_path(&mut self, _: &ClipPath) {}
 
     fn push_transparency_group(&mut self, _: f32, _: Option<SoftMask<'a>>, _: BlendMode) {}
 
-    fn draw_glyph_run(&mut self, run: &GlyphRun<'_, 'a>, _: DrawProps<'a>, _: &DrawMode) {
-        let stats = self.stats();
+    fn draw_glyph_run(&mut self, run: &GlyphRun<'_, 'a>, _: DrawProps<'a>, mode: &DrawMode) {
+        let codes: Vec<u32> = run.glyphs().iter().map(|g| g.char_code()).collect();
+        let transforms: Vec<[f64; 6]> = run
+            .glyphs()
+            .iter()
+            .map(|g| g.transform().as_coeffs())
+            .collect();
+        // Fill-and-stroke modes draw the same run twice; count it once.
+        if matches!(mode, DrawMode::Stroke(_))
+            && let Some(last) = &self.last_run
+            && last.fill
+            && last.codes == codes
+            && last.transforms == transforms
+        {
+            self.last_run = None;
+            return;
+        }
+        let font = match self.attribute(&codes) {
+            Some(font) => font,
+            None => {
+                self.unattributed_runs += 1;
+                None
+            }
+        };
+        self.last_run = Some(LastRun {
+            codes,
+            transforms,
+            fill: matches!(mode, DrawMode::Fill(_)),
+        });
+
+        let target = self.target();
+        let stats = stats_of(&mut self.content, target);
         for glyph in run.glyphs() {
             stats.glyphs += 1;
-            match glyph.as_unicode() {
-                Some(BfString::Char(c)) => stats.text.push(c),
-                Some(BfString::String(s)) => stats.text.push_str(&s),
+            let mut from_collection = false;
+            let unicode = match glyph.as_unicode() {
+                Some(BfString::Char(c)) => Some(c.to_string()),
+                Some(BfString::String(s)) => Some(s),
+                None => font
+                    .and_then(|i| self.fonts.codecs[i].collection_unicode(glyph.char_code()))
+                    .inspect(|_| from_collection = true),
+            };
+            match &unicode {
+                Some(s) => stats.text.push_str(s),
                 None => stats.unmapped_glyphs += 1,
+            }
+            if let Some(i) = font {
+                let usage = &mut self.fonts.infos[i].usage;
+                usage.glyphs += 1;
+                usage.unmapped_glyphs += usize::from(unicode.is_none());
+                usage.collection_mapped_glyphs += usize::from(from_collection);
+                usage.notdef_glyphs += usize::from(
+                    matches!(&**glyph, Glyph::Outline(o) if o.glyph_id().to_u32() == 0),
+                );
             }
         }
     }
 
     fn draw_image(&mut self, _: Image<'a, '_>, _: ImageDrawProps<'a>) {
-        self.stats().images += 1;
+        let target = self.target();
+        stats_of(&mut self.content, target).images += 1;
     }
 
     fn pop_clip(&mut self) {}
@@ -317,9 +561,9 @@ impl<'a> Device<'a> for Classifier {
     fn begin_marked_content(&mut self, tag: &[u8], properties: Option<&Dict<'_>>) {
         let tag = String::from_utf8_lossy(tag).into_owned();
         let mcid = properties.and_then(|p| p.get::<i64>(b"MCID"));
-        let stream = match self.events.get(self.next_event) {
+        let stream = match self.marks.get(self.next_mark) {
             Some(e) if self.aligned && e.tag == tag && e.mcid == mcid => {
-                self.next_event += 1;
+                self.next_mark += 1;
                 e.stream
             }
             _ => {

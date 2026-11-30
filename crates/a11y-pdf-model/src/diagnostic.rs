@@ -31,6 +31,8 @@ pub enum DiagnosticCode {
     ParentTreeInvalid,
     /// Marked content could not be attributed to its content streams.
     ContentStreamUnresolved,
+    /// Glyph runs could not be attributed to a font dictionary.
+    FontUnresolved,
     /// A safety limit (depth or size) was reached while reading.
     LimitReached,
 }
@@ -52,6 +54,7 @@ impl DiagnosticCode {
             Self::RoleMapCycle => "struct.rolemap-cycle",
             Self::ParentTreeInvalid => "struct.parent-tree-invalid",
             Self::ContentStreamUnresolved => "content.stream-unresolved",
+            Self::FontUnresolved => "content.font-unresolved",
             Self::LimitReached => "model.limit-reached",
         }
     }
@@ -62,7 +65,8 @@ impl DiagnosticCode {
             Self::HeaderOffset
             | Self::EofMissing
             | Self::LimitReached
-            | Self::ContentStreamUnresolved => Severity::Warning,
+            | Self::ContentStreamUnresolved
+            | Self::FontUnresolved => Severity::Warning,
             _ => Severity::Error,
         }
     }

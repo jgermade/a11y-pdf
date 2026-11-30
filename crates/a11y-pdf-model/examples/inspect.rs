@@ -42,7 +42,41 @@ fn main() {
         {
             println!("  [{}] {}", d.code.id(), d.message);
         }
-        for page in doc.page_contents() {
+        let analysis = doc.analyze_content();
+        for f in &analysis.fonts {
+            let program = f.program().map(|p| {
+                format!(
+                    "{:?}{}",
+                    p.key,
+                    p.subtype
+                        .as_deref()
+                        .map(|s| format!("/{s}"))
+                        .unwrap_or_default()
+                )
+            });
+            let collection = f
+                .cmap_system_info
+                .as_ref()
+                .or_else(|| f.descendant.as_ref()?.system_info.as_ref())
+                .map(|s| format!("{}-{}", s.registry, s.ordering));
+            println!(
+                "  font {:?} {} {}: encoding {:?}, ToUnicode {}, embedded {}, collection {}, codes {} (invisible {}), glyphs {}, unmapped {}, via collection {}, .notdef {}",
+                f.key,
+                f.subtype.as_deref().unwrap_or("?"),
+                f.base_font.as_deref().unwrap_or("?"),
+                f.encoding,
+                f.to_unicode.is_some(),
+                program.as_deref().unwrap_or("no"),
+                collection.as_deref().unwrap_or("-"),
+                f.usage.codes,
+                f.usage.invisible_codes,
+                f.usage.glyphs,
+                f.usage.unmapped_glyphs,
+                f.usage.collection_mapped_glyphs,
+                f.usage.notdef_glyphs,
+            );
+        }
+        for page in analysis.pages {
             let unmapped: usize = page
                 .marked
                 .iter()
