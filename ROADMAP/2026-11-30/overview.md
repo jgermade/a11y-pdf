@@ -124,7 +124,7 @@ Automation plan:
 | Milestone | Outcome |
 | --- | --- |
 | M0 Foundations | Done: workspace + CI, parser spike (→ `hayro`), renderer engine decision (→ own engine). Remaining: PAC automation, test corpus, rule catalogue |
-| M1 Checker core | Object layer, structure tree, marked content, text and Unicode mapping |
+| M1 Checker core | Done on 2026-11-30: object layer and syntax validator, structure tree, marked content and text, fonts and Unicode mapping (`RECORD/2026-11-30.m1-checker-core.completed.md`) |
 | M2 Checker rules → **v0.1.0** | PDF/UA-1 machine-checkable rules; **parity with PAC** on the corpus |
 | M3 Renderer → **v0.2.0** | HTML to PDF/UA-1 with the own engine (style system, pagination-native layout, flex and grid via `taffy`); paged media; WPT coverage baseline; every fixture passes PAC and our checker with zero PDF/UA failures |
 | Later | CSS coverage growth toward full support (continuous, tracked with WPT), PDF/UA-2 / WTPDF, WCAG 2.2 mapping, review viewer, WASM build |
@@ -152,15 +152,15 @@ gantt
     Test corpus and rule catalogue       :m0g, after m0f, 5d
     PAC and veraPDF normalizers          :m0h, after m0g, 5d
     section M1 Checker core
-    Object layer and syntax validator    :m1a, 2026-12-01, 10d
-    Structure tree model                 :m1b, after m1a, 10d
-    Marked content and text extraction   :m1c, after m1a, 15d
-    Fonts and Unicode mapping            :m1d, after m1c, 7d
+    Object layer and syntax validator    :done, m1a, 2026-11-30, 1d
+    Structure tree model                 :done, m1b, 2026-11-30, 1d
+    Marked content and text extraction   :done, m1c, 2026-11-30, 1d
+    Fonts and Unicode mapping            :done, m1d, 2026-11-30, 1d
     section M2 Checker rules
-    Rule engine and report model         :m2a, after m1b, 7d
+    Rule engine and report model         :m2a, 2026-12-01, 7d
     Document-level rules                 :m2b, after m2a, 5d
     Structure and semantics rules        :m2c, after m2b, 20d
-    Content, fonts, annotations rules    :m2d, after m1d, 15d
+    Content, fonts, annotations rules    :m2d, after m2a, 15d
     PAC parity on corpus                 :m2e, after m2c m2d m0h, 10d
     Checker v0.1.0                       :milestone, m2f, after m2e, 0d
     section M3 Renderer

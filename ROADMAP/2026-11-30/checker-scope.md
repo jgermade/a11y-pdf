@@ -10,8 +10,8 @@ listed as a known deviation with a justification against the standard.
 
 ## Schedule
 
-Detail of milestones M1 and M2 from the [overview](overview.md) (M1 starts on
-2026-12-01, right after the parser decision).
+Detail of milestones M1 and M2 from the [overview](overview.md). M1 was completed on
+2026-11-30; M2 starts on 2026-12-01.
 
 ```mermaid
 gantt
@@ -19,15 +19,15 @@ gantt
     dateFormat YYYY-MM-DD
     excludes weekends
     section M1 Checker core
-    Object layer and syntax validator    :c1, 2026-12-01, 10d
-    Structure tree model                 :c2, after c1, 10d
-    Marked content and text extraction   :c3, after c1, 15d
-    Fonts and Unicode mapping            :c4, after c3, 7d
+    Object layer and syntax validator    :done, c1, 2026-11-30, 1d
+    Structure tree model                 :done, c2, 2026-11-30, 1d
+    Marked content and text extraction   :done, c3, 2026-11-30, 1d
+    Fonts and Unicode mapping            :done, c4, 2026-11-30, 1d
     section M2 Checker rules
-    Rule engine and report model         :c5, after c2, 7d
+    Rule engine and report model         :c5, 2026-12-01, 7d
     Document-level rules                 :c6, after c5, 5d
     Structure and semantics rules        :c7, after c6, 20d
-    Content, fonts, annotations rules    :c8, after c4, 15d
+    Content, fonts, annotations rules    :c8, after c5, 15d
     PAC parity on corpus                 :c9, after c7 c8, 10d
     Checker v0.1.0                       :milestone, c10, after c9, 0d
 ```

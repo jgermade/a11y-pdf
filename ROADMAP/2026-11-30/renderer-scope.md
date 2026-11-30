@@ -19,7 +19,7 @@ as the coverage baseline; the renderer builds and runs as WebAssembly.
 ## Schedule
 
 Milestone M3 from the [overview](overview.md), anchored on the checker release
-(2027-02-25). Coverage growth continues after v0.2.0.
+(2027-01-28). Coverage growth continues after v0.2.0.
 
 ```mermaid
 gantt
@@ -29,7 +29,7 @@ gantt
     section Decision
     Renderer engine ADR (option D)       :milestone, r0, 2026-11-30, 0d
     section M3 Renderer
-    HTML parsing and style system        :r1, 2027-02-25, 20d
+    HTML parsing and style system        :r1, 2027-01-28, 20d
     Box tree, block and inline layout    :r2, after r1, 25d
     Text shaping, fonts, images, links   :r3, after r1, 15d
     Semantic mapping and tag tree        :r4, after r2, 10d
