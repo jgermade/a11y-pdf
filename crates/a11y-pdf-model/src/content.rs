@@ -162,8 +162,8 @@ impl ShowEvent {
             codes.len() * 2 == self.bytes.len()
                 && codes
                     .iter()
-                    .zip(self.bytes.chunks_exact(2))
-                    .all(|(&c, b)| c == u32::from(u16::from_be_bytes([b[0], b[1]])))
+                    .zip(self.bytes.as_chunks::<2>().0)
+                    .all(|(&c, b)| c == u32::from(u16::from_be_bytes(*b)))
         };
         self.codes == codes || one_byte() || two_bytes()
     }
