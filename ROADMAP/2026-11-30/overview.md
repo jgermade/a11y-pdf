@@ -37,25 +37,27 @@ flowchart LR
 | Reference checker | **PAC**, automated on Windows |
 | Checker v0.1.0 acceptance | **Parity with PAC** on the machine-checkable PDF/UA checks over the test corpus |
 | License | **MIT** |
+| Renderer engine | **Own pagination-native engine** (option D, WeasyPrint architecture), built for WebAssembly from the start |
 
-Full HTML/CSS support is a browser-grade goal. The style system comes from a browser CSS
-engine (`stylo`, Firefox's style system). For layout, the M0 spike compares Blitz (screen
-layout with a pagination layer added on top) with a **pagination-native layout engine of
-our own**, the architecture WeasyPrint has proven for print. Since JavaScript is not
-needed, a full browser (Chromium) is not required in production; it is kept only as a
-visual reference in tests. Coverage
-is measured continuously with the **web-platform-tests (WPT)** CSS reftests plus a
+Full HTML/CSS support is a browser-grade goal, reached incrementally with an **engine of
+our own** whose layout is pagination-native: every layout step works within the space
+left on the page and returns what fits plus where to resume. This is the architecture
+WeasyPrint has proven for print. It reuses Rust crates for everything that is not layout
+(`html5ever`, `cssparser`, `selectors`, `taffy` for flex and grid, `parley`, `krilla`) and
+keeps the WebAssembly module small (no `stylo`). Chromium is kept only as a visual
+reference in tests. Details and rationale: [renderer-scope.md](renderer-scope.md).
+Coverage is measured continuously with the **web-platform-tests (WPT)** CSS reftests plus a
 paged-media test set, and grows release after release.
 
 Why Rust (evaluation of Rust vs Go on 2026-11-30, details in the RECORD):
 
 - A complete, permissively licensed Rust stack exists for both halves:
-  - Renderer: `html5ever` (HTML parsing), `stylo` / `cssparser` / `selectors` (CSS),
-    `taffy` (layout), `parley` + `fontique` + `harfrust` (text), and **`krilla` 0.8**, a PDF
+  - Renderer: `html5ever` (HTML parsing), `cssparser` / `selectors` (CSS),
+    `taffy` (flex and grid), `parley` + `fontique` + `harfrust` (text), and **`krilla` 0.8**, a PDF
     writer with tagging support and a built-in PDF/UA-1 export validator.
   - Checker: `hayro-syntax` / `lopdf` (parsing), `fontations` (fonts), `hayro` (rasterizing,
     used for visual regression tests).
-- First-class WASM target for a future browser version.
+- First-class WebAssembly target: the renderer and checker can run in the browser.
 - Go has a mature PDF parser (`pdfcpu`) but no comparable HTML/CSS layout or tagged-PDF
   writing stack.
 
@@ -67,7 +69,7 @@ Cargo workspace:
 | --- | --- |
 | `a11y-pdf-model` | PDF reading model for the checker: tolerant parsing with diagnostics, object references and byte offsets, catalog and metadata, structure tree, marked content, fonts and Unicode mapping |
 | `a11y-pdf-check` | Rule engine, PDF/UA-1 rule catalogue, results model (`pass` / `fail` / `needs-review`), reporters |
-| `a11y-pdf-render` | HTML to PDF/UA-1: HTML parsing, CSS, layout and pagination, semantic tagging, PDF writing |
+| `a11y-pdf-render` | HTML to PDF/UA-1 with an own engine: HTML parsing (`html5ever`), CSS parsing and cascade (`cssparser`, `selectors`), pagination-native layout (`taffy` for flex and grid), text (`parley`), semantic tagging, PDF writing (`krilla`) |
 | `a11y-pdf-cli` | `a11y-pdf check <file.pdf>` and `a11y-pdf render <file.html> -o <file.pdf>` |
 | `tools/pac-runner` | Windows-only PAC automation and result normalizer |
 
@@ -86,6 +88,9 @@ Design principles:
    from M0.
 6. **Deterministic by default.** Same input, same output. No JavaScript execution.
    Loading remote resources (stylesheets, images, fonts) over the network is opt-in.
+7. **WebAssembly from day one.** The model, checker and renderer crates build for
+   `wasm32-unknown-unknown` in CI. The core has no system access: fonts and resources
+   are provided by the host.
 
 Scope details: [checker-scope.md](checker-scope.md), [renderer-scope.md](renderer-scope.md).
 
@@ -118,10 +123,10 @@ Automation plan:
 
 | Milestone | Outcome |
 | --- | --- |
-| M0 Foundations | Workspace + CI, checker parser spike, renderer engine spike, PAC automation, test corpus, rule catalogue, ADRs |
+| M0 Foundations | Done: workspace + CI, parser spike (→ `hayro`), renderer engine decision (→ own engine). Remaining: PAC automation, test corpus, rule catalogue |
 | M1 Checker core | Object layer, structure tree, marked content, text and Unicode mapping |
 | M2 Checker rules → **v0.1.0** | PDF/UA-1 machine-checkable rules; **parity with PAC** on the corpus |
-| M3 Renderer → **v0.2.0** | HTML to PDF/UA-1 on the chosen engine; paged media; WPT coverage baseline; every fixture passes PAC and our checker with zero PDF/UA failures |
+| M3 Renderer → **v0.2.0** | HTML to PDF/UA-1 with the own engine (style system, pagination-native layout, flex and grid via `taffy`); paged media; WPT coverage baseline; every fixture passes PAC and our checker with zero PDF/UA failures |
 | Later | CSS coverage growth toward full support (continuous, tracked with WPT), PDF/UA-2 / WTPDF, WCAG 2.2 mapping, review viewer, WASM build |
 
 Acceptance criteria:
@@ -139,16 +144,15 @@ gantt
     dateFormat YYYY-MM-DD
     excludes weekends
     section M0 Foundations
-    Workspace and CI                     :m0a, 2026-12-01, 3d
-    Checker parser spike                 :m0b, after m0a, 7d
-    Parser ADR                           :milestone, m0c, after m0b, 0d
-    Renderer engine spike                :m0d, after m0b, 10d
-    Renderer engine ADR                  :milestone, m0e, after m0d, 0d
+    Workspace and CI                     :done, m0a, 2026-11-30, 1d
+    Checker parser spike                 :done, m0b, 2026-11-30, 1d
+    Parser ADR (hayro)                   :milestone, m0c, 2026-11-30, 0d
+    Renderer engine ADR (option D)       :milestone, m0e, 2026-11-30, 0d
     PAC UI exploration and pac-runner    :m0f, 2026-12-01, 10d
     Test corpus and rule catalogue       :m0g, after m0f, 5d
     PAC and veraPDF normalizers          :m0h, after m0g, 5d
     section M1 Checker core
-    Object layer and diagnostics         :m1a, after m0c, 10d
+    Object layer and syntax validator    :m1a, 2026-12-01, 10d
     Structure tree model                 :m1b, after m1a, 10d
     Marked content and text extraction   :m1c, after m1a, 15d
     Fonts and Unicode mapping            :m1d, after m1c, 7d
@@ -160,34 +164,36 @@ gantt
     PAC parity on corpus                 :m2e, after m2c m2d m0h, 10d
     Checker v0.1.0                       :milestone, m2f, after m2e, 0d
     section M3 Renderer
-    Engine integration                   :m3a, after m2f, 10d
-    Semantic mapping and tag tree        :m3b, after m3a, 10d
-    Text, fonts, images, links           :m3c, after m3a, 15d
-    Paged media and fragmentation        :m3d, after m3a, 25d
-    Lists, tables, artifacts             :m3e, after m3b, 15d
-    WPT and paged-media test harness     :m3f, after m3c, 10d
-    Verification loop with PAC           :m3g, after m3d m3e m3f, 10d
-    Renderer v0.2.0                      :milestone, m3h, after m3g, 0d
+    HTML parsing and style system        :m3a, after m2f, 20d
+    Box tree, block and inline layout    :m3b, after m3a, 25d
+    Text shaping, fonts, images, links   :m3c, after m3a, 15d
+    Semantic mapping and tag tree        :m3d, after m3b, 10d
+    Tables, lists, artifacts             :m3e, after m3b, 20d
+    Flex and grid via taffy              :m3f, after m3b, 10d
+    Paged media and margin boxes         :m3g, after m3b, 15d
+    WPT and paged-media test harness     :m3h, after m3c, 10d
+    Verification loop with PAC           :m3i, after m3d m3e m3f m3g m3h, 10d
+    Renderer v0.2.0                      :milestone, m3j, after m3i, 0d
     section Later
-    CSS coverage toward full support     :l1, after m3h, 60d
-    PDF/UA-2 and WTPDF                   :l2, after m3h, 30d
-    Review viewer and WASM               :l3, after l2, 30d
+    CSS coverage toward full support     :l1, after m3j, 60d
+    PDF/UA-2 and WTPDF                   :l2, after m3j, 30d
+    Browser demo and review viewer       :l3, after l2, 30d
 ```
 
 The renderer track is scheduled after the checker release; with parallel work it can
-start right after the renderer engine ADR. Full CSS support is not a single milestone:
+start earlier, since the engine decision is already taken. Full CSS support is not a single milestone:
 coverage keeps growing after v0.2.0 and is reported with every release.
 
 ## Risks
 
 | Risk | Mitigation |
 | --- | --- |
-| Full HTML/CSS support is a multi-year, browser-grade effort | Reuse `stylo` for styles and `taffy` algorithms for flex and grid; write only what is missing (pagination-native layout); measure with WPT and publish coverage |
-| Pagination (fragmenting blocks, tables, flex and grid across pages) is not provided by Blitz or Taffy | Own paged-media layer on top of the engine; dedicated test set; Chromium as visual reference |
-| Existing Rust HTML-to-PDF engines (`fulgur`, `fullbleed`) already claim tagged output | Evaluate them in the spike as foundations or benchmarks; differentiate on PAC-verified conformance |
+| Full HTML/CSS support with an own engine is a multi-year effort (WeasyPrint has been developed since 2011) | Grow coverage incrementally, prioritized by WPT results and real documents; reuse crates for everything except cascade and layout (`taffy` for flex and grid); evaluate `lightningcss` for typed property parsing |
+| Fragmenting flex and grid containers across pages (`taffy` lays out without fragmentation) | Fragment between flex lines and grid rows; unbreakable items move to the next page; dedicated test set; Chromium as visual reference |
+| Existing HTML-to-PDF engines (`fulgur`, `fullbleed`, WeasyPrint) already claim tagged output | Benchmark their PAC results; differentiate on PAC-verified conformance and a small WebAssembly build |
 | Breadth of the PDF spec on the checker side (fonts, encodings, broken files) | Reuse the `hayro` / `fontations` stack; fuzz from M0 |
-| Key crates are pre-1.0 (`hayro`, `krilla`, `blitz`, `parley`) | Thin adapter layers; pinned versions |
-| `stylo`, `cssparser`, `selectors` are MPL-2.0 (file-level copyleft) | Compatible with the project's MIT license as unmodified dependencies; license checks with `cargo-deny` in CI |
+| Key crates are pre-1.0 (`hayro`, `krilla`, `taffy`, `parley`) | Thin adapter layers; pinned versions |
+| `cssparser` and `selectors` are MPL-2.0 (file-level copyleft) | Compatible with the project's MIT license as unmodified dependencies; license checks with `cargo-deny` in CI |
 | PAC is Windows-only, has no CLI, and UI automation is fragile across PAC versions | Pin the PAC version; smoke test of `pac-runner` per version; manual export as fallback |
 | PAC needs an unlocked Windows desktop | Schedule PAC runs; evaluate a Windows CI runner |
 | PAC EULA (no reverse engineering; reports not addressed) | Black-box comparison; keep raw reports out of the public repository |

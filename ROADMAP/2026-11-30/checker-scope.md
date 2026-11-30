@@ -10,8 +10,8 @@ listed as a known deviation with a justification against the standard.
 
 ## Schedule
 
-Detail of milestones M1 and M2 from the [overview](overview.md) (anchored on the parser
-ADR, 2026-12-15).
+Detail of milestones M1 and M2 from the [overview](overview.md) (M1 starts on
+2026-12-01, right after the parser decision).
 
 ```mermaid
 gantt
@@ -19,7 +19,7 @@ gantt
     dateFormat YYYY-MM-DD
     excludes weekends
     section M1 Checker core
-    Object layer and diagnostics         :c1, 2026-12-15, 10d
+    Object layer and syntax validator    :c1, 2026-12-01, 10d
     Structure tree model                 :c2, after c1, 10d
     Marked content and text extraction   :c3, after c1, 15d
     Fonts and Unicode mapping            :c4, after c3, 7d
