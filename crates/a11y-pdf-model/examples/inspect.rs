@@ -42,5 +42,30 @@ fn main() {
         {
             println!("  [{}] {}", d.code.id(), d.message);
         }
+        for page in doc.page_contents() {
+            let unmapped: usize = page
+                .marked
+                .iter()
+                .map(|m| m.stats.unmapped_glyphs)
+                .sum::<usize>()
+                + page.untagged.unmapped_glyphs
+                + page.artifacts.unmapped_glyphs;
+            println!(
+                "  page {}: {} marked sequences, artifact glyphs {}, untagged glyphs {} / paths {} / images {} {:?}, unmapped glyphs {unmapped}, MCID in artifact {}, artifact in MCID {}, duplicate MCIDs {}",
+                page.index,
+                page.marked.len(),
+                page.artifacts.glyphs,
+                page.untagged.glyphs,
+                page.untagged.paths,
+                page.untagged.images,
+                page.untagged.text.chars().take(40).collect::<String>(),
+                page.mcid_inside_artifact,
+                page.artifact_inside_mcid,
+                page.duplicate_mcids.len(),
+            );
+            for d in &page.diagnostics {
+                println!("  [{}] {}", d.code.id(), d.message);
+            }
+        }
     }
 }

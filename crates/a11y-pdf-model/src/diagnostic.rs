@@ -29,6 +29,8 @@ pub enum DiagnosticCode {
     RoleMapCycle,
     /// The parent tree is malformed.
     ParentTreeInvalid,
+    /// Marked content could not be attributed to its content streams.
+    ContentStreamUnresolved,
     /// A safety limit (depth or size) was reached while reading.
     LimitReached,
 }
@@ -49,6 +51,7 @@ impl DiagnosticCode {
             Self::StructInvalid => "struct.invalid",
             Self::RoleMapCycle => "struct.rolemap-cycle",
             Self::ParentTreeInvalid => "struct.parent-tree-invalid",
+            Self::ContentStreamUnresolved => "content.stream-unresolved",
             Self::LimitReached => "model.limit-reached",
         }
     }
@@ -56,7 +59,10 @@ impl DiagnosticCode {
     /// Default severity of the code.
     pub fn severity(self) -> Severity {
         match self {
-            Self::HeaderOffset | Self::EofMissing | Self::LimitReached => Severity::Warning,
+            Self::HeaderOffset
+            | Self::EofMissing
+            | Self::LimitReached
+            | Self::ContentStreamUnresolved => Severity::Warning,
             _ => Severity::Error,
         }
     }

@@ -4,8 +4,10 @@
 //! own file-structure validator, because `hayro` repairs damaged files silently.
 //!
 //! Scope (see `ROADMAP/2026-11-30/checker-scope.md`): file structure, catalog and
-//! metadata, pages, the logical structure tree; marked content, text and fonts follow.
+//! metadata, pages, the logical structure tree, and marked content with Unicode text
+//! (via `hayro-interpret`); fonts follow.
 
+pub mod content;
 mod diagnostic;
 mod document;
 mod lexer;
@@ -14,6 +16,7 @@ pub mod structure;
 pub mod syntax;
 pub mod text;
 
+pub use content::{ContentStats, ContentStream, MarkedContent, PageContent};
 pub use diagnostic::{Diagnostic, DiagnosticCode};
 pub use document::{Catalog, Document, Encryption, LoadError, LoadErrorKind, PageInfo};
 pub use hayro_syntax;

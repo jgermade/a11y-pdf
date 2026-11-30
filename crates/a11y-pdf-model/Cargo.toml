@@ -10,6 +10,7 @@ publish.workspace = true
 
 [dependencies]
 hayro-syntax.workspace = true
+hayro-interpret.workspace = true
 
 [dev-dependencies]
 a11y-pdf-testkit.workspace = true

@@ -212,6 +212,7 @@ fn corpus_smoke() {
         }
     }
     let (mut loaded, mut with_tree, mut syntax_diags, mut struct_diags) = (0, 0, 0, 0);
+    let (mut pages, mut unresolved, mut untagged_pages, mut unmapped_pages) = (0, 0, 0, 0);
     for f in &files {
         let Ok(doc) = Document::load(std::fs::read(f).unwrap()) else {
             continue;
@@ -228,10 +229,22 @@ fn corpus_smoke() {
             with_tree += 1;
             struct_diags += tree.diagnostics.len();
         }
+        for page in doc.page_contents() {
+            pages += 1;
+            unresolved += page.diagnostics.len();
+            untagged_pages += usize::from(!page.untagged.is_empty());
+            unmapped_pages += usize::from(
+                page.marked.iter().any(|m| m.stats.unmapped_glyphs > 0)
+                    || page.untagged.unmapped_glyphs > 0,
+            );
+        }
     }
     eprintln!(
         "corpus: {} files, {loaded} loaded, {with_tree} with structure tree, {syntax_diags} syntax and {struct_diags} structure diagnostics",
         files.len()
+    );
+    eprintln!(
+        "content: {pages} pages, {unresolved} content diagnostics, {untagged_pages} pages with untagged content, {unmapped_pages} pages with unmapped glyphs"
     );
     assert!(loaded > 0);
 }

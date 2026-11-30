@@ -5,6 +5,7 @@ use std::sync::Arc;
 use hayro_syntax::object::{Array, Dict, Name, Stream, String as PdfString};
 use hayro_syntax::{DecryptionError, LoadPdfError, Pdf, PdfData};
 
+use crate::content::{self, PageContent};
 use crate::objref::ObjRef;
 use crate::structure::StructTree;
 use crate::syntax::{self, SyntaxReport};
@@ -232,6 +233,17 @@ impl Document {
                         .map_or(0, |a| a.iter::<Dict<'_>>().count()),
                 }
             })
+            .collect()
+    }
+
+    /// Marked content and text of every page.
+    pub fn page_contents(&self) -> Vec<PageContent> {
+        let cache = hayro_interpret::InterpreterCache::new();
+        self.pdf
+            .pages()
+            .iter()
+            .enumerate()
+            .map(|(i, page)| content::read_page(page, i, &cache))
             .collect()
     }
 
