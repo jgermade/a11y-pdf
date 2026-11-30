@@ -15,6 +15,9 @@ publish = false
 a11y-pdf-model = { path = "crates/a11y-pdf-model" }
 a11y-pdf-check = { path = "crates/a11y-pdf-check" }
 a11y-pdf-render = { path = "crates/a11y-pdf-render" }
+a11y-pdf-testkit = { path = "crates/a11y-pdf-testkit" }
+hayro-syntax = "0.9"
+hayro-interpret = "0.9"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

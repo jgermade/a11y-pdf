@@ -2,6 +2,8 @@
 //!
 //! See `ROADMAP/2026-11-30/checker-scope.md` for the rule model and coverage plan.
 
+pub use a11y_pdf_model::{ObjRef, Severity};
+
 /// Whether a rule can be decided by software or needs a human reviewer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RuleKind {
@@ -9,17 +11,6 @@ pub enum RuleKind {
     Machine,
     /// Requires human judgment; produces [`Outcome::NeedsReview`] items.
     Human,
-}
-
-/// Severity of a failed rule.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum Severity {
-    /// Informational note.
-    Info,
-    /// Best-practice issue that does not break conformance.
-    Warning,
-    /// Conformance failure.
-    Error,
 }
 
 /// Outcome of evaluating one rule against one subject.
@@ -31,15 +22,6 @@ pub enum Outcome {
     Fail,
     /// A human must decide (for example, the quality of alternate text).
     NeedsReview,
-}
-
-/// Indirect object reference (`num gen R`) used as evidence in findings.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct ObjRef {
-    /// Object number.
-    pub num: u32,
-    /// Generation number.
-    pub generation: u16,
 }
 
 /// Axis-aligned rectangle in PDF user space (points).
