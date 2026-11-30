@@ -38,10 +38,12 @@ flowchart LR
 | Checker v0.1.0 acceptance | **Parity with PAC** on the machine-checkable PDF/UA checks over the test corpus |
 | License | **MIT** |
 
-Full HTML/CSS support is a browser-grade goal. It rules out a home-grown style and layout
-engine: the renderer builds on a browser CSS engine (`stylo`, Firefox's style system,
-used by Blitz). Since JavaScript is not needed, a full browser (Chromium) is not required
-in production; it is kept only as a visual reference in tests. Coverage
+Full HTML/CSS support is a browser-grade goal. The style system comes from a browser CSS
+engine (`stylo`, Firefox's style system). For layout, the M0 spike compares Blitz (screen
+layout with a pagination layer added on top) with a **pagination-native layout engine of
+our own**, the architecture WeasyPrint has proven for print. Since JavaScript is not
+needed, a full browser (Chromium) is not required in production; it is kept only as a
+visual reference in tests. Coverage
 is measured continuously with the **web-platform-tests (WPT)** CSS reftests plus a
 paged-media test set, and grows release after release.
 
@@ -180,7 +182,7 @@ coverage keeps growing after v0.2.0 and is reported with every release.
 
 | Risk | Mitigation |
 | --- | --- |
-| Full HTML/CSS support is a multi-year, browser-grade effort | Build on a browser CSS engine (`stylo`) instead of a home-grown engine; measure with WPT and publish coverage |
+| Full HTML/CSS support is a multi-year, browser-grade effort | Reuse `stylo` for styles and `taffy` algorithms for flex and grid; write only what is missing (pagination-native layout); measure with WPT and publish coverage |
 | Pagination (fragmenting blocks, tables, flex and grid across pages) is not provided by Blitz or Taffy | Own paged-media layer on top of the engine; dedicated test set; Chromium as visual reference |
 | Existing Rust HTML-to-PDF engines (`fulgur`, `fullbleed`) already claim tagged output | Evaluate them in the spike as foundations or benchmarks; differentiate on PAC-verified conformance |
 | Breadth of the PDF spec on the checker side (fonts, encodings, broken files) | Reuse the `hayro` / `fontations` stack; fuzz from M0 |

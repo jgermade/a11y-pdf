@@ -53,18 +53,28 @@ gantt
 
 ## Engine options (M0 spike)
 
-A home-grown style and layout engine cannot reach full CSS support, so it is no longer an
-option.
+Re-implementing the CSS cascade is not worth it (`stylo` provides a complete one), but a
+layout engine of our own is a real option: WeasyPrint has its own CSS stack and layout
+engine and is the reference open-source HTML-to-PDF engine for print.
 
 | Option | Description | Strengths | Weaknesses |
 | --- | --- | --- | --- |
 | A. Blitz (recommended starting point) | `blitz-dom` = `html5ever` + `stylo` (Firefox's CSS engine) + `taffy` (block, flex, grid) + `parley` (text). Own paged-media layer, tagging and `krilla` output | Pure Rust; browser-grade CSS cascade; full control of the structure tree; WASM possible | Blitz is pre-1.0; layout coverage is behind browsers; no pagination or fragmentation |
 | B. `fulgur` | Existing Blitz-based HTML-to-PDF engine (MIT OR Apache-2.0) that claims tagged PDF / PDF/UA-1 output; build on it or contribute | Paged media already started | Young third-party project (created 2026-03); we would depend on its design choices |
+| D. Pagination-native own layout (WeasyPrint architecture) | `html5ever` + `stylo` (styles only) + own box tree and layout where every layout function lays out into the remaining page space and returns the fragment that fits plus a resume point; `taffy`'s flex and grid algorithms through its low-level API; `parley` / `harfrust` (text), `hypher` (hyphenation), `krilla` (PDF) | Pagination and fragmentation designed in, not bolted on; full control of boxes and therefore of the structure tree; pure Rust | Most code to write; layout coverage grows with our own work |
 | C. Chromium (reference only) | Headless Chromium over the DevTools protocol (`chromiumoxide` 0.9.1) | Complete CSS today; useful as visual reference in tests | Not pure Rust; heavy runtime dependency; no WASM; limited control over tagging |
 
 With JavaScript out of scope, Chromium's main advantage disappears: it is not a
 production backend. It remains a reference renderer to compare layouts in tests. The
-spike decides between A and B.
+spike decides between A, B and D. Initial leaning: **D**, because pagination is the
+hardest part of HTML-to-PDF and the part Blitz and `taffy` were not designed for.
+
+How WeasyPrint is built (reference for option D): HTML parsed with `html5lib` (now
+`tinyhtml5`); CSS parsed and matched with its own `tinycss2` and `cssselect2`; own cascade
+and layout engine in Python; text shaping with Pango / HarfBuzz; PDF written with its own
+`pydyf`, fonts subset with `fontTools`. It supports a large CSS subset (not browser parity)
+with strong paged media, and has generated PDF/UA-1 since version 57, without guaranteeing
+validity. Its PAC results are benchmarked in the spike alongside `fulgur` and `fullbleed`.
 
 Evaluation criteria:
 
@@ -76,13 +86,13 @@ Evaluation criteria:
    page counters, break properties, fragmentation of blocks, tables, flex and grid.
 5. Dependency weight, licenses (`stylo` is MPL-2.0) and maturity.
 
-The same fixture set is run through other Rust HTML-to-PDF engines (`fulgur`,
-`fullbleed`) to benchmark their PAC results.
+The same fixture set is run through other HTML-to-PDF engines (`fulgur`, `fullbleed`,
+WeasyPrint) to benchmark their PAC results.
 
 ## Paged media layer
 
 Neither Blitz nor `taffy` paginates. With options A or B the renderer needs its own
-paged-media layer:
+paged-media layer; with option D it is the layout engine itself:
 
 - CSS Paged Media: `@page` rules, page size, margins, margin boxes, named pages.
 - Fragmentation: `break-before` / `break-after` / `break-inside`, orphans and widows,
