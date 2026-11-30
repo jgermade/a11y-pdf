@@ -32,9 +32,16 @@ flowchart LR
 | --- | --- |
 | Language | **Rust** |
 | Renderer | **HTML to accessible PDF** (PDF/UA-1) |
+| Renderer coverage | **Full HTML/CSS support**: documents authored for print *and* arbitrary web pages |
 | Reference checker | **PAC**, automated on Windows |
 | Checker v0.1.0 acceptance | **Parity with PAC** on the machine-checkable PDF/UA checks over the test corpus |
-| License | Pending (proposal: MIT OR Apache-2.0) |
+| License | **MIT** |
+
+Full HTML/CSS support is a browser-grade goal. It rules out a home-grown style and layout
+engine: the renderer must build on a browser CSS engine (`stylo`, Firefox's style system,
+used by Blitz) or on a browser (Chromium). The M0 spike decides between them. Coverage
+is measured continuously with the **web-platform-tests (WPT)** CSS reftests plus a
+paged-media test set, and grows release after release.
 
 Why Rust (evaluation of Rust vs Go on 2026-11-30, details in the RECORD):
 
@@ -73,8 +80,9 @@ Design principles:
    `needs-review` items.
 5. **Tolerant and safe parsing.** Broken PDFs produce diagnostics, never panics; fuzzing
    from M0.
-6. **Offline and deterministic.** No network access, no JavaScript execution; same input,
-   same output.
+6. **Deterministic by default.** Same input, same output. Loading remote resources
+   (stylesheets, images, fonts) over the network is opt-in; whether JavaScript is
+   executed is an open question.
 
 Scope details: [checker-scope.md](checker-scope.md), [renderer-scope.md](renderer-scope.md).
 
@@ -110,8 +118,8 @@ Automation plan:
 | M0 Foundations | Workspace + CI, checker parser spike, renderer engine spike, PAC automation, test corpus, rule catalogue, ADRs |
 | M1 Checker core | Object layer, structure tree, marked content, text and Unicode mapping |
 | M2 Checker rules → **v0.1.0** | PDF/UA-1 machine-checkable rules; **parity with PAC** on the corpus |
-| M3 Renderer → **v0.2.0** | HTML to PDF/UA-1; every fixture passes PAC and our checker with zero PDF/UA failures |
-| Later | PDF/UA-2 / WTPDF, WCAG 2.2 mapping, review viewer (page rendering with accessibility overlays), WASM build |
+| M3 Renderer → **v0.2.0** | HTML to PDF/UA-1 on the chosen engine; paged media; WPT coverage baseline; every fixture passes PAC and our checker with zero PDF/UA failures |
+| Later | CSS coverage growth toward full support (continuous, tracked with WPT), JavaScript execution (if decided), PDF/UA-2 / WTPDF, WCAG 2.2 mapping, review viewer, WASM build |
 
 Acceptance criteria:
 
@@ -119,7 +127,8 @@ Acceptance criteria:
   checks matches PAC's. Any remaining difference is listed as a known deviation with a
   justification against the standard.
 - **v0.2.0 (renderer)**: every HTML fixture renders to a PDF with zero PDF/UA failures in
-  PAC and in our checker, and matches its visual reference.
+  PAC and in our checker, and matches its visual reference. The WPT pass rate is
+  published as the coverage baseline; "full support" is tracked against it afterwards.
 
 ```mermaid
 gantt
@@ -148,29 +157,34 @@ gantt
     PAC parity on corpus                 :m2e, after m2c m2d m0h, 10d
     Checker v0.1.0                       :milestone, m2f, after m2e, 0d
     section M3 Renderer
-    Semantic mapping and tag tree        :m3a, after m2f, 10d
-    Page model and pagination            :m3b, after m3a, 15d
+    Engine integration                   :m3a, after m2f, 10d
+    Semantic mapping and tag tree        :m3b, after m3a, 10d
     Text, fonts, images, links           :m3c, after m3a, 15d
-    Lists, tables, artifacts             :m3d, after m3b, 15d
-    Verification loop with PAC           :m3e, after m3c m3d, 10d
-    Renderer v0.2.0                      :milestone, m3f, after m3e, 0d
+    Paged media and fragmentation        :m3d, after m3a, 25d
+    Lists, tables, artifacts             :m3e, after m3b, 15d
+    WPT and paged-media test harness     :m3f, after m3c, 10d
+    Verification loop with PAC           :m3g, after m3d m3e m3f, 10d
+    Renderer v0.2.0                      :milestone, m3h, after m3g, 0d
     section Later
-    PDF/UA-2 and WTPDF                   :l1, after m3f, 30d
-    Review viewer and WASM               :l2, after m3f, 30d
+    CSS coverage toward full support     :l1, after m3h, 60d
+    PDF/UA-2 and WTPDF                   :l2, after m3h, 30d
+    Review viewer and WASM               :l3, after l2, 30d
 ```
 
 The renderer track is scheduled after the checker release; with parallel work it can
-start right after the renderer engine ADR.
+start right after the renderer engine ADR. Full CSS support is not a single milestone:
+coverage keeps growing after v0.2.0 and is reported with every release.
 
 ## Risks
 
 | Risk | Mitigation |
 | --- | --- |
-| HTML/CSS is enormous; pagination (fragmenting blocks and tables across pages) is the hardest part | Define a supported subset in [renderer-scope.md](renderer-scope.md); engine spike in M0 |
+| Full HTML/CSS support is a multi-year, browser-grade effort | Build on a browser CSS engine (`stylo`) or a browser (Chromium) instead of a home-grown engine; measure with WPT and publish coverage |
+| Pagination (fragmenting blocks, tables, flex and grid across pages) is not provided by Blitz or Taffy | Own paged-media layer on top of the engine; dedicated test set; Chromium backend as comparison |
 | Existing Rust HTML-to-PDF engines (`fulgur`, `fullbleed`) already claim tagged output | Evaluate them in the spike as foundations or benchmarks; differentiate on PAC-verified conformance |
 | Breadth of the PDF spec on the checker side (fonts, encodings, broken files) | Reuse the `hayro` / `fontations` stack; fuzz from M0 |
 | Key crates are pre-1.0 (`hayro`, `krilla`, `blitz`, `parley`) | Thin adapter layers; pinned versions |
-| `stylo`, `cssparser`, `selectors` are MPL-2.0 (file-level copyleft) | Compatible as unmodified dependencies; record in the license decision |
+| `stylo`, `cssparser`, `selectors` are MPL-2.0 (file-level copyleft) | Compatible with the project's MIT license as unmodified dependencies; license checks with `cargo-deny` in CI |
 | PAC is Windows-only, has no CLI, and UI automation is fragile across PAC versions | Pin the PAC version; smoke test of `pac-runner` per version; manual export as fallback |
 | PAC needs an unlocked Windows desktop | Schedule PAC runs; evaluate a Windows CI runner |
 | PAC EULA (no reverse engineering; reports not addressed) | Black-box comparison; keep raw reports out of the public repository |
@@ -178,7 +192,7 @@ start right after the renderer engine ADR.
 
 ## Open questions
 
-1. Project license (proposal: MIT OR Apache-2.0).
-2. Renderer use case and input: full web pages, or documents authored for print (reports,
-   invoices, books) with semantic HTML and print CSS? This defines the CSS subset.
-3. Windows machine for PAC: connect it to the cloud sessions through Remote Control.
+1. JavaScript: many web pages build their content with scripts. Execute JavaScript
+   (only realistic with the Chromium backend), or render the HTML as delivered and
+   accept pre-rendered HTML for script-built pages?
+2. Windows machine for PAC: connect it to the cloud sessions through Remote Control.

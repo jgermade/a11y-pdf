@@ -7,7 +7,8 @@ version = "0.0.0"
 edition = "2024"
 rust-version = "1.92"
 repository = "https://github.com/jgermade/a11y-pdf"
-# License pending (proposal: MIT OR Apache-2.0); nothing is published until it is set.
+license = "MIT"
+# Not published to crates.io before the first release.
 publish = false
 
 [workspace.dependencies]

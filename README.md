@@ -2,7 +2,8 @@
 
 Accessible PDFs, produced and verified. Written in Rust.
 
-- **Renderer** — converts HTML + CSS into tagged PDFs that conform to PDF/UA-1.
+- **Renderer** — converts HTML + CSS into tagged PDFs that conform to PDF/UA-1, aiming at
+  full HTML/CSS support (print documents and web pages).
 - **Checker** — validates any PDF against PDF/UA-1 (Matterhorn Protocol), with
   [PAC](https://pac.pdf-accessibility.org/) as the reference checker.
 
@@ -24,3 +25,7 @@ cargo run -p a11y-pdf-cli -- --help
 - [`RECORD/`](RECORD/) — project memory (`.WIP` append-only, `.completed` read-only).
 
 All code and documentation in this repository are written in English.
+
+## License
+
+[MIT](LICENSE)
