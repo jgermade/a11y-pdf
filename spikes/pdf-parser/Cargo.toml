@@ -1,0 +1,15 @@
+[package]
+name = "spike-pdf-parser"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "MIT"
+
+# Throwaway M0 spike: evaluates PDF parsing crates for the checker.
+[workspace]
+
+[dependencies]
+hayro-syntax = "0.9"
+hayro-interpret = "0.9"
+lopdf = "0.47"
+krilla = "0.8"

@@ -85,6 +85,9 @@ Evaluation criteria:
 4. Paged media: `@page` size and margins, margin boxes, running headers and footers,
    page counters, break properties, fragmentation of blocks, tables, flex and grid.
 5. Dependency weight, licenses (`stylo` is MPL-2.0) and maturity.
+6. **WebAssembly**: the whole renderer must build for `wasm32-unknown-unknown` (owner
+   priority: run the renderer in the browser). Fonts and resources are then provided by
+   the host instead of being read from the system.
 
 The same fixture set is run through other HTML-to-PDF engines (`fulgur`, `fullbleed`,
 WeasyPrint) to benchmark their PAC results.
