@@ -1,13 +1,21 @@
 # a11y-pdf
 
-A PDF accessibility **checker** and **renderer**.
+Accessible PDFs, produced and verified. Written in Rust.
 
-- **Checker** — validates PDFs against accessibility standards (PDF/UA-1 via the
-  Matterhorn Protocol first), with PAC as the reference checker.
-- **Renderer** — renders pages with an accessibility overlay (tags, artifacts, reading
-  order, findings) and a logical view of the document.
+- **Renderer** — converts HTML + CSS into tagged PDFs that conform to PDF/UA-1.
+- **Checker** — validates any PDF against PDF/UA-1 (Matterhorn Protocol), with
+  [PAC](https://pac.pdf-accessibility.org/) as the reference checker.
 
-Status: planning. See the current plan in [`ROADMAP/2026-11-30/`](ROADMAP/2026-11-30/overview.md).
+Status: early development (milestone M0). See the plan in
+[`ROADMAP/2026-11-30/`](ROADMAP/2026-11-30/overview.md).
+
+## Development
+
+```bash
+cargo build --workspace
+cargo test --workspace
+cargo run -p a11y-pdf-cli -- --help
+```
 
 ## Repository conventions
 

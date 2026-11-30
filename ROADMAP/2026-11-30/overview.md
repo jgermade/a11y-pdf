@@ -1,184 +1,184 @@
-# a11y-pdf — initial plan (2026-11-30)
+# a11y-pdf — plan (2026-11-30)
 
 ## Vision
 
-`a11y-pdf` is a **PDF accessibility checker and renderer**:
+`a11y-pdf` produces and verifies **accessible PDFs**:
 
-- **Checker** — validates a PDF against accessibility standards (PDF/UA-1 via the
-  Matterhorn Protocol first; PDF/UA-2 / WTPDF and WCAG 2.2 later) and reports every
-  finding with precise evidence (rule, standard clause, object, page, bounding box).
-- **Renderer** — renders pages visually and overlays the accessibility layer on top:
-  tagged vs. untagged content, artifacts, structure element boxes, reading order and
-  the locations of checker findings. It also renders the *logical* view of the
-  document: the structure tree and a "screen-reader preview" (text in structure
-  order, with alternate text and ActualText substituted).
+- **Renderer** — converts **HTML + CSS into tagged, accessible PDFs** conforming to
+  PDF/UA-1. The semantics already present in HTML (title, language, headings, lists,
+  tables, figures with alternate text, links) become the PDF structure tree; decorative
+  and pagination content (backgrounds, borders, running headers and footers) becomes
+  artifacts.
+- **Checker** — validates any PDF against PDF/UA-1 (Matterhorn Protocol) and reports
+  every finding with evidence (rule, standard reference, object, page, bounding box).
 
-The checker answers *"is this PDF accessible?"*; the renderer lets a human see *why*
-and review the items that require human judgment.
+The checker verifies the renderer's output, and **PAC** — the reference checker —
+verifies both.
 
-> **Assumption to confirm:** "renderer" means visual page rendering with
-> accessibility overlays plus the logical view. Converting PDFs into reflowed,
-> accessible HTML is a possible later extension, not part of this plan.
+```mermaid
+flowchart LR
+    html[HTML + CSS] --> render[Renderer]
+    render --> pdf[Tagged PDF/UA-1]
+    pdf --> check[Checker]
+    pdf --> pac[PAC on Windows]
+    anypdf[Any PDF] --> check
+    check --> report[Report: JSON, text, HTML]
+    pac -. reference results .-> check
+```
 
-## Reference checker: PAC
+## Decisions (owner, 2026-11-30)
 
-The owner wants **PAC (PDF Accessibility Checker, by axes4)** as the reference
-checker: our results are compared against PAC's on the same documents (differential
-testing), and differences are either fixed or documented.
+| Topic | Decision |
+| --- | --- |
+| Language | **Rust** |
+| Renderer | **HTML to accessible PDF** (PDF/UA-1) |
+| Reference checker | **PAC**, automated on Windows |
+| Checker v0.1.0 acceptance | **Parity with PAC** on the machine-checkable PDF/UA checks over the test corpus |
+| License | Pending (proposal: MIT OR Apache-2.0) |
 
-Facts gathered on 2026-11-30:
+Why Rust (evaluation of Rust vs Go on 2026-11-30, details in the RECORD):
 
-- The current release is **PAC 2026**: free, offline, closed source (freeware). It checks
-  ISO 14289 (PDF/UA) and WCAG 2.2 AA, plus non-normative "quality checks".
-- It runs on **Windows only**, so it cannot run in Linux CI or in a cloud container.
-- **No documented command-line or batch mode.** Report export formats need to be
-  confirmed on a Windows machine.
-- The EULA forbids reverse engineering and redistribution of the software. It does not
-  address scripted use or publishing reports. PAC is therefore used strictly as a
-  **black box**: we compare outcomes, never copy its rule texts or messages.
+- A complete, permissively licensed Rust stack exists for both halves:
+  - Renderer: `html5ever` (HTML parsing), `stylo` / `cssparser` / `selectors` (CSS),
+    `taffy` (layout), `parley` + `fontique` + `harfrust` (text), and **`krilla` 0.8**, a PDF
+    writer with tagging support and a built-in PDF/UA-1 export validator.
+  - Checker: `hayro-syntax` / `lopdf` (parsing), `fontations` (fonts), `hayro` (rasterizing,
+    used for visual regression tests).
+- First-class WASM target for a future browser version.
+- Go has a mature PDF parser (`pdfcpu`) but no comparable HTML/CSS layout or tagged-PDF
+  writing stack.
 
-How PAC is run: on the owner's Windows machine, with Claude Code either running there
-(Claude desktop app or CLI) or attached to this project's cloud sessions through
-Remote Control. Automation options, to be evaluated in M0 in this order:
-
-1. An undocumented CLI or batch mode in PAC 2026, if one exists.
-2. Windows UI automation (PowerShell + UI Automation, or `pywinauto`): open a file,
-   run the check, export the report.
-3. Manual export: the owner checks the corpus files in PAC and saves the reports into a
-   folder that a script normalizes.
-
-Expectations are stored as **normalized results** (file, check, outcome, PAC version).
-Raw PAC reports stay out of this public repository until their redistribution status
-is clear.
-
-Because PAC cannot run in CI, **veraPDF** (open source, command line, PDF/UA-1) is the
-secondary oracle that runs automatically on every change. PAC comparisons run
-periodically on Windows and refresh the stored expectations.
-
-## Language decision: Rust (proposed) vs Go
-
-The project will be written in Rust or Go. Research on 2026-11-30:
-
-| Criterion | Rust | Go |
-| --- | --- | --- |
-| Pure-language PDF rendering | `hayro` 0.9 (parser, interpreter, rasterizer; Apache-2.0/MIT) | None mature. Bindings only: PDFium (`go-pdfium`, cgo or WASM) or MuPDF (`go-fitz`, **AGPL**) |
-| Low-level parsing / object access | `hayro-syntax`, `lopdf` 0.47, `pdf` 0.10 | `pdfcpu` 0.16 (mature, Apache-2.0) |
-| Font parsing (TrueType/CFF/OpenType) | `fontations` (`skrifa`, `read-fonts`) | `x/image/font/sfnt` (limited) |
-| 2D rasterization | `vello_cpu`, `tiny-skia` | `x/image/vector`, third-party |
-| Browser / WASM target | First-class `wasm32`, small binaries | Supported, large binaries (runtime + GC) |
-| Untrusted input (fuzzing) | Memory-safe; `cargo-fuzz` | Memory-safe; built-in `go test -fuzz` |
-| Development velocity | Slower compiles, steeper curve | Fast, simple |
-
-**Recommendation: Rust.** The renderer is half of the product, and only Rust offers a
-permissively licensed, pure-language rendering stack that can also ship as WASM for a
-browser-based viewer (documents never leave the user's machine). Go would be a good fit
-only for a server-side checker without rendering.
-
-## Architecture (proposed)
+## Architecture
 
 Cargo workspace:
 
 | Crate | Responsibility |
 | --- | --- |
-| `a11y-pdf-model` | Load PDFs (tolerant parsing with diagnostics), object access with object refs and byte offsets, catalog/metadata, structure tree (`StructTreeRoot`, `RoleMap`, `ParentTree`, MCIDs, OBJRs), marked-content extraction (`BDC`/`BMC`/`EMC`, `Artifact`), fonts and Unicode mapping |
-| `a11y-pdf-check` | Rule engine, rule catalogue (Matterhorn / PDF/UA clause references), results model (`pass` / `fail` / `needs-review`), reporters (JSON, text, HTML) |
-| `a11y-pdf-render` | Page rasterization (via `hayro`), accessibility overlays, logical view, screen-reader preview |
-| `a11y-pdf-cli` | `a11y-pdf check` and `a11y-pdf render` commands |
-| `a11y-pdf-wasm` | (later) WASM bindings for a web viewer |
+| `a11y-pdf-model` | PDF reading model for the checker: tolerant parsing with diagnostics, object references and byte offsets, catalog and metadata, structure tree, marked content, fonts and Unicode mapping |
+| `a11y-pdf-check` | Rule engine, PDF/UA-1 rule catalogue, results model (`pass` / `fail` / `needs-review`), reporters |
+| `a11y-pdf-render` | HTML to PDF/UA-1: HTML parsing, CSS, layout and pagination, semantic tagging, PDF writing |
+| `a11y-pdf-cli` | `a11y-pdf check <file.pdf>` and `a11y-pdf render <file.html> -o <file.pdf>` |
+| `tools/pac-runner` | Windows-only PAC automation and result normalizer |
 
 Design principles:
 
-1. **The checker never depends on the rasterizer.** Both consume the same document
-   model; the renderer additionally consumes check results to draw overlays.
-2. **Every finding carries evidence**: rule ID, standard reference, object reference,
+1. **Accessibility by construction.** The renderer refuses (or warns about, by
+   configuration) inputs that cannot produce a conformant PDF, such as a missing
+   `<title>`, missing `lang`, or images without `alt`. Its diagnostics use the checker's
+   rule IDs.
+2. **Self-verification.** The renderer can run the checker on its own output.
+3. **Every finding carries evidence**: rule ID, standard reference, object reference,
    page index, structure path and bounding box when available.
-3. **Machine vs. human checks are explicit.** Rules that need human judgment (alt text
-   quality, logical reading order, color contrast) emit `needs-review` items that the
-   renderer presents for review.
-4. **Tolerant and safe parsing.** Broken PDFs produce diagnostics, never panics;
-   fuzzing from the first milestone.
-5. **Offline and deterministic.** No network access; same input, same report.
+4. **Machine vs. human checks are explicit.** Rules that need human judgment emit
+   `needs-review` items.
+5. **Tolerant and safe parsing.** Broken PDFs produce diagnostics, never panics; fuzzing
+   from M0.
+6. **Offline and deterministic.** No network access, no JavaScript execution; same input,
+   same output.
+
+Scope details: [checker-scope.md](checker-scope.md), [renderer-scope.md](renderer-scope.md).
+
+## Reference checker: PAC, automated
+
+Facts gathered on 2026-11-30:
+
+- Current release: **PAC 2026** by axes4. Free, offline, closed source. Checks ISO 14289
+  (PDF/UA) and WCAG 2.2 AA, plus non-normative "quality checks".
+- **Windows only**; **no documented command-line or batch mode**.
+- The EULA forbids reverse engineering and redistributing the software; it does not
+  address scripted use or publishing reports.
+
+Automation plan:
+
+- `tools/pac-runner`, a Rust tool using Windows UI Automation (`uiautomation` crate 0.25;
+  PowerShell as fallback): for each PDF, open it in PAC, run the check, export the report,
+  and normalize the results to JSON (file, check, outcome, PAC version).
+- It runs on the owner's Windows machine. Claude Code reaches that machine from cloud
+  sessions through **Remote Control** (or runs there directly). UI automation needs an
+  unlocked, interactive desktop session while PAC runs.
+- To evaluate in M0: running PAC on a GitHub Actions Windows runner, which would make PAC
+  checks part of CI (feasibility and EULA compatibility to be confirmed).
+- PAC is a **black box**: compare outcomes only, never copy its rule texts or messages.
+  Only normalized results are committed; raw PAC reports stay out of this public
+  repository until their redistribution status is clear.
+- **veraPDF** (open source, command line) runs in Linux CI as the secondary oracle.
 
 ## Milestones
 
 | Milestone | Outcome |
 | --- | --- |
-| M0 Foundations | Library spike, parser decision (ADR), workspace + CI, test corpus, rule catalogue, PAC oracle on Windows |
-| M1 Document model | Object layer, structure tree, marked content, text and Unicode mapping |
-| M2 Checker MVP | PDF/UA-1 machine-checkable rules (scope in [checker-scope.md](checker-scope.md)), JSON/text reports, differential testing against PAC and veraPDF |
-| M3 Renderer | PNG page rendering, accessibility overlays, logical view, screen-reader preview |
-| M4 Release v0.1.0 | CLI, HTML report, documentation |
-| Later | WASM web viewer, PDF/UA-2 / WTPDF profile, WCAG 2.2 mapping |
+| M0 Foundations | Workspace + CI, checker parser spike, renderer engine spike, PAC automation, test corpus, rule catalogue, ADRs |
+| M1 Checker core | Object layer, structure tree, marked content, text and Unicode mapping |
+| M2 Checker rules → **v0.1.0** | PDF/UA-1 machine-checkable rules; **parity with PAC** on the corpus |
+| M3 Renderer → **v0.2.0** | HTML to PDF/UA-1; every fixture passes PAC and our checker with zero PDF/UA failures |
+| Later | PDF/UA-2 / WTPDF, WCAG 2.2 mapping, review viewer (page rendering with accessibility overlays), WASM build |
+
+Acceptance criteria:
+
+- **v0.1.0 (checker)**: for every corpus file, the set of failed machine-checkable PDF/UA
+  checks matches PAC's. Any remaining difference is listed as a known deviation with a
+  justification against the standard.
+- **v0.2.0 (renderer)**: every HTML fixture renders to a PDF with zero PDF/UA failures in
+  PAC and in our checker, and matches its visual reference.
 
 ```mermaid
 gantt
-    title a11y-pdf - initial plan
+    title a11y-pdf - plan
     dateFormat YYYY-MM-DD
     excludes weekends
     section M0 Foundations
-    Library spike hayro-lopdf-own parser :m0a, 2026-12-01, 7d
-    Workspace, CI, fuzz harness          :m0b, 2026-12-01, 5d
-    Test corpus and rule catalogue       :m0c, after m0b, 5d
-    PAC oracle setup on Windows          :m0e, after m0b, 5d
-    PAC and veraPDF result normalizers   :m0f, after m0e, 5d
-    Parser decision ADR                  :milestone, m0d, after m0a, 0d
-    section M1 Document model
-    Object layer and diagnostics         :m1a, after m0d, 10d
+    Workspace and CI                     :m0a, 2026-12-01, 3d
+    Checker parser spike                 :m0b, after m0a, 7d
+    Parser ADR                           :milestone, m0c, after m0b, 0d
+    Renderer engine spike                :m0d, after m0b, 10d
+    Renderer engine ADR                  :milestone, m0e, after m0d, 0d
+    PAC UI exploration and pac-runner    :m0f, 2026-12-01, 10d
+    Test corpus and rule catalogue       :m0g, after m0f, 5d
+    PAC and veraPDF normalizers          :m0h, after m0g, 5d
+    section M1 Checker core
+    Object layer and diagnostics         :m1a, after m0c, 10d
     Structure tree model                 :m1b, after m1a, 10d
     Marked content and text extraction   :m1c, after m1a, 15d
     Fonts and Unicode mapping            :m1d, after m1c, 7d
-    section M2 Checker MVP
+    section M2 Checker rules
     Rule engine and report model         :m2a, after m1b, 7d
     Document-level rules                 :m2b, after m2a, 5d
     Structure and semantics rules        :m2c, after m2b, 20d
     Content, fonts, annotations rules    :m2d, after m1d, 15d
-    Differential testing vs PAC, veraPDF :m2e, after m2c m2d m0f, 10d
+    PAC parity on corpus                 :m2e, after m2c m2d m0h, 10d
+    Checker v0.1.0                       :milestone, m2f, after m2e, 0d
     section M3 Renderer
-    Page rasterization                   :m3a, after m1c, 7d
-    Accessibility overlays               :m3b, after m3a, 10d
-    Logical view and SR preview          :m3c, after m3b, 10d
-    section M4 Release
-    CLI, HTML report, docs               :m4a, after m2e m3c, 7d
-    v0.1.0                               :milestone, m4b, after m4a, 0d
+    Semantic mapping and tag tree        :m3a, after m2f, 10d
+    Page model and pagination            :m3b, after m3a, 15d
+    Text, fonts, images, links           :m3c, after m3a, 15d
+    Lists, tables, artifacts             :m3d, after m3b, 15d
+    Verification loop with PAC           :m3e, after m3c m3d, 10d
+    Renderer v0.2.0                      :milestone, m3f, after m3e, 0d
     section Later
-    WASM build and web viewer            :l1, after m4b, 20d
-    PDF/UA-2 and WTPDF profile           :l2, after m4b, 30d
+    PDF/UA-2 and WTPDF                   :l1, after m3f, 30d
+    Review viewer and WASM               :l2, after m3f, 30d
 ```
 
-## M0 spike questions
-
-The spike decides whether to build on `hayro-syntax` / `hayro-interpret`, `lopdf`, or
-an own parser. Each candidate is evaluated on:
-
-- Object-level access to raw dictionaries, object numbers and byte offsets (evidence).
-- Tolerance to broken files (bad xref, wrong stream lengths) and error reporting.
-- Access to marked-content operators and MCIDs while interpreting content streams,
-  including inside form XObjects.
-- Glyph-level text with Unicode mapping (`ToUnicode`, encodings) and glyph bounding boxes.
-- API stability (pre-1.0 crates) and WASM compatibility.
+The renderer track is scheduled after the checker release; with parallel work it can
+start right after the renderer engine ADR.
 
 ## Risks
 
 | Risk | Mitigation |
 | --- | --- |
-| Breadth of the PDF spec (fonts, encodings, filters, broken files) | Reuse the `hayro` / `fontations` stack instead of reimplementing; fuzz from M0 |
-| `hayro` is pre-1.0 (API churn) | Thin adapter layer in `a11y-pdf-model`; pinned versions |
-| Marked-content data may not be exposed by existing interpreters | Spike in M0; fallback: own content-stream tokenizer on top of `hayro-syntax` |
-| Access to standards (ISO 14289-1 and ISO 32000 are not all free) | Matterhorn Protocol (free) as primary rule source; ISO 32000-2 via PDF Association sponsored access |
-| Licensing of reference material (veraPDF profiles and corpus) | Verify licenses before importing; never copy GPL code |
-| Many checks need human judgment | First-class `needs-review` results and renderer review UI |
-| PAC is Windows-only with no documented CLI | Evaluate automation paths in M0; manual export as fallback; veraPDF covers CI |
-| PAC results change between PAC versions | Record the PAC version with every stored expectation |
-| PAC EULA (no reverse engineering; reports not addressed) | Black-box comparison only; keep raw reports out of the public repository |
+| HTML/CSS is enormous; pagination (fragmenting blocks and tables across pages) is the hardest part | Define a supported subset in [renderer-scope.md](renderer-scope.md); engine spike in M0 |
+| Existing Rust HTML-to-PDF engines (`fulgur`, `fullbleed`) already claim tagged output | Evaluate them in the spike as foundations or benchmarks; differentiate on PAC-verified conformance |
+| Breadth of the PDF spec on the checker side (fonts, encodings, broken files) | Reuse the `hayro` / `fontations` stack; fuzz from M0 |
+| Key crates are pre-1.0 (`hayro`, `krilla`, `blitz`, `parley`) | Thin adapter layers; pinned versions |
+| `stylo`, `cssparser`, `selectors` are MPL-2.0 (file-level copyleft) | Compatible as unmodified dependencies; record in the license decision |
+| PAC is Windows-only, has no CLI, and UI automation is fragile across PAC versions | Pin the PAC version; smoke test of `pac-runner` per version; manual export as fallback |
+| PAC needs an unlocked Windows desktop | Schedule PAC runs; evaluate a Windows CI runner |
+| PAC EULA (no reverse engineering; reports not addressed) | Black-box comparison; keep raw reports out of the public repository |
+| Many checks need human judgment | First-class `needs-review` results |
 
 ## Open questions
 
-1. Confirm **Rust** (recommended) over Go.
-2. Confirm the meaning of "renderer" (visual pages + overlays + logical view).
-3. Primary delivery: CLI/library first and web viewer later, or web viewer as the main product?
-4. Standards for v0.1: PDF/UA-1 only, or also PDF/UA-2 / WCAG 2.2 from the start?
-5. Project license (Rust convention: dual MIT / Apache-2.0).
-6. PAC setup: which Windows machine runs PAC 2026, and does the owner prefer running
-   Claude Code there or attaching it to cloud sessions through Remote Control?
-7. Is parity with PAC on the machine-checkable PDF/UA checks the acceptance criterion
-   for v0.1.0?
+1. Project license (proposal: MIT OR Apache-2.0).
+2. Renderer use case and input: full web pages, or documents authored for print (reports,
+   invoices, books) with semantic HTML and print CSS? This defines the CSS subset.
+3. Windows machine for PAC: connect it to the cloud sessions through Remote Control.

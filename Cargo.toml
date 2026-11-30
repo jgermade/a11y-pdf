@@ -1,0 +1,23 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.92"
+repository = "https://github.com/jgermade/a11y-pdf"
+# License pending (proposal: MIT OR Apache-2.0); nothing is published until it is set.
+publish = false
+
+[workspace.dependencies]
+a11y-pdf-model = { path = "crates/a11y-pdf-model" }
+a11y-pdf-check = { path = "crates/a11y-pdf-check" }
+a11y-pdf-render = { path = "crates/a11y-pdf-render" }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }

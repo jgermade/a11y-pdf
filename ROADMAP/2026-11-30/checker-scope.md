@@ -4,16 +4,46 @@ The first target standard is **PDF/UA-1 (ISO 14289-1)**, using the PDF Associati
 **Matterhorn Protocol** (31 checkpoints, 136 failure conditions) as the rule catalogue.
 Each failure condition is either machine-checkable or requires human judgment.
 
+**Acceptance criterion (owner decision):** parity with PAC. For every corpus file, the
+set of failed machine-checkable PDF/UA checks matches PAC's. Any remaining difference is
+listed as a known deviation with a justification against the standard.
+
+## Schedule
+
+Detail of milestones M1 and M2 from the [overview](overview.md) (anchored on the parser
+ADR, 2026-12-15).
+
+```mermaid
+gantt
+    title Checker - M1 and M2
+    dateFormat YYYY-MM-DD
+    excludes weekends
+    section M1 Checker core
+    Object layer and diagnostics         :c1, 2026-12-15, 10d
+    Structure tree model                 :c2, after c1, 10d
+    Marked content and text extraction   :c3, after c1, 15d
+    Fonts and Unicode mapping            :c4, after c3, 7d
+    section M2 Checker rules
+    Rule engine and report model         :c5, after c2, 7d
+    Document-level rules                 :c6, after c5, 5d
+    Structure and semantics rules        :c7, after c6, 20d
+    Content, fonts, annotations rules    :c8, after c4, 15d
+    PAC parity on corpus                 :c9, after c7 c8, 10d
+    Checker v0.1.0                       :milestone, c10, after c9, 0d
+```
+
+## Coverage
+
 Coverage levels for v0.1.0:
 
 - **Machine** — automated rule emitting `pass` / `fail` with evidence.
-- **Review** — the checker emits `needs-review` items and the renderer highlights the
-  relevant content for a human reviewer.
+- **Review** — the checker emits `needs-review` items for a human reviewer.
 - **Later** — out of scope for v0.1.0.
 
 > The checkpoint list below must be verified against the published Matterhorn Protocol
 > during M0 (task "Test corpus and rule catalogue"), when the exact failure-condition
-> IDs are imported into the rule catalogue.
+> IDs are imported into the rule catalogue. The mapping between PAC's checks and
+> Matterhorn failure conditions is not published by axes4 and is built in the same task.
 
 | # | Checkpoint | v0.1.0 coverage |
 | --- | --- | --- |
@@ -49,6 +79,9 @@ Coverage levels for v0.1.0:
 | 30 | XObjects | Machine: reference XObjects, marked content in form XObjects |
 | 31 | Fonts | Machine: font embedding and font program consistency (partial) |
 
+Checkpoints that PAC checks automatically but that are listed here as Review or Later
+are promoted to Machine if needed to reach parity.
+
 ## Rule model
 
 Each rule in the catalogue declares:
@@ -57,27 +90,27 @@ Each rule in the catalogue declares:
 | --- | --- |
 | `id` | `pdfua1.13-004` |
 | `standard_refs` | Matterhorn failure condition, ISO 14289-1 clause, WCAG 2.2 success criterion |
-| `oracle_refs` | Equivalent PAC check name and veraPDF rule ID, used for differential testing |
+| `oracle_refs` | Equivalent PAC check and veraPDF rule ID, used for differential testing |
 | `kind` | `machine` or `human` |
 | `severity` | `error`, `warning`, `info` |
 | `scope` | `document`, `page`, `struct-element`, `content`, `annotation`, `font` |
 
 Each result carries: rule ID, outcome (`pass` / `fail` / `needs-review`), message,
-object reference, page index, structure path and bounding box when available.
+object reference, page index, structure path and bounding box when available. The
+renderer reports its own diagnostics with the same rule IDs.
 
 ## Reference oracles
 
-- **PAC 2026** (primary reference, Windows only): every corpus file is checked with PAC;
-  normalized outcomes (file, check, outcome, PAC version) are stored as expectations.
-  Mismatches are triaged as *our bug*, *PAC difference documented*, or *out of scope*.
-- **veraPDF** (secondary, runs in CI): PDF/UA-1 machine checks on every change.
-
-Whether PAC's PDF/UA checks map one-to-one onto Matterhorn failure conditions is not
-stated in PAC's public documentation; the mapping is built during M0.
+- **PAC 2026** (primary reference, Windows only, automated by `tools/pac-runner`): every
+  corpus file is checked with PAC; normalized outcomes (file, check, outcome, PAC version)
+  are stored as expectations. Mismatches are triaged as *our bug*, *known PAC deviation*
+  (documented), or *out of scope*.
+- **veraPDF** (secondary, Linux CI): PDF/UA-1 machine checks on every change.
 
 ## Test corpus
 
 - veraPDF test corpus (PDF/UA-1 section, organized by Matterhorn checkpoint), subject to
   license verification in M0.
-- Hand-made minimal fixtures for each rule (generated, e.g. with `krilla` / `pdf-writer`).
+- Hand-made minimal fixtures for each rule (generated with `krilla` / `pdf-writer`).
+- PDFs produced by the renderer and by other HTML-to-PDF engines.
 - Real-world documents (with permission) for regression tests and fuzzing seeds.
