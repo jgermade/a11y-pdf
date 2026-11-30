@@ -33,13 +33,15 @@ flowchart LR
 | Language | **Rust** |
 | Renderer | **HTML to accessible PDF** (PDF/UA-1) |
 | Renderer coverage | **Full HTML/CSS support**: documents authored for print *and* arbitrary web pages |
+| JavaScript | **Not executed**: HTML is rendered as delivered |
 | Reference checker | **PAC**, automated on Windows |
 | Checker v0.1.0 acceptance | **Parity with PAC** on the machine-checkable PDF/UA checks over the test corpus |
 | License | **MIT** |
 
 Full HTML/CSS support is a browser-grade goal. It rules out a home-grown style and layout
-engine: the renderer must build on a browser CSS engine (`stylo`, Firefox's style system,
-used by Blitz) or on a browser (Chromium). The M0 spike decides between them. Coverage
+engine: the renderer builds on a browser CSS engine (`stylo`, Firefox's style system,
+used by Blitz). Since JavaScript is not needed, a full browser (Chromium) is not required
+in production; it is kept only as a visual reference in tests. Coverage
 is measured continuously with the **web-platform-tests (WPT)** CSS reftests plus a
 paged-media test set, and grows release after release.
 
@@ -80,9 +82,8 @@ Design principles:
    `needs-review` items.
 5. **Tolerant and safe parsing.** Broken PDFs produce diagnostics, never panics; fuzzing
    from M0.
-6. **Deterministic by default.** Same input, same output. Loading remote resources
-   (stylesheets, images, fonts) over the network is opt-in; whether JavaScript is
-   executed is an open question.
+6. **Deterministic by default.** Same input, same output. No JavaScript execution.
+   Loading remote resources (stylesheets, images, fonts) over the network is opt-in.
 
 Scope details: [checker-scope.md](checker-scope.md), [renderer-scope.md](renderer-scope.md).
 
@@ -119,7 +120,7 @@ Automation plan:
 | M1 Checker core | Object layer, structure tree, marked content, text and Unicode mapping |
 | M2 Checker rules → **v0.1.0** | PDF/UA-1 machine-checkable rules; **parity with PAC** on the corpus |
 | M3 Renderer → **v0.2.0** | HTML to PDF/UA-1 on the chosen engine; paged media; WPT coverage baseline; every fixture passes PAC and our checker with zero PDF/UA failures |
-| Later | CSS coverage growth toward full support (continuous, tracked with WPT), JavaScript execution (if decided), PDF/UA-2 / WTPDF, WCAG 2.2 mapping, review viewer, WASM build |
+| Later | CSS coverage growth toward full support (continuous, tracked with WPT), PDF/UA-2 / WTPDF, WCAG 2.2 mapping, review viewer, WASM build |
 
 Acceptance criteria:
 
@@ -179,8 +180,8 @@ coverage keeps growing after v0.2.0 and is reported with every release.
 
 | Risk | Mitigation |
 | --- | --- |
-| Full HTML/CSS support is a multi-year, browser-grade effort | Build on a browser CSS engine (`stylo`) or a browser (Chromium) instead of a home-grown engine; measure with WPT and publish coverage |
-| Pagination (fragmenting blocks, tables, flex and grid across pages) is not provided by Blitz or Taffy | Own paged-media layer on top of the engine; dedicated test set; Chromium backend as comparison |
+| Full HTML/CSS support is a multi-year, browser-grade effort | Build on a browser CSS engine (`stylo`) instead of a home-grown engine; measure with WPT and publish coverage |
+| Pagination (fragmenting blocks, tables, flex and grid across pages) is not provided by Blitz or Taffy | Own paged-media layer on top of the engine; dedicated test set; Chromium as visual reference |
 | Existing Rust HTML-to-PDF engines (`fulgur`, `fullbleed`) already claim tagged output | Evaluate them in the spike as foundations or benchmarks; differentiate on PAC-verified conformance |
 | Breadth of the PDF spec on the checker side (fonts, encodings, broken files) | Reuse the `hayro` / `fontations` stack; fuzz from M0 |
 | Key crates are pre-1.0 (`hayro`, `krilla`, `blitz`, `parley`) | Thin adapter layers; pinned versions |
@@ -192,7 +193,4 @@ coverage keeps growing after v0.2.0 and is reported with every release.
 
 ## Open questions
 
-1. JavaScript: many web pages build their content with scripts. Execute JavaScript
-   (only realistic with the Chromium backend), or render the HTML as delivered and
-   accept pre-rendered HTML for script-built pages?
-2. Windows machine for PAC: connect it to the cloud sessions through Remote Control.
+1. Windows machine for PAC: connect it to the cloud sessions through Remote Control.

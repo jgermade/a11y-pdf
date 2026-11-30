@@ -45,7 +45,9 @@ gantt
   (PNG, JPEG, GIF, WebP, SVG) and web fonts (`@font-face`).
 - **Resources**: loaded through a pluggable fetcher. Local files by default; network
   access is opt-in (`--allow-network`), keeping default runs deterministic.
-- **JavaScript**: open question (see below).
+- **JavaScript**: not executed (owner decision). HTML is rendered as delivered, parsed
+  with scripting disabled: `<script>` is ignored and `<noscript>` content is rendered.
+  Pages whose content is built by scripts must be pre-rendered by the user.
 - **Output**: PDF 1.7 conforming to PDF/UA-1: tagged, fonts embedded with Unicode
   mappings, XMP metadata with the PDF/UA identifier.
 
@@ -58,10 +60,11 @@ option.
 | --- | --- | --- | --- |
 | A. Blitz (recommended starting point) | `blitz-dom` = `html5ever` + `stylo` (Firefox's CSS engine) + `taffy` (block, flex, grid) + `parley` (text). Own paged-media layer, tagging and `krilla` output | Pure Rust; browser-grade CSS cascade; full control of the structure tree; WASM possible | Blitz is pre-1.0; layout coverage is behind browsers; no pagination or fragmentation |
 | B. `fulgur` | Existing Blitz-based HTML-to-PDF engine (MIT OR Apache-2.0) that claims tagged PDF / PDF/UA-1 output; build on it or contribute | Paged media already started | Young third-party project (created 2026-03); we would depend on its design choices |
-| C. Chromium backend | Drive headless Chromium over the DevTools protocol (`chromiumoxide` 0.9.1), export with Chromium's tagged-PDF option, then fix the structure tree and metadata in Rust to reach PDF/UA-1 | Complete CSS and JavaScript support today | Not pure Rust; heavy runtime dependency; no WASM; limited control over tagging; output must be repaired after the fact |
+| C. Chromium (reference only) | Headless Chromium over the DevTools protocol (`chromiumoxide` 0.9.1) | Complete CSS today; useful as visual reference in tests | Not pure Rust; heavy runtime dependency; no WASM; limited control over tagging |
 
-A and C are not exclusive: C can serve as a reference renderer for comparison, or as a
-second backend for script-heavy pages, behind the same tagging and verification layer.
+With JavaScript out of scope, Chromium's main advantage disappears: it is not a
+production backend. It remains a reference renderer to compare layouts in tests. The
+spike decides between A and B.
 
 Evaluation criteria:
 
@@ -130,8 +133,4 @@ Reported with the checker's rule IDs; errors stop the render unless configured o
   reference images.
 - Coverage: WPT CSS reftests rendered to PDF, rasterized, and compared with their
   references; pass rates are tracked per suite and published with every release.
-
-## Open question
-
-JavaScript: execute it (realistic only with the Chromium backend), or render HTML as
-delivered and accept pre-rendered HTML for script-built pages?
+  WPT tests that depend on JavaScript are excluded from the count.
