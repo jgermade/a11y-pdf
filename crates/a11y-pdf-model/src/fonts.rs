@@ -50,6 +50,9 @@ pub struct EmbeddedProgram {
     pub obj: Option<ObjRef>,
     /// Whether the stream data could be decoded.
     pub decodable: bool,
+    /// For TrueType programs (`/FontFile2`): the (platform, encoding) pairs of the `cmap`
+    /// table subtables. `None` when the table cannot be read.
+    pub cmap_subtables: Option<Vec<(u16, u16)>>,
 }
 
 /// The `/Encoding` of a font.
@@ -74,6 +77,12 @@ pub enum FontEncoding {
         name: Option<String>,
         /// `/UseCMap`, if it names a predefined CMap.
         use_cmap: Option<String>,
+        /// `/WMode` of the stream dictionary.
+        dict_wmode: Option<i64>,
+        /// `/WMode` defined in the CMap program.
+        program_wmode: Option<i64>,
+        /// CMap named by `usecmap` in the CMap program.
+        program_use_cmap: Option<String>,
     },
     /// Anything else.
     Invalid,
@@ -124,6 +133,18 @@ pub struct CidFontInfo {
     pub embedded: Option<EmbeddedProgram>,
     /// Whether `/FontDescriptor /CIDSet` is present.
     pub has_cid_set: bool,
+    /// CIDs present in the embedded program but not identified by `CIDSet`. `None` when
+    /// there is no `CIDSet` or the program cannot be read.
+    pub cid_set_missing: Option<usize>,
+}
+
+/// Difference between a font's `CharSet` and the glyph names of its embedded program.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CharSetDiff {
+    /// Glyphs of the program that `CharSet` does not list.
+    pub missing: Vec<String>,
+    /// Names listed in `CharSet` that the program does not have.
+    pub extra: Vec<String>,
 }
 
 /// How a font is used in the document.
@@ -144,6 +165,14 @@ pub struct FontUsage {
     pub collection_mapped_glyphs: usize,
     /// Glyphs that resolve to glyph 0 (`.notdef`).
     pub notdef_glyphs: usize,
+    /// Rendered glyphs whose dictionary width differs from the embedded TrueType program's
+    /// advance by more than one unit (1/1000 em).
+    pub width_mismatches: usize,
+    /// Glyphs whose Unicode value contains U+0000, U+FEFF or U+FFFE.
+    pub invalid_unicode_glyphs: usize,
+    /// Rendered glyphs (not in text rendering mode 3) that resolve to glyph 0: the code has
+    /// no glyph in the font program.
+    pub rendered_notdef_glyphs: usize,
 }
 
 /// A font used for text, with the dictionary facts relevant to accessibility.
@@ -171,6 +200,9 @@ pub struct FontInfo {
     pub descendant: Option<CidFontInfo>,
     /// Character collection of the encoding CMap, when known.
     pub cmap_system_info: Option<CidSystemInfo>,
+    /// `CharSet` compared with the embedded Type 1 or CFF program (simple fonts). `None`
+    /// when there is no `CharSet` or the program cannot be read.
+    pub charset: Option<CharSetDiff>,
     /// Usage.
     pub usage: FontUsage,
 }
@@ -222,11 +254,15 @@ fn embedded(descriptor: &Dict<'_>) -> Option<EmbeddedProgram> {
     .into_iter()
     .find_map(|(k, key)| {
         let stream = descriptor.get::<Stream<'_>>(k)?;
+        let data = stream.decoded().ok();
         Some(EmbeddedProgram {
             key,
             subtype: name(stream.dict(), b"Subtype"),
             obj: descriptor.get_ref(k).map(ObjRef::from),
-            decodable: stream.decoded().is_ok(),
+            decodable: data.is_some(),
+            cmap_subtables: (key == FontFileKey::FontFile2)
+                .then(|| data.as_deref().and_then(truetype::cmap_subtables))
+                .flatten(),
         })
     })
 }
@@ -251,11 +287,20 @@ pub(crate) fn read_font(dict: &Dict<'_>, key: FontKey, resource_name: &str) -> F
                 })
                 .unwrap_or_default(),
         },
-        Some(Object::Stream(s)) => FontEncoding::CMapStream {
-            obj: dict.get_ref(b"Encoding").map(ObjRef::from),
-            name: name(s.dict(), b"CMapName"),
-            use_cmap: name(s.dict(), b"UseCMap"),
-        },
+        Some(Object::Stream(s)) => {
+            let program = s
+                .decoded()
+                .map(|d| String::from_utf8_lossy(&d).into_owned())
+                .unwrap_or_default();
+            FontEncoding::CMapStream {
+                obj: dict.get_ref(b"Encoding").map(ObjRef::from),
+                name: name(s.dict(), b"CMapName"),
+                use_cmap: name(s.dict(), b"UseCMap"),
+                dict_wmode: s.dict().get(b"WMode"),
+                program_wmode: cmap_program_wmode(&program),
+                program_use_cmap: cmap_program_use_cmap(&program),
+            }
+        }
         Some(_) => FontEncoding::Invalid,
     };
     let cmap_system_info = match dict.get::<Object<'_>>(b"Encoding") {
@@ -287,6 +332,7 @@ pub(crate) fn read_font(dict: &Dict<'_>, key: FontKey, resource_name: &str) -> F
                 flags: desc.as_ref().and_then(|d| d.get(b"Flags")),
                 embedded: desc.as_ref().and_then(embedded),
                 has_cid_set: desc.as_ref().is_some_and(|d| d.contains_key(b"CIDSet")),
+                cid_set_missing: desc.as_ref().and_then(|d| cid_set_missing(&cid, d)),
             }
         });
     FontInfo {
@@ -303,6 +349,7 @@ pub(crate) fn read_font(dict: &Dict<'_>, key: FontKey, resource_name: &str) -> F
         embedded: descriptor.as_ref().and_then(embedded),
         descendant,
         cmap_system_info,
+        charset: descriptor.as_ref().and_then(charset_diff),
         usage: FontUsage::default(),
     }
 }
@@ -412,6 +459,17 @@ impl FontCodec {
         }
     }
 
+    /// CID of a code, for composite fonts.
+    pub(crate) fn cid(&self, code: u32) -> Option<u32> {
+        match self {
+            Self::Simple => None,
+            Self::Composite { cmap, .. } => {
+                let cmap = cmap.as_ref()?;
+                (1..=4).find_map(|n| cmap.lookup_cid_code(code, n))
+            }
+        }
+    }
+
     /// Unicode of a code through the character collection, for composite fonts with a
     /// CJK collection and no other mapping.
     pub(crate) fn collection_unicode(&self, code: u32) -> Option<String> {
@@ -432,6 +490,297 @@ impl FontCodec {
 
 fn be(bytes: &[u8]) -> u32 {
     bytes.iter().fold(0, |acc, &b| (acc << 8) | u32::from(b))
+}
+
+/// Glyph names of an embedded Type 1 (`/FontFile`) or CFF (`/FontFile3 /Type1C`) program,
+/// without `.notdef`.
+fn program_glyph_names(descriptor: &Dict<'_>) -> Option<Vec<String>> {
+    use read_fonts::ps::cff::CffFontRef;
+    use read_fonts::ps::type1::Type1Font;
+    use read_fonts::types::GlyphId;
+    let names: Vec<String> = if let Some(s) = descriptor.get::<Stream<'_>>(b"FontFile") {
+        let font = Type1Font::new(&s.decoded().ok()?).ok()?;
+        (0..font.num_glyphs())
+            .filter_map(|g| font.glyph_name(GlyphId::new(g)).map(str::to_string))
+            .collect()
+    } else {
+        let s = descriptor.get::<Stream<'_>>(b"FontFile3")?;
+        if s.dict().get::<Name<'_>>(b"Subtype").as_deref() != Some(b"Type1C".as_slice()) {
+            return None;
+        }
+        let data = s.decoded().ok()?;
+        let font = CffFontRef::new_cff(&data, 0, None).ok()?;
+        font.charset()?
+            .iter()
+            .filter_map(|(_, sid)| {
+                font.string(sid)
+                    .map(|n| String::from_utf8_lossy(n).into_owned())
+            })
+            .collect()
+    };
+    Some(names.into_iter().filter(|n| n != ".notdef").collect())
+}
+
+fn charset_diff(descriptor: &Dict<'_>) -> Option<CharSetDiff> {
+    let declared = descriptor.get::<hayro_syntax::object::String<'_>>(b"CharSet")?;
+    let declared: std::collections::BTreeSet<String> = String::from_utf8_lossy(declared.as_bytes())
+        .split('/')
+        .map(str::trim)
+        .filter(|n| !n.is_empty() && *n != ".notdef")
+        .map(str::to_string)
+        .collect();
+    let program: std::collections::BTreeSet<String> =
+        program_glyph_names(descriptor)?.into_iter().collect();
+    Some(CharSetDiff {
+        missing: program.difference(&declared).cloned().collect(),
+        extra: declared.difference(&program).cloned().collect(),
+    })
+}
+
+/// CIDs (other than 0) present in the embedded program of a CIDFont.
+fn program_cids(cid_font: &Dict<'_>, descriptor: &Dict<'_>) -> Option<Vec<u32>> {
+    if let Some(s) = descriptor.get::<Stream<'_>>(b"FontFile2") {
+        let glyphs = truetype::num_glyphs(&s.decoded().ok()?)?;
+        return Some(match cid_font.get::<Stream<'_>>(b"CIDToGIDMap") {
+            Some(map) => {
+                let map = map.decoded().ok()?;
+                map.chunks_exact(2)
+                    .enumerate()
+                    .filter(|(_, g)| {
+                        let g = u32::from(u16::from_be_bytes([g[0], g[1]]));
+                        g != 0 && g < glyphs
+                    })
+                    .map(|(cid, _)| cid as u32)
+                    .filter(|&c| c != 0)
+                    .collect()
+            }
+            None => (1..glyphs).collect(),
+        });
+    }
+    let s = descriptor.get::<Stream<'_>>(b"FontFile3")?;
+    let data = s.decoded().ok()?;
+    let font = read_fonts::ps::cff::CffFontRef::new_cff(&data, 0, None).ok()?;
+    if !font.is_cid() {
+        return None;
+    }
+    Some(
+        font.charset()?
+            .iter()
+            .map(|(_, sid)| u32::from(sid.to_u16()))
+            .filter(|&c| c != 0)
+            .collect(),
+    )
+}
+
+fn cid_set_missing(cid_font: &Dict<'_>, descriptor: &Dict<'_>) -> Option<usize> {
+    let bits = descriptor.get::<Stream<'_>>(b"CIDSet")?.decoded().ok()?;
+    let set = |cid: u32| {
+        bits.get(cid as usize / 8)
+            .is_some_and(|b| b & (0x80 >> (cid % 8)) != 0)
+    };
+    Some(
+        program_cids(cid_font, descriptor)?
+            .into_iter()
+            .filter(|&c| !set(c))
+            .count(),
+    )
+}
+
+/// `/WMode n def` in a CMap program.
+fn cmap_program_wmode(program: &str) -> Option<i64> {
+    let i = program.find("/WMode")?;
+    program[i + 6..].split_whitespace().next()?.parse().ok()
+}
+
+/// `/Name usecmap` in a CMap program.
+fn cmap_program_use_cmap(program: &str) -> Option<String> {
+    let i = program.find("usecmap")?;
+    let before = program[..i].trim_end();
+    let name = before.rsplit(|c: char| c.is_whitespace()).next()?;
+    name.strip_prefix('/').map(str::to_string)
+}
+
+/// Dictionary widths of a font (`/Widths` or `/W`).
+enum DictWidths {
+    Simple {
+        first_char: u32,
+        widths: Vec<f32>,
+        missing: f32,
+    },
+    Cid {
+        widths: std::collections::HashMap<u32, f32>,
+        default: f32,
+    },
+}
+
+/// Compares dictionary widths with the advances of an embedded TrueType program.
+pub(crate) struct WidthCheck {
+    dict: DictWidths,
+    metrics: truetype::Metrics,
+}
+
+impl WidthCheck {
+    /// Builds the check for fonts whose program is an embedded TrueType (`/FontFile2`):
+    /// simple TrueType fonts and `CIDFontType2` descendants.
+    pub(crate) fn new(dict: &Dict<'_>) -> Option<Self> {
+        let composite = dict.get::<Name<'_>>(b"Subtype").as_deref() == Some(b"Type0".as_slice());
+        let font = if composite {
+            dict.get::<Array<'_>>(b"DescendantFonts")?
+                .iter::<Dict<'_>>()
+                .next()?
+        } else {
+            dict.clone()
+        };
+        let descriptor = font.get::<Dict<'_>>(b"FontDescriptor")?;
+        let program = descriptor.get::<Stream<'_>>(b"FontFile2")?.decoded().ok()?;
+        let metrics = truetype::metrics(&program)?;
+        let widths = if composite {
+            DictWidths::Cid {
+                widths: cid_widths(font.get::<Array<'_>>(b"W")),
+                default: font.get::<f32>(b"DW").unwrap_or(1000.0),
+            }
+        } else {
+            DictWidths::Simple {
+                first_char: font.get(b"FirstChar")?,
+                widths: font.get::<Array<'_>>(b"Widths")?.iter::<f32>().collect(),
+                missing: descriptor.get(b"MissingWidth").unwrap_or(0.0),
+            }
+        };
+        Some(Self {
+            dict: widths,
+            metrics,
+        })
+    }
+
+    /// Whether the dictionary width of `code` (CID `cid` for composite fonts) differs from
+    /// the program advance of glyph `gid` by more than one unit.
+    pub(crate) fn mismatch(&self, code: u32, cid: Option<u32>, gid: u32) -> bool {
+        let dict = match &self.dict {
+            DictWidths::Simple {
+                first_char,
+                widths,
+                missing,
+            } => code
+                .checked_sub(*first_char)
+                .and_then(|i| widths.get(i as usize).copied())
+                .unwrap_or(*missing),
+            DictWidths::Cid { widths, default } => cid
+                .and_then(|c| widths.get(&c).copied())
+                .unwrap_or(*default),
+        };
+        let Some(program) = self.metrics.advance(gid) else {
+            return false;
+        };
+        (program - dict).abs() > 1.0
+    }
+}
+
+/// Parses a `/W` array: `c [w1 w2 ...]` and `c_first c_last w` entries.
+fn cid_widths(w: Option<Array<'_>>) -> std::collections::HashMap<u32, f32> {
+    let mut out = std::collections::HashMap::new();
+    let Some(w) = w else { return out };
+    let items: Vec<Object<'_>> = w.iter::<Object<'_>>().collect();
+    let mut i = 0;
+    while i < items.len() {
+        let Object::Number(first) = &items[i] else {
+            break;
+        };
+        let first = first.as_f64() as u32;
+        match items.get(i + 1) {
+            Some(Object::Array(list)) => {
+                for (k, v) in list.iter::<f32>().enumerate() {
+                    out.insert(first + k as u32, v);
+                }
+                i += 2;
+            }
+            Some(Object::Number(last)) => {
+                let Some(Object::Number(v)) = items.get(i + 2) else {
+                    break;
+                };
+                let last = (last.as_f64() as u32).min(first.saturating_add(65_535));
+                for c in first..=last {
+                    out.insert(c, v.as_f32());
+                }
+                i += 3;
+            }
+            _ => break,
+        }
+    }
+    out
+}
+
+/// Minimal TrueType table reading: `cmap` subtable list and horizontal metrics.
+pub(crate) mod truetype {
+    fn u16_at(d: &[u8], o: usize) -> Option<u16> {
+        Some(u16::from_be_bytes(d.get(o..o + 2)?.try_into().ok()?))
+    }
+
+    fn u32_at(d: &[u8], o: usize) -> Option<u32> {
+        Some(u32::from_be_bytes(d.get(o..o + 4)?.try_into().ok()?))
+    }
+
+    /// Offset and length of a table.
+    fn table(d: &[u8], tag: &[u8; 4]) -> Option<(usize, usize)> {
+        let base = if d.starts_with(b"ttcf") {
+            u32_at(d, 12)? as usize
+        } else {
+            0
+        };
+        let count = u16_at(d, base + 4)? as usize;
+        (0..count).find_map(|i| {
+            let rec = base + 12 + 16 * i;
+            (d.get(rec..rec + 4)? == tag)
+                .then(|| Some((u32_at(d, rec + 8)? as usize, u32_at(d, rec + 12)? as usize)))
+                .flatten()
+        })
+    }
+
+    /// (platform, encoding) of every `cmap` subtable.
+    pub(crate) fn cmap_subtables(d: &[u8]) -> Option<Vec<(u16, u16)>> {
+        let (o, _) = table(d, b"cmap")?;
+        let n = u16_at(d, o + 2)? as usize;
+        (0..n.min(1024))
+            .map(|i| Some((u16_at(d, o + 4 + 8 * i)?, u16_at(d, o + 6 + 8 * i)?)))
+            .collect()
+    }
+
+    /// `numGlyphs` of the `maxp` table.
+    pub(crate) fn num_glyphs(d: &[u8]) -> Option<u32> {
+        let (o, _) = table(d, b"maxp")?;
+        u16_at(d, o + 4).map(u32::from)
+    }
+
+    /// Advances in 1/1000 em.
+    pub(crate) struct Metrics {
+        units_per_em: f32,
+        advances: Vec<u16>,
+    }
+
+    impl Metrics {
+        pub(crate) fn advance(&self, gid: u32) -> Option<f32> {
+            let a = self
+                .advances
+                .get(gid as usize)
+                .or_else(|| self.advances.last())?;
+            Some(f32::from(*a) * 1000.0 / self.units_per_em)
+        }
+    }
+
+    pub(crate) fn metrics(d: &[u8]) -> Option<Metrics> {
+        let (head, _) = table(d, b"head")?;
+        let units_per_em = f32::from(u16_at(d, head + 18)?);
+        let (hhea, _) = table(d, b"hhea")?;
+        let count = u16_at(d, hhea + 34)? as usize;
+        let (hmtx, len) = table(d, b"hmtx")?;
+        let count = count.min(len / 4);
+        let advances = (0..count)
+            .map(|i| u16_at(d, hmtx + 4 * i))
+            .collect::<Option<Vec<_>>>()?;
+        (units_per_em > 0.0 && !advances.is_empty()).then_some(Metrics {
+            units_per_em,
+            advances,
+        })
+    }
 }
 
 #[cfg(test)]

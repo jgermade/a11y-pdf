@@ -132,6 +132,21 @@ pub struct StructElem {
     pub has_parent_entry: bool,
     /// `/Role` of a `PrintField` attribute object (`/A`), if any.
     pub print_field_role: Option<String>,
+    /// Attributes with owner `Table` (from `/A` or attribute classes `/C`).
+    pub table: TableAttributes,
+}
+
+/// Table attributes of a structure element (ISO 32000-1, 14.8.5.7).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TableAttributes {
+    /// `RowSpan`.
+    pub row_span: Option<i64>,
+    /// `ColSpan`.
+    pub col_span: Option<i64>,
+    /// `Scope` (`Row`, `Column` or `Both`).
+    pub scope: Option<String>,
+    /// `Headers`: IDs of the header cells, as raw bytes.
+    pub headers: Vec<Vec<u8>>,
 }
 
 /// Value of a parent tree entry.
@@ -244,10 +259,21 @@ impl StructTree {
                 0,
             );
         }
+        let mut class_map = HashMap::new();
+        if let Some(classes) = root.get::<Dict<'_>>(b"ClassMap") {
+            for key in classes.keys() {
+                let mut attrs = Attrs::default();
+                if let Some(o) = classes.get::<Object<'_>>(key.as_ref()) {
+                    attrs.apply_object(o);
+                }
+                class_map.insert(key.as_str().to_string(), attrs);
+            }
+        }
         let mut reader = Reader {
             tree: &mut tree,
             xref,
             visited: HashSet::new(),
+            class_map,
         };
         let top = reader.kids(&root, None, None, 0);
         tree.top_level = top;
@@ -346,21 +372,74 @@ impl StructTree {
     }
 }
 
-/// `/Role` of a `PrintField` attribute object. `/A` is a dictionary or an array of
-/// dictionaries, each optionally followed by a revision number.
-fn print_field_role(d: &Dict<'_>) -> Option<String> {
-    let role = |a: &Dict<'_>| {
-        (a.get::<Name<'_>>(b"O").as_deref() == Some(b"PrintField".as_slice()))
-            .then(|| a.get::<Name<'_>>(b"Role").map(|r| r.as_str().to_string()))
-            .flatten()
-    };
-    match d.get::<Object<'_>>(b"A")? {
-        Object::Dict(a) => role(&a),
-        Object::Array(items) => items.iter::<Object<'_>>().find_map(|o| match o {
-            Object::Dict(a) => role(&a),
-            _ => None,
-        }),
-        _ => None,
+/// Attributes read from attribute objects (`/A`) and attribute classes (`/C`).
+#[derive(Debug, Clone, Default)]
+struct Attrs {
+    table: TableAttributes,
+    print_field_role: Option<String>,
+}
+
+impl Attrs {
+    /// Applies one attribute object; later objects override earlier ones.
+    fn apply(&mut self, a: &Dict<'_>) {
+        match a.get::<Name<'_>>(b"O").as_deref() {
+            Some(b"Table") => {
+                if let Some(v) = a.get::<i64>(b"RowSpan") {
+                    self.table.row_span = Some(v);
+                }
+                if let Some(v) = a.get::<i64>(b"ColSpan") {
+                    self.table.col_span = Some(v);
+                }
+                if let Some(v) = a.get::<Name<'_>>(b"Scope") {
+                    self.table.scope = Some(v.as_str().to_string());
+                }
+                if let Some(h) = a.get::<Array<'_>>(b"Headers") {
+                    self.table.headers = h
+                        .iter::<PdfString<'_>>()
+                        .map(|s| s.as_bytes().to_vec())
+                        .collect();
+                }
+            }
+            Some(b"PrintField") => {
+                if let Some(r) = a.get::<Name<'_>>(b"Role") {
+                    self.print_field_role = Some(r.as_str().to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Takes every attribute that `other` defines.
+    fn merge(&mut self, other: &Attrs) {
+        let t = &other.table;
+        self.table.row_span = t.row_span.or(self.table.row_span);
+        self.table.col_span = t.col_span.or(self.table.col_span);
+        self.table.scope = t.scope.clone().or(self.table.scope.take());
+        if !t.headers.is_empty() {
+            self.table.headers = t.headers.clone();
+        }
+        self.print_field_role = other
+            .print_field_role
+            .clone()
+            .or(self.print_field_role.take());
+    }
+
+    /// Applies an attribute object or an array of them (with optional revision numbers).
+    fn apply_object(&mut self, o: Object<'_>) {
+        match o {
+            Object::Dict(a) => self.apply(&a),
+            Object::Stream(s) => self.apply(s.dict()),
+            Object::Array(items) => {
+                for item in items.iter::<Object<'_>>() {
+                    match item {
+                        Object::Dict(a) => self.apply(&a),
+                        Object::Stream(s) => self.apply(s.dict()),
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 }
 
@@ -380,6 +459,8 @@ struct Reader<'t, 'x> {
     tree: &'t mut StructTree,
     xref: &'x XRef,
     visited: HashSet<ObjRef>,
+    /// Attribute classes of the `/ClassMap`, already parsed.
+    class_map: HashMap<String, Attrs>,
 }
 
 impl<'x> Reader<'_, 'x> {
@@ -552,6 +633,26 @@ impl<'x> Reader<'_, 'x> {
                 String::new()
             }
         };
+        let mut attrs = Attrs::default();
+        let classes: Vec<String> = match d.get::<Object<'_>>(b"C") {
+            Some(Object::Name(n)) => vec![n.as_str().to_string()],
+            Some(Object::Array(a)) => a
+                .iter::<Object<'_>>()
+                .filter_map(|o| match o {
+                    Object::Name(n) => Some(n.as_str().to_string()),
+                    _ => None,
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        for class in &classes {
+            if let Some(c) = self.class_map.get(class) {
+                attrs.merge(c);
+            }
+        }
+        if let Some(a) = d.get::<Object<'_>>(b"A") {
+            attrs.apply_object(a);
+        }
         let id = ElemId(self.tree.elements.len());
         self.tree.elements.push(StructElem {
             obj,
@@ -565,7 +666,8 @@ impl<'x> Reader<'_, 'x> {
             title: text(d, b"T"),
             id: d.get::<PdfString<'_>>(b"ID").map(|s| s.as_bytes().to_vec()),
             has_parent_entry: d.contains_key(b"P"),
-            print_field_role: print_field_role(d),
+            print_field_role: attrs.print_field_role,
+            table: attrs.table,
             ..Default::default()
         });
         if let Some(r) = obj {

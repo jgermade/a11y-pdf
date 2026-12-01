@@ -221,3 +221,107 @@ fn differences_must_use_agl_names() {
     let good = document_with(&font("/Aacute"), content, "", &[], &[]);
     assert_eq!(outcome(&good, "ua1-7.21.6-2"), Outcome::Pass);
 }
+
+fn table_report(rows: &[&[&str]]) -> Report {
+    // Objects: 7 Table, then TRs and cells.
+    let mut elements = vec![String::new()];
+    let mut tr_refs = Vec::new();
+    let mut next = 8;
+    for cells in rows {
+        let tr = next;
+        next += 1;
+        tr_refs.push(format!("{tr} 0 R"));
+        let cell_refs: Vec<String> = (0..cells.len())
+            .map(|i| format!("{} 0 R", next + i))
+            .collect();
+        elements.push(format!(
+            "<< /Type /StructElem /S /TR /P 7 0 R /K [{}] >>",
+            cell_refs.join(" ")
+        ));
+        for cell in *cells {
+            elements.push(cell.replace("PARENT", &format!("{tr} 0 R")));
+        }
+        next += cells.len();
+    }
+    elements[0] = format!(
+        "<< /Type /StructElem /S /Table /P 5 0 R /K [{}] >>",
+        tr_refs.join(" ")
+    );
+    let refs: Vec<&str> = elements.iter().map(String::as_str).collect();
+    document_with("", b"", "7 0 R", &refs, &[])
+}
+
+const TH_COL: &str = "<< /Type /StructElem /S /TH /P PARENT /A << /O /Table /Scope /Column >> >>";
+const TD: &str = "<< /Type /StructElem /S /TD /P PARENT >>";
+
+#[test]
+fn table_rules() {
+    let ok = table_report(&[&[TH_COL, TH_COL], &[TD, TD]]);
+    for rule in [
+        "ua1-7.2-15",
+        "ua1-7.2-41",
+        "ua1-7.2-42",
+        "ua1-7.2-43",
+        "ua1-7.5-1",
+    ] {
+        assert_eq!(outcome(&ok, rule), Outcome::Pass, "{rule}");
+    }
+    let overflow = table_report(&[
+        &[
+            "<< /Type /StructElem /S /TH /P PARENT /A << /O /Table /RowSpan 3 /Scope /Row >> >>",
+            TH_COL,
+        ],
+        &[TD],
+    ]);
+    assert_eq!(outcome(&overflow, "ua1-7.2-41"), Outcome::Fail);
+    let narrow = table_report(&[&[TH_COL, TH_COL], &[TD]]);
+    assert_eq!(outcome(&narrow, "ua1-7.2-43"), Outcome::Fail);
+    assert_eq!(outcome(&narrow, "ua1-7.2-42"), Outcome::Pass);
+    let no_scope = table_report(&[&["<< /Type /StructElem /S /TH /P PARENT >>"], &[TD]]);
+    assert_eq!(outcome(&no_scope, "ua1-7.5-1"), Outcome::Fail);
+    let unknown = table_report(&[
+        &["<< /Type /StructElem /S /TH /P PARENT /ID (h1) >>"],
+        &["<< /Type /StructElem /S /TD /P PARENT /A << /O /Table /Headers [(nope)] >> >>"],
+    ]);
+    assert_eq!(outcome(&unknown, "ua1-7.5-2"), Outcome::Fail);
+    let by_id = table_report(&[
+        &["<< /Type /StructElem /S /TH /P PARENT /ID (h1) >>"],
+        &["<< /Type /StructElem /S /TD /P PARENT /A << /O /Table /Headers [(h1)] >> >>"],
+    ]);
+    assert_eq!(outcome(&by_id, "ua1-7.5-1"), Outcome::Pass);
+    assert_eq!(outcome(&by_id, "ua1-7.5-2"), Outcome::Pass);
+}
+
+#[test]
+fn formula_and_object_rules() {
+    let mut b = PdfBuilder::new();
+    b.add("<< /Type /Catalog /Pages 2 0 R /StructTreeRoot 5 0 R /OCProperties << /OCGs [] /D << /AS [] >> >> /Names << /EmbeddedFiles << /Names [(a.txt) 7 0 R] >> >> >>");
+    b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R /Resources << /XObject << /X 8 0 R >> >> >>");
+    b.add_stream("", b"/X Do");
+    b.add("<< /Type /StructTreeRoot /K [6 0 R] >>");
+    b.add("<< /Type /StructElem /S /Formula /P 5 0 R >>");
+    b.add("<< /Type /Filespec /F (a.txt) /EF << /F 9 0 R >> >>");
+    b.add_stream(
+        "/Type /XObject /Subtype /Form /BBox [0 0 1 1] /Ref << /F (other.pdf) /Page 0 >>",
+        b"",
+    );
+    b.add_stream("/Type /EmbeddedFile", b"hello");
+    b.trailer("/Root 1 0 R");
+    let report = check(&Document::load(b.build(XrefStyle::Table)).unwrap());
+    for rule in [
+        "ua1-7.7-1",
+        "ua1-7.10-1",
+        "ua1-7.10-2",
+        "ua1-7.11-1",
+        "ua1-7.20-1",
+    ] {
+        assert_eq!(outcome(&report, rule), Outcome::Fail, "{rule}");
+    }
+    assert_eq!(outcome(&report, "ua1-7.18.6.2-1"), Outcome::NotApplicable);
+}
+
+#[test]
+fn catalogue_covers_the_verapdf_profile() {
+    assert_eq!(catalogue().len(), 106);
+}

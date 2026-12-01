@@ -24,7 +24,7 @@ use hayro_syntax::object::{Dict, Name, Object};
 use hayro_syntax::page::{Page, Resources};
 
 use crate::diagnostic::{Diagnostic, DiagnosticCode as Code};
-use crate::fonts::{FontCodec, FontInfo, FontKey, read_font};
+use crate::fonts::{FontCodec, FontInfo, FontKey, WidthCheck, read_font};
 use crate::objref::ObjRef;
 use crate::text::decode_text_string;
 
@@ -133,6 +133,7 @@ impl ContentAnalysis {
 pub(crate) struct Fonts {
     pub(crate) infos: Vec<FontInfo>,
     codecs: Vec<FontCodec>,
+    widths: Vec<Option<WidthCheck>>,
     index: HashMap<FontKey, usize>,
 }
 
@@ -317,6 +318,7 @@ impl Walker<'_> {
             .infos
             .push(read_font(&dict, key.clone(), name.as_str()));
         self.fonts.codecs.push(FontCodec::new(&dict));
+        self.fonts.widths.push(WidthCheck::new(&dict));
         self.fonts.index.insert(key, i);
         Some(i)
     }
@@ -562,6 +564,16 @@ impl<'a> Device<'a> for Classifier<'_> {
                 None => stats.unmapped_glyphs += 1,
             }
             if let Some(i) = font {
+                let width_mismatch = match (&self.fonts.widths[i], &**glyph) {
+                    (Some(check), Glyph::Outline(o)) if !matches!(mode, DrawMode::Invisible) => {
+                        let code = glyph.char_code();
+                        check.mismatch(code, self.fonts.codecs[i].cid(code), o.glyph_id().to_u32())
+                    }
+                    _ => false,
+                };
+                let invalid_unicode = unicode
+                    .as_deref()
+                    .is_some_and(|u| u.contains(['\u{0}', '\u{FEFF}', '\u{FFFE}']));
                 let usage = &mut self.fonts.infos[i].usage;
                 usage.glyphs += 1;
                 usage.unmapped_glyphs += usize::from(unicode.is_none());
@@ -569,6 +581,12 @@ impl<'a> Device<'a> for Classifier<'_> {
                 usage.notdef_glyphs += usize::from(
                     matches!(&**glyph, Glyph::Outline(o) if o.glyph_id().to_u32() == 0),
                 );
+                usage.width_mismatches += usize::from(width_mismatch);
+                usage.rendered_notdef_glyphs += usize::from(
+                    !matches!(mode, DrawMode::Invisible)
+                        && matches!(&**glyph, Glyph::Outline(o) if o.glyph_id().to_u32() == 0),
+                );
+                usage.invalid_unicode_glyphs += usize::from(invalid_unicode);
             }
         }
     }

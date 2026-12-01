@@ -26,10 +26,52 @@ pub(super) fn rules() -> Vec<Rule> {
             cmap_embedded
         ),
         rule!(
+            "7.21.3.3",
+            2,
+            "Embedded CMaps declare the same WMode in the stream dictionary and in the CMap program.",
+            cmap_wmode
+        ),
+        rule!(
+            "7.21.3.3",
+            3,
+            "Embedded CMaps only reference (usecmap) predefined CMaps.",
+            cmap_use
+        ),
+        rule!(
             "7.21.4.1",
             1,
             "Fonts used for rendering are embedded.",
             embedded
+        ),
+        rule!(
+            "7.21.4.1",
+            2,
+            "Embedded fonts define every glyph used for rendering.",
+            glyphs_present
+        ),
+        rule!(
+            "7.21.4.2",
+            1,
+            "The CharSet of an embedded subset Type 1 font lists exactly the glyphs of its program.",
+            charset
+        ),
+        rule!(
+            "7.21.4.2",
+            2,
+            "The CIDSet of an embedded subset CIDFont identifies every CID of its program.",
+            cid_set
+        ),
+        rule!(
+            "7.21.5",
+            1,
+            "Glyph widths in the font dictionary match the embedded font program.",
+            widths
+        ),
+        rule!(
+            "7.21.6",
+            1,
+            "Non-symbolic TrueType programs have a cmap subtable other than (3,0).",
+            nonsymbolic_cmap
         ),
         rule!(
             "7.21.6",
@@ -44,10 +86,22 @@ pub(super) fn rules() -> Vec<Rule> {
             symbolic_truetype_encoding
         ),
         rule!(
+            "7.21.6",
+            4,
+            "Symbolic TrueType programs have exactly one cmap subtable or a (3,0) subtable.",
+            symbolic_cmap
+        ),
+        rule!(
             "7.21.7",
             1,
             "Every character code used maps to Unicode.",
             unicode
+        ),
+        rule!(
+            "7.21.7",
+            2,
+            "Unicode values from ToUnicode are not U+0000, U+FEFF or U+FFFE.",
+            unicode_values
         ),
         rule!("7.21.8", 1, "The .notdef glyph is not used.", notdef),
     ]
@@ -304,6 +358,191 @@ fn notdef(c: &Context<'_>, s: &mut Sink) {
             found(
                 f,
                 format!("{} glyphs resolve to .notdef", f.usage.notdef_glyphs),
+            )
+        });
+    }
+}
+
+fn cmap_wmode(c: &Context<'_>, s: &mut Sink) {
+    for f in composite(c) {
+        if let FontEncoding::CMapStream {
+            dict_wmode,
+            program_wmode,
+            ..
+        } = &f.encoding
+        {
+            let (d, p) = (dict_wmode.unwrap_or(0), program_wmode.unwrap_or(0));
+            s.check(d == p, || {
+                found(
+                    f,
+                    format!(
+                        "the CMap stream dictionary has WMode {d} but the CMap program defines {p}"
+                    ),
+                )
+            });
+        }
+    }
+}
+
+fn cmap_use(c: &Context<'_>, s: &mut Sink) {
+    for f in composite(c) {
+        if let FontEncoding::CMapStream {
+            use_cmap,
+            program_use_cmap,
+            ..
+        } = &f.encoding
+        {
+            for used in use_cmap.iter().chain(program_use_cmap) {
+                s.check(PREDEFINED_CMAPS.contains(&used.as_str()), || {
+                    found(
+                        f,
+                        format!("the embedded CMap uses {used}, which is not a predefined CMap"),
+                    )
+                });
+            }
+        }
+    }
+}
+
+fn widths(c: &Context<'_>, s: &mut Sink) {
+    for f in c
+        .content
+        .fonts
+        .iter()
+        .filter(|f| f.usage.glyphs > 0 && f.program().is_some())
+    {
+        s.check(f.usage.width_mismatches == 0, || {
+            found(
+                f,
+                format!(
+                    "{} glyphs have a dictionary width that differs from the font program",
+                    f.usage.width_mismatches
+                ),
+            )
+        });
+    }
+}
+
+fn truetype_programs<'a>(
+    c: &'a Context<'_>,
+    symbolic: bool,
+) -> impl Iterator<Item = (&'a FontInfo, &'a [(u16, u16)])> {
+    c.content
+        .fonts
+        .iter()
+        .filter(move |f| {
+            is_truetype(f)
+                && (f.is_symbolic() == Some(true)) == symbolic
+                && f.usage.codes > f.usage.invisible_codes
+        })
+        .filter_map(|f| Some((f, f.program()?.cmap_subtables.as_deref()?)))
+}
+
+fn nonsymbolic_cmap(c: &Context<'_>, s: &mut Sink) {
+    for (f, tables) in truetype_programs(c, false) {
+        let has30 = tables.contains(&(3, 0));
+        let ok = if has30 {
+            tables.len() > 1
+        } else {
+            !tables.is_empty()
+        };
+        s.check(ok, || {
+            found(
+                f,
+                format!("the TrueType program has cmap subtables {tables:?}"),
+            )
+        });
+    }
+}
+
+fn symbolic_cmap(c: &Context<'_>, s: &mut Sink) {
+    for (f, tables) in truetype_programs(c, true) {
+        s.check(tables.len() == 1 || tables.contains(&(3, 0)), || {
+            found(
+                f,
+                format!("the symbolic TrueType program has cmap subtables {tables:?}"),
+            )
+        });
+    }
+}
+
+fn unicode_values(c: &Context<'_>, s: &mut Sink) {
+    for f in c
+        .content
+        .fonts
+        .iter()
+        .filter(|f| f.usage.glyphs > 0 && f.to_unicode.is_some())
+    {
+        s.check(f.usage.invalid_unicode_glyphs == 0, || {
+            found(
+                f,
+                format!(
+                    "{} glyphs map to U+0000, U+FEFF or U+FFFE",
+                    f.usage.invalid_unicode_glyphs
+                ),
+            )
+        });
+    }
+}
+
+/// Subset fonts have a name prefixed with six uppercase letters and `+`.
+fn is_subset(name: Option<&str>) -> bool {
+    name.is_some_and(|n| {
+        let b = n.as_bytes();
+        b.len() > 7 && b[..6].iter().all(u8::is_ascii_uppercase) && b[6] == b'+'
+    })
+}
+
+fn charset(c: &Context<'_>, s: &mut Sink) {
+    for f in &c.content.fonts {
+        let Some(diff) = &f.charset else { continue };
+        if !is_subset(f.base_font.as_deref()) {
+            continue;
+        }
+        s.check(diff.missing.is_empty() && diff.extra.is_empty(), || {
+            found(
+                f,
+                format!(
+                    "CharSet misses {:?} and lists {:?} that the program lacks",
+                    diff.missing, diff.extra
+                ),
+            )
+        });
+    }
+}
+
+fn cid_set(c: &Context<'_>, s: &mut Sink) {
+    for f in composite(c) {
+        let Some(d) = &f.descendant else { continue };
+        let Some(missing) = d.cid_set_missing else {
+            continue;
+        };
+        if !is_subset(d.base_font.as_deref().or(f.base_font.as_deref())) {
+            continue;
+        }
+        s.check(missing == 0, || {
+            found(
+                f,
+                format!("CIDSet does not identify {missing} CIDs of the program"),
+            )
+        });
+    }
+}
+
+fn glyphs_present(c: &Context<'_>, s: &mut Sink) {
+    for f in c
+        .content
+        .fonts
+        .iter()
+        .filter(|f| f.program().is_some() && f.usage.glyphs > 0)
+    {
+        s.check(f.usage.rendered_notdef_glyphs == 0, || {
+            found(
+                f,
+                format!(
+                    "{} rendered glyphs are not defined in the embedded program",
+                    f.usage.rendered_notdef_glyphs
+                ),
             )
         });
     }

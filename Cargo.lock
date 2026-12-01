@@ -29,6 +29,7 @@ dependencies = [
  "a11y-pdf-testkit",
  "hayro-interpret",
  "hayro-syntax",
+ "read-fonts",
  "serde",
 ]
 

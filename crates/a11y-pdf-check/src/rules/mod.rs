@@ -9,7 +9,9 @@ mod content;
 mod document;
 mod fonts;
 mod language;
+mod objects;
 mod structure;
+mod tables;
 
 use std::collections::HashMap;
 
@@ -230,6 +232,8 @@ pub(crate) fn all() -> Vec<Rule> {
     rules.extend(content::rules());
     rules.extend(annotations::rules());
     rules.extend(language::rules());
+    rules.extend(objects::rules());
+    rules.extend(tables::rules());
     rules.extend(structure::rules());
     rules.extend(fonts::rules());
     rules.sort_by(|a, b| {

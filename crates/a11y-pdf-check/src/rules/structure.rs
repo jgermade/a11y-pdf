@@ -108,6 +108,12 @@ pub(super) fn rules() -> Vec<Rule> {
             figure_alt
         ),
         rule!(
+            "7.7",
+            1,
+            "Formula has alternate text (Alt) or replacement text (ActualText).",
+            formula_alt
+        ),
+        rule!(
             "7.4.4",
             1,
             "A structure element has at most one H kid.",
@@ -501,6 +507,20 @@ fn hn_with_h(c: &Context<'_>, s: &mut Sink) {
                     "{} is used in a document that also uses H",
                     e.standard_type.as_deref().unwrap_or("")
                 ),
+            )
+        });
+    }
+}
+
+fn formula_alt(c: &Context<'_>, s: &mut Sink) {
+    let Some(tree) = &c.tree else { return };
+    for (id, e) in of_type(tree, "Formula") {
+        let ok = e.alt.as_deref().is_some_and(|a| !a.is_empty()) || e.actual_text.is_some();
+        s.check(ok, || {
+            finding(
+                tree,
+                id,
+                "Formula has neither Alt nor ActualText".to_string(),
             )
         });
     }

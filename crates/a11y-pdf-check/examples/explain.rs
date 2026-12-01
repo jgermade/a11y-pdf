@@ -11,15 +11,21 @@ fn print(tree: &StructTree, kids: &[StructKid], depth: usize) {
                 let e = tree.elem(*id);
                 let std = e.standard_type.as_deref().unwrap_or("-");
                 let obj = e.obj.map(|o| o.to_string()).unwrap_or_default();
-                println!(
-                    "{pad}{} -> {std} [{obj}]{}",
-                    e.raw_type,
-                    if e.lang.is_some() {
-                        format!(" Lang={:?}", e.lang)
-                    } else {
-                        String::new()
-                    }
-                );
+                let lang = e
+                    .lang
+                    .as_ref()
+                    .map(|l| format!(" Lang={l:?}"))
+                    .unwrap_or_default();
+                let table = if e.table == Default::default() {
+                    String::new()
+                } else {
+                    format!(" {:?}", e.table)
+                };
+                let id =
+                    e.id.as_ref()
+                        .map(|i| format!(" ID={:?}", String::from_utf8_lossy(i)))
+                        .unwrap_or_default();
+                println!("{pad}{} -> {std} [{obj}]{lang}{id}{table}", e.raw_type);
                 print(tree, &e.kids, depth + 1);
             }
             StructKid::Mcid { mcid, stream, .. } => println!(

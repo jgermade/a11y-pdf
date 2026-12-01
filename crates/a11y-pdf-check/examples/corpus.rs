@@ -41,6 +41,8 @@ fn pdfs(dir: &Path, out: &mut Vec<PathBuf>) {
 /// `7.1-t03-fail-a` → (`ua1-7.1-3`, false)
 fn parse_name(stem: &str) -> Option<(String, bool)> {
     let (clause, rest) = stem.split_once("-t")?;
+    // One corpus file is named `7-18.3-t01-...` instead of `7.18.3-t01-...`.
+    let clause = clause.replace('-', ".");
     let mut parts = rest.split('-');
     let n: u16 = parts.next()?.parse().ok()?;
     let pass = match parts.next()? {
@@ -58,6 +60,8 @@ fn rules_for(test: &str) -> Vec<String> {
         "ua1-7.2-3" => &["ua1-7.2-16", "ua1-7.2-39"],
         "ua1-7.2-19" => &["ua1-7.2-40"],
         "ua1-7.2-27" => &["ua1-7.2-28"],
+        // ISO 14289-1 7.18.7 (file attachments) defers to 7.11 (embedded files).
+        "ua1-7.18.7-1" => &["ua1-7.11-1"],
         _ => &[],
     };
     std::iter::once(test.to_string())
@@ -102,7 +106,7 @@ fn main() {
         let report = check(&doc);
         let t = tallies.entry(rule.clone()).or_default();
         let result = report.result(&rule);
-        t.implemented = result.is_some();
+        t.implemented = rules_for(&rule).iter().any(|r| report.result(r).is_some());
         let failed = rules_for(&rule)
             .iter()
             .any(|r| report.result(r).is_some_and(|r| r.outcome == Outcome::Fail));

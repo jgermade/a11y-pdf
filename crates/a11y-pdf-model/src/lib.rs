@@ -26,9 +26,11 @@ pub use content::{
 pub use diagnostic::{Diagnostic, DiagnosticCode};
 pub use document::{Catalog, Document, Encryption, LoadError, LoadErrorKind, PageInfo};
 pub use fonts::{
-    CidFontInfo, CidSystemInfo, CidToGidMap, EmbeddedProgram, FontEncoding, FontFileKey, FontInfo,
-    FontKey, FontUsage,
+    CharSetDiff, CidFontInfo, CidSystemInfo, CidToGidMap, EmbeddedProgram, FontEncoding,
+    FontFileKey, FontInfo, FontKey, FontUsage,
 };
 pub use hayro_syntax;
 pub use objref::{ObjRef, Severity};
-pub use structure::{ElemId, ParentTreeValue, RoleResolution, StructElem, StructKid, StructTree};
+pub use structure::{
+    ElemId, ParentTreeValue, RoleResolution, StructElem, StructKid, StructTree, TableAttributes,
+};
