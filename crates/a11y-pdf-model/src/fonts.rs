@@ -544,10 +544,12 @@ fn program_cids(cid_font: &Dict<'_>, descriptor: &Dict<'_>) -> Option<Vec<u32>> 
         return Some(match cid_font.get::<Stream<'_>>(b"CIDToGIDMap") {
             Some(map) => {
                 let map = map.decoded().ok()?;
-                map.chunks_exact(2)
+                map.as_chunks::<2>()
+                    .0
+                    .iter()
                     .enumerate()
                     .filter(|(_, g)| {
-                        let g = u32::from(u16::from_be_bytes([g[0], g[1]]));
+                        let g = u32::from(u16::from_be_bytes(**g));
                         g != 0 && g < glyphs
                     })
                     .map(|(cid, _)| cid as u32)
