@@ -1,0 +1,29 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.92"
+repository = "https://github.com/jgermade/a11y-pdf"
+license = "MIT"
+# Not published to crates.io before the first release.
+publish = false
+
+[workspace.dependencies]
+a11y-pdf-model = { path = "crates/a11y-pdf-model" }
+a11y-pdf-testkit = { path = "crates/a11y-pdf-testkit" }
+hayro-syntax = "0.9"
+hayro-interpret = "0.9"
+read-fonts = "0.46"
+roxmltree = "0.21"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }

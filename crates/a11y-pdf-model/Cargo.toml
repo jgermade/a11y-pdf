@@ -1,0 +1,26 @@
+[package]
+name = "a11y-pdf-model"
+description = "PDF reading model for the a11y-pdf accessibility checker."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+hayro-syntax.workspace = true
+hayro-interpret.workspace = true
+read-fonts.workspace = true
+
+serde = { workspace = true, optional = true }
+
+[features]
+# Serialize identifiers used in reports (`ObjRef`, `Severity`).
+serde = ["dep:serde"]
+
+[dev-dependencies]
+a11y-pdf-testkit.workspace = true
+
+[lints]
+workspace = true

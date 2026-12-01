@@ -1,0 +1,20 @@
+[package]
+name = "a11y-pdf-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "a11y-pdf"
+path = "src/main.rs"
+
+[dependencies]
+a11y-pdf-check = { path = "../a11y-pdf-check" }
+a11y-pdf-model = { path = "../a11y-pdf-model" }
+clap = { version = "4", features = ["derive"] }
+
+[lints]
+workspace = true
