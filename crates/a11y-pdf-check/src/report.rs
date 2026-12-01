@@ -74,6 +74,9 @@ pub struct RuleResult {
     pub clause: &'static str,
     /// What the rule requires.
     pub summary: &'static str,
+    /// Matterhorn Protocol 1.1 failure conditions the rule tests.
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    pub matterhorn: &'static [&'static str],
     /// Severity of a failure.
     pub severity: Severity,
     /// Outcome for the document.

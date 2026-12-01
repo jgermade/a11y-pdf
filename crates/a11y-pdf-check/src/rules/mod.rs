@@ -47,6 +47,8 @@ pub struct RuleMeta {
     pub severity: Severity,
     /// What the rule requires, in our own words.
     pub summary: &'static str,
+    /// Matterhorn Protocol 1.1 failure conditions the rule tests (see [`crate::matterhorn`]).
+    pub matterhorn: &'static [&'static str],
 }
 
 /// Everything the rules read, computed once per document.
@@ -199,6 +201,7 @@ impl Rule {
             rule: self.meta.id,
             clause: self.meta.clause,
             summary: self.meta.summary,
+            matterhorn: self.meta.matterhorn,
             severity: self.meta.severity,
             outcome,
             checked: sink.checked,
@@ -218,6 +221,7 @@ macro_rules! rule {
                 kind: $crate::rules::RuleKind::Machine,
                 severity: a11y_pdf_model::Severity::Error,
                 summary: $summary,
+                matterhorn: $crate::matterhorn::for_rule(concat!("ua1-", $clause, "-", $test)),
             },
             check: $check,
         }

@@ -82,7 +82,7 @@ fn main() -> ExitCode {
         Command::Check { input, format } => check(&input, format),
         Command::Rules => {
             for r in a11y_pdf_check::catalogue() {
-                println!("{:<16} {}", r.id, r.summary);
+                println!("{:<16} {:<22} {}", r.id, r.matterhorn.join(","), r.summary);
             }
             ExitCode::SUCCESS
         }

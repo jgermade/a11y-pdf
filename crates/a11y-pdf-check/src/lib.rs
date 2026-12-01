@@ -10,6 +10,7 @@
 //! numbering follows the ISO 14289-1 clauses and test numbers of the veraPDF PDF/UA-1
 //! validation profile (CC BY 4.0); see `NOTICE.md`.
 
+pub mod matterhorn;
 mod report;
 mod rules;
 mod xmp;
