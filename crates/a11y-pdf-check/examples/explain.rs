@@ -1,0 +1,54 @@
+//! Prints the structure tree and the check report of PDF files:
+//! `cargo run -p a11y-pdf-check --example explain -- <file.pdf>...`
+
+use a11y_pdf_model::{Document, ElemId, StructKid, StructTree};
+
+fn print(tree: &StructTree, kids: &[StructKid], depth: usize) {
+    for k in kids {
+        let pad = "  ".repeat(depth);
+        match k {
+            StructKid::Elem(id) => {
+                let e = tree.elem(*id);
+                let std = e.standard_type.as_deref().unwrap_or("-");
+                let obj = e.obj.map(|o| o.to_string()).unwrap_or_default();
+                println!(
+                    "{pad}{} -> {std} [{obj}]{}",
+                    e.raw_type,
+                    if e.lang.is_some() {
+                        format!(" Lang={:?}", e.lang)
+                    } else {
+                        String::new()
+                    }
+                );
+                print(tree, &e.kids, depth + 1);
+            }
+            StructKid::Mcid { mcid, stream, .. } => println!(
+                "{pad}MCID {mcid}{}",
+                stream.map(|s| format!(" in {s}")).unwrap_or_default()
+            ),
+            StructKid::Object { obj, .. } => println!(
+                "{pad}OBJR {}",
+                obj.map(|o| o.to_string()).unwrap_or_default()
+            ),
+        }
+    }
+}
+
+fn main() {
+    for path in std::env::args().skip(1) {
+        println!("==== {path}");
+        let doc = match Document::load(std::fs::read(&path).unwrap()) {
+            Ok(d) => d,
+            Err(e) => {
+                println!("{e}");
+                continue;
+            }
+        };
+        if let Some(tree) = doc.structure() {
+            println!("role map: {:?}", tree.role_map);
+            print(&tree, &tree.top_level, 0);
+            let _ = ElemId(0);
+        }
+        println!("{}", a11y_pdf_check::check(&doc).to_text());
+    }
+}

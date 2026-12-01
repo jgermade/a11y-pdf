@@ -46,8 +46,20 @@ impl From<HayroRef> for ObjRef {
     }
 }
 
+#[cfg(feature = "serde")]
+impl serde::Serialize for ObjRef {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_str(self)
+    }
+}
+
 /// Severity of a diagnostic or a failed rule.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize),
+    serde(rename_all = "lowercase")
+)]
 pub enum Severity {
     /// Informational note.
     Info,

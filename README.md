@@ -15,7 +15,16 @@ Status: early development (milestone M0). See the plan in
 ```bash
 cargo build --workspace
 cargo test --workspace
-cargo run -p a11y-pdf-cli -- --help
+cargo run -p a11y-pdf-cli -- check file.pdf
+cargo run -p a11y-pdf-cli -- check --format json file.pdf
+cargo run -p a11y-pdf-cli -- rules
+```
+
+Measure the checker against the PDF/UA-1 section of the
+[veraPDF corpus](https://github.com/veraPDF/veraPDF-corpus):
+
+```bash
+cargo run --release -p a11y-pdf-check --example corpus -- path/to/veraPDF-corpus/PDF_UA-1
 ```
 
 ## Repository conventions
@@ -28,4 +37,4 @@ All code and documentation in this repository are written in English.
 
 ## License
 
-[MIT](LICENSE)
+[MIT](LICENSE). Third-party notices: [NOTICE.md](NOTICE.md).

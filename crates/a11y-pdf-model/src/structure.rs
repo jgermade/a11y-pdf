@@ -128,6 +128,8 @@ pub struct StructElem {
     pub title: Option<String>,
     /// Element identifier (`/ID`), as raw bytes.
     pub id: Option<Vec<u8>>,
+    /// Whether the dictionary has the required `/P` (parent) entry.
+    pub has_parent_entry: bool,
 }
 
 /// Value of a parent tree entry.
@@ -542,6 +544,7 @@ impl<'x> Reader<'_, 'x> {
             lang: text(d, b"Lang"),
             title: text(d, b"T"),
             id: d.get::<PdfString<'_>>(b"ID").map(|s| s.as_bytes().to_vec()),
+            has_parent_entry: d.contains_key(b"P"),
             ..Default::default()
         });
         if let Some(r) = obj {

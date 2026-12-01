@@ -12,6 +12,12 @@ publish.workspace = true
 hayro-syntax.workspace = true
 hayro-interpret.workspace = true
 
+serde = { workspace = true, optional = true }
+
+[features]
+# Serialize identifiers used in reports (`ObjRef`, `Severity`).
+serde = ["dep:serde"]
+
 [dev-dependencies]
 a11y-pdf-testkit.workspace = true
 

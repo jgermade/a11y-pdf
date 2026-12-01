@@ -26,6 +26,7 @@ use hayro_syntax::page::{Page, Resources};
 use crate::diagnostic::{Diagnostic, DiagnosticCode as Code};
 use crate::fonts::{FontCodec, FontInfo, FontKey, read_font};
 use crate::objref::ObjRef;
+use crate::text::decode_text_string;
 
 const MAX_FORM_DEPTH: usize = 32;
 /// How many text-showing operators ahead a glyph run may match (skipping hidden ones).
@@ -92,6 +93,8 @@ pub struct PageContent {
     pub artifact_inside_mcid: usize,
     /// MCIDs used more than once in the same stream.
     pub duplicate_mcids: Vec<(ContentStream, i64)>,
+    /// `Lang` values of marked-content property lists, as (tag, language).
+    pub property_langs: Vec<(String, String)>,
     /// Problems found while reading the content.
     pub diagnostics: Vec<Diagnostic>,
 }
@@ -561,6 +564,13 @@ impl<'a> Device<'a> for Classifier<'_> {
     fn begin_marked_content(&mut self, tag: &[u8], properties: Option<&Dict<'_>>) {
         let tag = String::from_utf8_lossy(tag).into_owned();
         let mcid = properties.and_then(|p| p.get::<i64>(b"MCID"));
+        if let Some(lang) =
+            properties.and_then(|p| p.get::<hayro_syntax::object::String<'_>>(b"Lang"))
+        {
+            self.content
+                .property_langs
+                .push((tag.clone(), decode_text_string(lang.as_bytes())));
+        }
         let stream = match self.marks.get(self.next_mark) {
             Some(e) if self.aligned && e.tag == tag && e.mcid == mcid => {
                 self.next_mark += 1;

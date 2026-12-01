@@ -1,0 +1,433 @@
+//! Structure rules: role mapping, structure elements, tables, lists, TOC, figures, notes,
+//! headings.
+
+use std::collections::HashMap;
+
+use a11y_pdf_model::{
+    ElemId, RoleResolution, StructElem, StructKid, StructTree, structure::is_standard_type,
+};
+
+use super::{Context, Rule, Sink, rule};
+use crate::report::Finding;
+
+pub(super) fn rules() -> Vec<Rule> {
+    vec![
+        rule!(
+            "7.1",
+            5,
+            "Non-standard structure types are mapped to standard types.",
+            non_standard
+        ),
+        rule!("7.1", 6, "The role map has no circular mapping.", circular),
+        rule!(
+            "7.1",
+            7,
+            "Standard structure types are not remapped.",
+            remapped_standard
+        ),
+        rule!(
+            "7.1",
+            12,
+            "Structure elements have a P (parent) entry.",
+            parent_entry
+        ),
+        rule!(
+            "7.2",
+            3,
+            "Table contains only TR, THead, TBody, TFoot and Caption.",
+            table_kids
+        ),
+        rule!(
+            "7.2",
+            4,
+            "TR is inside Table, THead, TBody or TFoot.",
+            tr_parent
+        ),
+        rule!("7.2", 5, "THead is inside Table.", thead_parent),
+        rule!("7.2", 6, "TBody is inside Table.", tbody_parent),
+        rule!("7.2", 7, "TFoot is inside Table.", tfoot_parent),
+        rule!("7.2", 8, "TH is inside TR.", th_parent),
+        rule!("7.2", 9, "TD is inside TR.", td_parent),
+        rule!("7.2", 10, "TR contains only TH and TD.", tr_kids),
+        rule!("7.2", 11, "Table has at most one THead.", one_thead),
+        rule!("7.2", 12, "Table has at most one TFoot.", one_tfoot),
+        rule!(
+            "7.2",
+            13,
+            "A Table with TFoot has at least one TBody.",
+            tfoot_needs_tbody
+        ),
+        rule!(
+            "7.2",
+            14,
+            "A Table with THead has at least one TBody.",
+            thead_needs_tbody
+        ),
+        rule!(
+            "7.2",
+            16,
+            "A Table Caption is its first or last kid.",
+            table_caption_position
+        ),
+        rule!("7.2", 17, "LI is inside L.", li_parent),
+        rule!("7.2", 18, "LBody is inside LI.", lbody_parent),
+        rule!("7.2", 19, "L contains only L, LI and Caption.", l_kids),
+        rule!("7.2", 20, "LI contains only Lbl and LBody.", li_kids),
+        rule!("7.2", 26, "TOCI is inside TOC.", toci_parent),
+        rule!(
+            "7.2",
+            27,
+            "TOC contains only TOC, TOCI and Caption.",
+            toc_kids
+        ),
+        rule!(
+            "7.2",
+            28,
+            "A TOC Caption is its first kid.",
+            toc_caption_position
+        ),
+        rule!("7.2", 36, "THead contains only TR.", thead_kids),
+        rule!("7.2", 37, "TBody contains only TR.", tbody_kids),
+        rule!("7.2", 38, "TFoot contains only TR.", tfoot_kids),
+        rule!(
+            "7.2",
+            39,
+            "Table has at most one Caption.",
+            one_table_caption
+        ),
+        rule!(
+            "7.2",
+            40,
+            "An L Caption is its first kid.",
+            l_caption_position
+        ),
+        rule!(
+            "7.3",
+            1,
+            "Figure has alternate text (Alt) or replacement text (ActualText).",
+            figure_alt
+        ),
+        rule!(
+            "7.4.4",
+            1,
+            "A structure element has at most one H kid.",
+            one_h_kid
+        ),
+        rule!("7.9", 1, "Note has an ID.", note_id),
+        rule!("7.9", 2, "Note IDs are unique.", note_id_unique),
+    ]
+}
+
+fn each(tree: &StructTree) -> impl Iterator<Item = (ElemId, &StructElem)> {
+    tree.elements
+        .iter()
+        .enumerate()
+        .map(|(i, e)| (ElemId(i), e))
+}
+
+fn finding(tree: &StructTree, id: ElemId, message: String) -> Finding {
+    let e = tree.elem(id);
+    let mut f = Finding::new(message).object(e.obj).path(tree.path(id));
+    if let Some(page) = e.page {
+        f.message.push_str(&format!(" (page object {page})"));
+    }
+    f
+}
+
+fn kid_types(tree: &StructTree, e: &StructElem) -> Vec<String> {
+    e.kids
+        .iter()
+        .filter_map(|k| match k {
+            StructKid::Elem(id) => {
+                let kid = tree.elem(*id);
+                Some(
+                    kid.standard_type
+                        .clone()
+                        .unwrap_or_else(|| kid.raw_type.clone()),
+                )
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn parent_type(tree: &StructTree, e: &StructElem) -> Option<String> {
+    e.parent.and_then(|p| tree.elem(p).standard_type.clone())
+}
+
+fn of_type<'t>(
+    tree: &'t StructTree,
+    ty: &'static str,
+) -> impl Iterator<Item = (ElemId, &'t StructElem)> {
+    each(tree).filter(move |(_, e)| e.standard_type.as_deref() == Some(ty))
+}
+
+fn contained(c: &Context<'_>, s: &mut Sink, ty: &'static str, parents: &[&str]) {
+    let Some(tree) = &c.tree else { return };
+    for (id, e) in of_type(tree, ty) {
+        let parent = parent_type(tree, e);
+        s.check(
+            parent.as_deref().is_some_and(|p| parents.contains(&p)),
+            || {
+                finding(
+                    tree,
+                    id,
+                    format!(
+                        "{ty} is inside {}",
+                        parent.as_deref().unwrap_or("the structure tree root")
+                    ),
+                )
+            },
+        );
+    }
+}
+
+fn only_kids(c: &Context<'_>, s: &mut Sink, ty: &'static str, allowed: &[&str]) {
+    let Some(tree) = &c.tree else { return };
+    for (id, e) in of_type(tree, ty) {
+        let bad: Vec<String> = kid_types(tree, e)
+            .into_iter()
+            .filter(|k| !allowed.contains(&k.as_str()))
+            .collect();
+        s.check(bad.is_empty(), || {
+            finding(tree, id, format!("{ty} contains {}", bad.join(", ")))
+        });
+    }
+}
+
+fn at_most(c: &Context<'_>, s: &mut Sink, ty: &'static str, kid: &str, max: usize) {
+    let Some(tree) = &c.tree else { return };
+    for (id, e) in of_type(tree, ty) {
+        let n = kid_types(tree, e).iter().filter(|k| *k == kid).count();
+        s.check(n <= max, || {
+            finding(tree, id, format!("{ty} has {n} {kid} kids"))
+        });
+    }
+}
+
+fn requires(c: &Context<'_>, s: &mut Sink, ty: &'static str, if_kid: &str, then_kid: &str) {
+    let Some(tree) = &c.tree else { return };
+    for (id, e) in of_type(tree, ty) {
+        let kids = kid_types(tree, e);
+        let ok = !kids.iter().any(|k| k == if_kid) || kids.iter().any(|k| k == then_kid);
+        s.check(ok, || {
+            finding(tree, id, format!("{ty} has a {if_kid} but no {then_kid}"))
+        });
+    }
+}
+
+fn caption_position(c: &Context<'_>, s: &mut Sink, ty: &'static str, last_allowed: bool) {
+    let Some(tree) = &c.tree else { return };
+    for (id, e) in of_type(tree, ty) {
+        let kids = kid_types(tree, e);
+        let bad = kids
+            .iter()
+            .enumerate()
+            .any(|(i, k)| k == "Caption" && i != 0 && !(last_allowed && i + 1 == kids.len()));
+        s.check(!bad, || {
+            let place = if last_allowed {
+                "first or last"
+            } else {
+                "first"
+            };
+            finding(
+                tree,
+                id,
+                format!("{ty} has a Caption that is not its {place} kid"),
+            )
+        });
+    }
+}
+
+macro_rules! contained_in {
+    ($name:ident, $ty:literal, [$($p:literal),*]) => {
+        fn $name(c: &Context<'_>, s: &mut Sink) { contained(c, s, $ty, &[$($p),*]) }
+    };
+}
+macro_rules! only_kids {
+    ($name:ident, $ty:literal, [$($k:literal),*]) => {
+        fn $name(c: &Context<'_>, s: &mut Sink) { only_kids(c, s, $ty, &[$($k),*]) }
+    };
+}
+
+contained_in!(tr_parent, "TR", ["Table", "THead", "TBody", "TFoot"]);
+contained_in!(thead_parent, "THead", ["Table"]);
+contained_in!(tbody_parent, "TBody", ["Table"]);
+contained_in!(tfoot_parent, "TFoot", ["Table"]);
+contained_in!(th_parent, "TH", ["TR"]);
+contained_in!(td_parent, "TD", ["TR"]);
+contained_in!(li_parent, "LI", ["L"]);
+contained_in!(lbody_parent, "LBody", ["LI"]);
+contained_in!(toci_parent, "TOCI", ["TOC"]);
+only_kids!(
+    table_kids,
+    "Table",
+    ["TR", "THead", "TBody", "TFoot", "Caption"]
+);
+only_kids!(tr_kids, "TR", ["TH", "TD"]);
+only_kids!(l_kids, "L", ["L", "LI", "Caption"]);
+only_kids!(li_kids, "LI", ["Lbl", "LBody"]);
+only_kids!(toc_kids, "TOC", ["TOC", "TOCI", "Caption"]);
+only_kids!(thead_kids, "THead", ["TR"]);
+only_kids!(tbody_kids, "TBody", ["TR"]);
+only_kids!(tfoot_kids, "TFoot", ["TR"]);
+
+fn one_thead(c: &Context<'_>, s: &mut Sink) {
+    at_most(c, s, "Table", "THead", 1);
+}
+fn one_tfoot(c: &Context<'_>, s: &mut Sink) {
+    at_most(c, s, "Table", "TFoot", 1);
+}
+fn one_table_caption(c: &Context<'_>, s: &mut Sink) {
+    at_most(c, s, "Table", "Caption", 1);
+}
+fn tfoot_needs_tbody(c: &Context<'_>, s: &mut Sink) {
+    requires(c, s, "Table", "TFoot", "TBody");
+}
+fn thead_needs_tbody(c: &Context<'_>, s: &mut Sink) {
+    requires(c, s, "Table", "THead", "TBody");
+}
+fn table_caption_position(c: &Context<'_>, s: &mut Sink) {
+    caption_position(c, s, "Table", true);
+}
+fn toc_caption_position(c: &Context<'_>, s: &mut Sink) {
+    caption_position(c, s, "TOC", false);
+}
+fn l_caption_position(c: &Context<'_>, s: &mut Sink) {
+    caption_position(c, s, "L", false);
+}
+
+fn non_standard(c: &Context<'_>, s: &mut Sink) {
+    let Some(tree) = &c.tree else { return };
+    for (id, e) in each(tree).filter(|(_, e)| !is_standard_type(&e.raw_type)) {
+        let r = tree.resolve_role(&e.raw_type);
+        s.check(matches!(r, RoleResolution::Standard(_)), || {
+            let end = match &r {
+                RoleResolution::NonStandard(t) if *t != e.raw_type => {
+                    format!(" (mapping ends at {t})")
+                }
+                _ => String::new(),
+            };
+            finding(
+                tree,
+                id,
+                format!(
+                    "non-standard type {} is not mapped to a standard type{end}",
+                    e.raw_type
+                ),
+            )
+        });
+    }
+}
+
+/// Whether following the role map from `start` loops, without stopping at standard types
+/// (a standard type mapped to itself is a loop too).
+fn role_loops(tree: &StructTree, start: &str) -> bool {
+    let mut seen = std::collections::HashSet::new();
+    let mut current = start;
+    while let Some(next) = tree.role_map.get(current) {
+        if !seen.insert(current) {
+            return true;
+        }
+        current = next;
+    }
+    false
+}
+
+fn circular(c: &Context<'_>, s: &mut Sink) {
+    let Some(tree) = &c.tree else { return };
+    for (id, e) in each(tree).filter(|(_, e)| tree.role_map.contains_key(&e.raw_type)) {
+        s.check(!role_loops(tree, &e.raw_type), || {
+            finding(
+                tree,
+                id,
+                format!("the role mapping of {} is circular", e.raw_type),
+            )
+        });
+    }
+}
+
+fn remapped_standard(c: &Context<'_>, s: &mut Sink) {
+    let Some(tree) = &c.tree else { return };
+    for (id, e) in each(tree).filter(|(_, e)| is_standard_type(&e.raw_type)) {
+        let target = tree.role_map.get(&e.raw_type);
+        s.check(target.is_none(), || {
+            finding(
+                tree,
+                id,
+                format!(
+                    "standard type {} is remapped to {}",
+                    e.raw_type,
+                    target.map_or("", |t| t)
+                ),
+            )
+        });
+    }
+}
+
+fn parent_entry(c: &Context<'_>, s: &mut Sink) {
+    let Some(tree) = &c.tree else { return };
+    for (id, e) in each(tree) {
+        s.check(e.has_parent_entry, || {
+            finding(tree, id, format!("{} has no P entry", e.raw_type))
+        });
+    }
+}
+
+fn figure_alt(c: &Context<'_>, s: &mut Sink) {
+    let Some(tree) = &c.tree else { return };
+    for (id, e) in of_type(tree, "Figure") {
+        let ok = e.alt.as_deref().is_some_and(|a| !a.is_empty()) || e.actual_text.is_some();
+        s.check(ok, || {
+            finding(
+                tree,
+                id,
+                "Figure has neither Alt nor ActualText".to_string(),
+            )
+        });
+    }
+}
+
+fn one_h_kid(c: &Context<'_>, s: &mut Sink) {
+    let Some(tree) = &c.tree else { return };
+    for (id, e) in each(tree) {
+        let n = kid_types(tree, e).iter().filter(|k| *k == "H").count();
+        s.check(n <= 1, || {
+            finding(tree, id, format!("{} has {n} H kids", e.raw_type))
+        });
+    }
+}
+
+fn note_id(c: &Context<'_>, s: &mut Sink) {
+    let Some(tree) = &c.tree else { return };
+    for (id, e) in of_type(tree, "Note") {
+        s.check(e.id.as_ref().is_some_and(|i| !i.is_empty()), || {
+            finding(tree, id, "Note has no ID".to_string())
+        });
+    }
+}
+
+fn note_id_unique(c: &Context<'_>, s: &mut Sink) {
+    let Some(tree) = &c.tree else { return };
+    let mut counts: HashMap<&[u8], usize> = HashMap::new();
+    for (_, e) in of_type(tree, "Note") {
+        if let Some(i) = e.id.as_deref().filter(|i| !i.is_empty()) {
+            *counts.entry(i).or_default() += 1;
+        }
+    }
+    for (id, e) in of_type(tree, "Note") {
+        if let Some(i) = e.id.as_deref().filter(|i| !i.is_empty()) {
+            s.check(counts[i] == 1, || {
+                finding(
+                    tree,
+                    id,
+                    format!(
+                        "Note ID \"{}\" is used {} times",
+                        String::from_utf8_lossy(i),
+                        counts[i]
+                    ),
+                )
+            });
+        }
+    }
+}

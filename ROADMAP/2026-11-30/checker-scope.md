@@ -88,7 +88,7 @@ Each rule in the catalogue declares:
 
 | Field | Example |
 | --- | --- |
-| `id` | `pdfua1.13-004` |
+| `id` | `ua1-7.1-3` (ISO 14289-1 clause and test number, as in the veraPDF profile and corpus; see `NOTICE.md`) |
 | `standard_refs` | Matterhorn failure condition, ISO 14289-1 clause, WCAG 2.2 success criterion |
 | `oracle_refs` | Equivalent PAC check and veraPDF rule ID, used for differential testing |
 | `kind` | `machine` or `human` |
