@@ -8,7 +8,7 @@ Accessible PDFs, produced and verified. Written in Rust.
   [PAC](https://pac.pdf-accessibility.org/) as the reference checker.
 
 Status: early development (milestone M0). See the plan in
-[`ROADMAP/2026-11-30/`](ROADMAP/2026-11-30/overview.md).
+[`ROADMAP/2026-12-01/`](ROADMAP/2026-12-01/overview.md).
 
 ## Development
 
