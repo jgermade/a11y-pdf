@@ -4,12 +4,19 @@
 //! veraPDF PDF/UA-1 validation profile and test corpus (CC BY 4.0), so that every rule can
 //! be measured against the corpus files named after it. Rule logic and wording are our own.
 
+mod annotations;
 mod content;
 mod document;
 mod fonts;
+mod language;
 mod structure;
 
-use a11y_pdf_model::{Catalog, ContentAnalysis, Document, PageInfo, Severity, StructTree};
+use std::collections::HashMap;
+
+use a11y_pdf_model::{
+    Annotation, Catalog, ContentAnalysis, ContentStream, Document, ElemId, Field, ObjRef, PageInfo,
+    ParentTreeValue, Severity, StructKid, StructTree,
+};
 
 use crate::report::{Finding, Outcome, RuleResult};
 use crate::xmp::{self, Xmp};
@@ -48,20 +55,95 @@ pub(crate) struct Context<'d> {
     pub tree: Option<StructTree>,
     pub content: ContentAnalysis,
     pub xmp: Option<Result<Xmp, String>>,
+    pub annotations: Vec<Annotation>,
+    pub fields: Vec<Field>,
+    pub outline_items: usize,
+    /// Structure element containing each object reference (OBJR) kid.
+    pub objr_parent: HashMap<ObjRef, ElemId>,
+    /// Structure element of each MCID, keyed by (page object, stream, MCID).
+    pub mcid_parent: HashMap<(Option<ObjRef>, ContentStream, i64), ElemId>,
 }
 
 impl<'d> Context<'d> {
     pub(crate) fn new(doc: &'d Document) -> Self {
         let catalog = doc.catalog();
         let xmp = catalog.xmp.as_deref().map(xmp::parse);
+        let tree = doc.structure();
+        let mut objr_parent = HashMap::new();
+        let mut mcid_parent = HashMap::new();
+        if let Some(tree) = &tree {
+            for (i, e) in tree.elements.iter().enumerate() {
+                for kid in &e.kids {
+                    match kid {
+                        StructKid::Object { obj: Some(o), .. } => {
+                            objr_parent.insert(*o, ElemId(i));
+                        }
+                        StructKid::Mcid { mcid, page, stream } => {
+                            let s = stream.map_or(ContentStream::Page, ContentStream::Form);
+                            mcid_parent.insert((*page, s, *mcid), ElemId(i));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
         Self {
             doc,
             pages: doc.pages(),
-            tree: doc.structure(),
             content: doc.analyze_content(),
+            annotations: doc.annotations(),
+            fields: doc.form_fields(),
+            outline_items: doc.outline_items(),
+            tree,
             xmp,
             catalog,
+            objr_parent,
+            mcid_parent,
         }
+    }
+
+    /// The structure element that contains an annotation: through its OBJR, or through
+    /// its `StructParent` entry in the parent tree.
+    pub(crate) fn annotation_parent(&self, a: &Annotation) -> Option<ElemId> {
+        let tree = self.tree.as_ref()?;
+        a.obj
+            .and_then(|o| self.objr_parent.get(&o).copied())
+            .or_else(|| match tree.parent_tree.get(&a.struct_parent?)? {
+                ParentTreeValue::Elem(Some(r)) => tree.by_obj(*r),
+                _ => None,
+            })
+    }
+
+    /// The structure element of an MCID on a page.
+    pub(crate) fn mcid_elem(
+        &self,
+        page: usize,
+        stream: ContentStream,
+        mcid: i64,
+    ) -> Option<ElemId> {
+        let page_obj = self.pages.get(page).and_then(|p| p.obj);
+        self.mcid_parent
+            .get(&(page_obj, stream, mcid))
+            .or_else(|| self.mcid_parent.get(&(None, stream, mcid)))
+            .copied()
+    }
+
+    /// The language of an element: its own `Lang` or the nearest ancestor's.
+    pub(crate) fn elem_lang(&self, id: ElemId) -> Option<&str> {
+        let tree = self.tree.as_ref()?;
+        let mut cur = Some(id);
+        while let Some(c) = cur {
+            if let Some(l) = &tree.elem(c).lang {
+                return Some(l);
+            }
+            cur = tree.elem(c).parent;
+        }
+        None
+    }
+
+    /// Whether the catalog declares a language.
+    pub(crate) fn has_catalog_lang(&self) -> bool {
+        self.catalog.lang.is_some()
     }
 
     /// The parsed XMP packet, if present and well-formed.
@@ -146,6 +228,8 @@ pub(crate) fn all() -> Vec<Rule> {
     let mut rules = Vec::new();
     rules.extend(document::rules());
     rules.extend(content::rules());
+    rules.extend(annotations::rules());
+    rules.extend(language::rules());
     rules.extend(structure::rules());
     rules.extend(fonts::rules());
     rules.sort_by(|a, b| {

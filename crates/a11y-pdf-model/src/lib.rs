@@ -7,6 +7,8 @@
 //! metadata, pages, the logical structure tree, and marked content with Unicode text
 //! (via `hayro-interpret`), and the fonts used for text with their glyph-level usage.
 
+pub mod agl;
+pub mod annotations;
 pub mod content;
 mod diagnostic;
 mod document;
@@ -17,7 +19,10 @@ pub mod structure;
 pub mod syntax;
 pub mod text;
 
-pub use content::{ContentAnalysis, ContentStats, ContentStream, MarkedContent, PageContent};
+pub use annotations::{Annotation, Field, Text};
+pub use content::{
+    ContentAnalysis, ContentStats, ContentStream, MarkedContent, PageContent, SpanText,
+};
 pub use diagnostic::{Diagnostic, DiagnosticCode};
 pub use document::{Catalog, Document, Encryption, LoadError, LoadErrorKind, PageInfo};
 pub use fonts::{

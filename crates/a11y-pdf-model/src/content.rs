@@ -54,6 +54,8 @@ pub struct ContentStats {
     pub paths: usize,
     /// Images drawn.
     pub images: usize,
+    /// Glyphs inside marked content whose property list declares a `Lang`.
+    pub glyphs_with_lang: usize,
 }
 
 impl ContentStats {
@@ -95,6 +97,8 @@ pub struct PageContent {
     pub duplicate_mcids: Vec<(ContentStream, i64)>,
     /// `Lang` values of marked-content property lists, as (tag, language).
     pub property_langs: Vec<(String, String)>,
+    /// `Alt`, `ActualText` and `E` entries of `Span` property lists.
+    pub span_texts: Vec<SpanText>,
     /// Problems found while reading the content.
     pub diagnostics: Vec<Diagnostic>,
 }
@@ -130,6 +134,20 @@ pub(crate) struct Fonts {
     pub(crate) infos: Vec<FontInfo>,
     codecs: Vec<FontCodec>,
     index: HashMap<FontKey, usize>,
+}
+
+/// An `Alt`, `ActualText` or `E` entry in the property list of a `Span` sequence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpanText {
+    /// `Alt`, `ActualText` or `E`.
+    pub key: &'static str,
+    /// Whether the property list itself has a `Lang`.
+    pub has_lang: bool,
+    /// Whether an enclosing marked-content sequence declares a `Lang`.
+    pub inherits_lang: bool,
+    /// The innermost enclosing MCID (including this sequence's own), to find the
+    /// structure element whose language applies.
+    pub mcid: Option<(ContentStream, i64)>,
 }
 
 /// A marked-content sequence as seen by the operator walk.
@@ -408,6 +426,7 @@ struct Open {
     tag: String,
     mcid: Option<i64>,
     stream: ContentStream,
+    has_lang: bool,
 }
 
 /// Where drawn content goes.
@@ -525,9 +544,11 @@ impl<'a> Device<'a> for Classifier<'_> {
         });
 
         let target = self.target();
+        let in_lang = self.stack.iter().any(|o| o.has_lang);
         let stats = stats_of(&mut self.content, target);
         for glyph in run.glyphs() {
             stats.glyphs += 1;
+            stats.glyphs_with_lang += usize::from(in_lang);
             let mut from_collection = false;
             let unicode = match glyph.as_unicode() {
                 Some(BfString::Char(c)) => Some(c.to_string()),
@@ -564,9 +585,8 @@ impl<'a> Device<'a> for Classifier<'_> {
     fn begin_marked_content(&mut self, tag: &[u8], properties: Option<&Dict<'_>>) {
         let tag = String::from_utf8_lossy(tag).into_owned();
         let mcid = properties.and_then(|p| p.get::<i64>(b"MCID"));
-        if let Some(lang) =
-            properties.and_then(|p| p.get::<hayro_syntax::object::String<'_>>(b"Lang"))
-        {
+        let lang = properties.and_then(|p| p.get::<hayro_syntax::object::String<'_>>(b"Lang"));
+        if let Some(lang) = &lang {
             self.content
                 .property_langs
                 .push((tag.clone(), decode_text_string(lang.as_bytes())));
@@ -604,7 +624,33 @@ impl<'a> Device<'a> for Classifier<'_> {
                 });
             }
         }
-        self.stack.push(Open { tag, mcid, stream });
+        if tag == "Span"
+            && let Some(p) = properties
+        {
+            let inherits_lang = self.stack.iter().any(|o| o.has_lang);
+            let enclosing_mcid = mcid.map(|m| (stream, m)).or_else(|| {
+                self.stack
+                    .iter()
+                    .rev()
+                    .find_map(|o| o.mcid.map(|m| (o.stream, m)))
+            });
+            for key in ["Alt", "ActualText", "E"] {
+                if p.contains_key(key.as_bytes()) {
+                    self.content.span_texts.push(SpanText {
+                        key,
+                        has_lang: lang.is_some(),
+                        inherits_lang,
+                        mcid: enclosing_mcid,
+                    });
+                }
+            }
+        }
+        self.stack.push(Open {
+            tag,
+            mcid,
+            stream,
+            has_lang: lang.is_some(),
+        });
     }
 
     fn end_marked_content(&mut self) {

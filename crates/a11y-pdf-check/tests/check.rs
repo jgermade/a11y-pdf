@@ -119,3 +119,105 @@ fn structure_rules() {
     let table_kids = report.result("ua1-7.2-3").unwrap();
     assert_eq!(table_kids.findings[0].struct_path.as_deref(), Some("Table"));
 }
+
+/// A one-page document; `page_extra` goes into the page dictionary, `elements` are the
+/// structure elements (objects 7+), `extra` further objects after them.
+fn document_with(
+    page_extra: &str,
+    content: &[u8],
+    kids: &str,
+    elements: &[&str],
+    extra: &[&str],
+) -> Report {
+    let mut b = PdfBuilder::new();
+    b.add("<< /Type /Catalog /Pages 2 0 R /StructTreeRoot 5 0 R /MarkInfo << /Marked true >> /Lang (en) >>");
+    b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    b.add(format!(
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Contents 4 0 R /StructParents 0 {page_extra} >>"
+    ));
+    b.add_stream("", content);
+    b.add(format!(
+        "<< /Type /StructTreeRoot /K [{kids}] /ParentTree 6 0 R >>"
+    ));
+    b.add("<< /Nums [] >>");
+    for e in elements.iter().chain(extra) {
+        b.add(e);
+    }
+    b.trailer("/Root 1 0 R");
+    check(&Document::load(b.build(XrefStyle::Table)).unwrap())
+}
+
+#[test]
+fn heading_rules() {
+    let skipped = document_with(
+        "",
+        b"",
+        "7 0 R 8 0 R",
+        &[
+            "<< /Type /StructElem /S /H1 /P 5 0 R >>",
+            "<< /Type /StructElem /S /H3 /P 5 0 R >>",
+        ],
+        &[],
+    );
+    assert_eq!(outcome(&skipped, "ua1-7.4.2-1"), Outcome::Fail);
+    assert_eq!(outcome(&skipped, "ua1-7.4.4-2"), Outcome::NotApplicable);
+    let mixed = document_with(
+        "",
+        b"",
+        "7 0 R 8 0 R",
+        &[
+            "<< /Type /StructElem /S /H /P 5 0 R >>",
+            "<< /Type /StructElem /S /H1 /P 5 0 R >>",
+        ],
+        &[],
+    );
+    assert_eq!(outcome(&mixed, "ua1-7.4.2-1"), Outcome::Pass);
+    assert_eq!(outcome(&mixed, "ua1-7.4.4-2"), Outcome::Fail);
+    assert_eq!(outcome(&mixed, "ua1-7.4.4-3"), Outcome::Fail);
+}
+
+#[test]
+fn annotation_rules() {
+    // Object 9: a link outside the structure, without Contents. Object 10: a text
+    // annotation inside an Annot element (object 8) with Contents.
+    let report = document_with(
+        "/Annots [9 0 R 10 0 R] /Tabs /S",
+        b"",
+        "7 0 R",
+        &[
+            "<< /Type /StructElem /S /Document /P 5 0 R /K [8 0 R] >>",
+            "<< /Type /StructElem /S /Annot /P 7 0 R /K << /Type /OBJR /Obj 10 0 R >> >>",
+        ],
+        &[
+            "<< /Type /Annot /Subtype /Link /Rect [10 10 50 20] >>",
+            "<< /Type /Annot /Subtype /Text /Rect [60 60 80 80] /Contents (A note) >>",
+        ],
+    );
+    assert_eq!(outcome(&report, "ua1-7.18.5-1"), Outcome::Fail);
+    assert_eq!(outcome(&report, "ua1-7.18.5-2"), Outcome::Fail);
+    assert_eq!(outcome(&report, "ua1-7.18.1-1"), Outcome::Pass);
+    assert_eq!(outcome(&report, "ua1-7.18.1-2"), Outcome::Fail); // the link has no Contents
+    assert_eq!(outcome(&report, "ua1-7.18.3-1"), Outcome::Pass);
+    assert_eq!(outcome(&report, "ua1-7.2-24"), Outcome::Pass); // catalog Lang
+    let link = report.result("ua1-7.18.5-1").unwrap();
+    assert_eq!(link.findings[0].page, Some(0));
+    assert!(
+        link.findings[0].message.contains("Link annotation"),
+        "{}",
+        link.findings[0].message
+    );
+}
+
+#[test]
+fn differences_must_use_agl_names() {
+    let font = |differences: &str| {
+        format!(
+            "/Resources << /Font << /F1 << /Type /Font /Subtype /TrueType /BaseFont /Arial /FontDescriptor << /Type /FontDescriptor /Flags 32 >> /Encoding << /BaseEncoding /WinAnsiEncoding /Differences [65 {differences}] >> >> >> >>"
+        )
+    };
+    let content = b"BT /F1 12 Tf 10 10 Td (A) Tj ET";
+    let bad = document_with(&font("/myglyph"), content, "", &[], &[]);
+    assert_eq!(outcome(&bad, "ua1-7.21.6-2"), Outcome::Fail);
+    let good = document_with(&font("/Aacute"), content, "", &[], &[]);
+    assert_eq!(outcome(&good, "ua1-7.21.6-2"), Outcome::Pass);
+}

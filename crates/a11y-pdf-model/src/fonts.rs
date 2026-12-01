@@ -63,8 +63,8 @@ pub enum FontEncoding {
     Dict {
         /// `/BaseEncoding`.
         base: Option<String>,
-        /// Whether `/Differences` is present.
-        differences: bool,
+        /// Glyph names of `/Differences`, in order (empty when absent).
+        differences: Vec<String>,
     },
     /// An embedded CMap stream (composite fonts).
     CMapStream {
@@ -239,7 +239,17 @@ pub(crate) fn read_font(dict: &Dict<'_>, key: FontKey, resource_name: &str) -> F
         Some(Object::Name(n)) => FontEncoding::Named(n.as_str().to_string()),
         Some(Object::Dict(d)) => FontEncoding::Dict {
             base: name(&d, b"BaseEncoding"),
-            differences: d.contains_key(b"Differences"),
+            differences: d
+                .get::<Array<'_>>(b"Differences")
+                .map(|a| {
+                    a.iter::<Object<'_>>()
+                        .filter_map(|o| match o {
+                            Object::Name(n) => Some(n.as_str().to_string()),
+                            _ => None,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
         },
         Some(Object::Stream(s)) => FontEncoding::CMapStream {
             obj: dict.get_ref(b"Encoding").map(ObjRef::from),

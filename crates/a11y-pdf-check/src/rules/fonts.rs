@@ -1,6 +1,6 @@
 //! Font rules (ISO 14289-1, 7.21).
 
-use a11y_pdf_model::{CidToGidMap, FontEncoding, FontInfo, FontKey, ObjRef};
+use a11y_pdf_model::{CidToGidMap, FontEncoding, FontInfo, FontKey, ObjRef, agl};
 
 use super::{Context, Rule, Sink, rule};
 use crate::report::Finding;
@@ -253,7 +253,10 @@ fn truetype_encoding(c: &Context<'_>, s: &mut Sink) {
         let standard = |n: &str| n == "MacRomanEncoding" || n == "WinAnsiEncoding";
         let ok = match &f.encoding {
             FontEncoding::Named(n) => standard(n),
-            FontEncoding::Dict { base: Some(b), .. } => standard(b),
+            FontEncoding::Dict {
+                base: Some(b),
+                differences,
+            } => standard(b) && differences.iter().all(|n| agl::contains(n)),
             _ => false,
         };
         s.check(ok, || {

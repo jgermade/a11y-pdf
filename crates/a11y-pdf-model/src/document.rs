@@ -5,6 +5,7 @@ use std::sync::Arc;
 use hayro_syntax::object::{Array, Dict, Name, Stream, String as PdfString};
 use hayro_syntax::{DecryptionError, LoadPdfError, Pdf, PdfData};
 
+use crate::annotations::{self, Annotation, Field};
 use crate::content::{self, ContentAnalysis, Fonts, PageContent};
 use crate::objref::ObjRef;
 use crate::structure::StructTree;
@@ -234,6 +235,29 @@ impl Document {
                 }
             })
             .collect()
+    }
+
+    /// Annotations of every page, in page order.
+    pub fn annotations(&self) -> Vec<Annotation> {
+        self.pdf
+            .pages()
+            .iter()
+            .enumerate()
+            .flat_map(|(i, page)| annotations::read_page(page, i))
+            .collect()
+    }
+
+    /// Every field of the interactive form (`/AcroForm /Fields`, recursively).
+    pub fn form_fields(&self) -> Vec<Field> {
+        self.catalog_dict()
+            .map(|c| annotations::read_fields(&c, self.pdf.xref()))
+            .unwrap_or_default()
+    }
+
+    /// Number of items in the document outline (bookmarks).
+    pub fn outline_items(&self) -> usize {
+        self.catalog_dict()
+            .map_or(0, |c| annotations::count_outline_items(&c, self.pdf.xref()))
     }
 
     /// Marked content and text of every page.

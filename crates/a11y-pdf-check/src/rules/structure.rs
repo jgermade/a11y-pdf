@@ -113,6 +113,24 @@ pub(super) fn rules() -> Vec<Rule> {
             "A structure element has at most one H kid.",
             one_h_kid
         ),
+        rule!(
+            "7.4.2",
+            1,
+            "Numbered headings start at H1 and do not skip levels going down.",
+            heading_levels
+        ),
+        rule!(
+            "7.4.4",
+            2,
+            "A document with numbered headings (H1-H6) does not use H.",
+            h_with_hn
+        ),
+        rule!(
+            "7.4.4",
+            3,
+            "A document with H headings does not use numbered headings (H1-H6).",
+            hn_with_h
+        ),
         rule!("7.9", 1, "Note has an ID.", note_id),
         rule!("7.9", 2, "Note IDs are unique.", note_id_unique),
     ]
@@ -429,5 +447,61 @@ fn note_id_unique(c: &Context<'_>, s: &mut Sink) {
                 )
             });
         }
+    }
+}
+
+fn heading_level(e: &StructElem) -> Option<u32> {
+    let ty = e.standard_type.as_deref()?;
+    let n = ty.strip_prefix('H')?.parse::<u32>().ok()?;
+    (1..=6).contains(&n).then_some(n)
+}
+
+fn heading_levels(c: &Context<'_>, s: &mut Sink) {
+    let Some(tree) = &c.tree else { return };
+    let mut previous = 0;
+    for (id, e) in each(tree) {
+        let Some(level) = heading_level(e) else {
+            continue;
+        };
+        s.check(level <= previous + 1, || {
+            let after = if previous == 0 {
+                "as the first heading".to_string()
+            } else {
+                format!("after H{previous}")
+            };
+            finding(tree, id, format!("H{level} {after} skips a level"))
+        });
+        previous = level;
+    }
+}
+
+fn h_with_hn(c: &Context<'_>, s: &mut Sink) {
+    let Some(tree) = &c.tree else { return };
+    let uses_hn = each(tree).any(|(_, e)| heading_level(e).is_some());
+    for (id, _) in of_type(tree, "H") {
+        s.check(!uses_hn, || {
+            finding(
+                tree,
+                id,
+                "H is used in a document that also uses H1-H6".to_string(),
+            )
+        });
+    }
+}
+
+fn hn_with_h(c: &Context<'_>, s: &mut Sink) {
+    let Some(tree) = &c.tree else { return };
+    let uses_h = of_type(tree, "H").next().is_some();
+    for (id, e) in each(tree).filter(|(_, e)| heading_level(e).is_some()) {
+        s.check(!uses_h, || {
+            finding(
+                tree,
+                id,
+                format!(
+                    "{} is used in a document that also uses H",
+                    e.standard_type.as_deref().unwrap_or("")
+                ),
+            )
+        });
     }
 }

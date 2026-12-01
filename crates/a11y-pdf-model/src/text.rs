@@ -72,6 +72,14 @@ pub fn decode_text_string(bytes: &[u8]) -> String {
         .collect()
 }
 
+/// Whether a text string declares its language with an escape sequence (only possible in
+/// UTF-16BE strings: `U+001B lang U+001B`).
+pub fn has_language_escape(bytes: &[u8]) -> bool {
+    bytes
+        .strip_prefix(&[0xFE, 0xFF])
+        .is_some_and(|rest| rest.chunks(2).filter(|c| c == &[0x00, 0x1B]).count() >= 2)
+}
+
 fn strip_language_escapes(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut in_escape = false;

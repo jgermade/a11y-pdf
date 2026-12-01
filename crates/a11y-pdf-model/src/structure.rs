@@ -130,6 +130,8 @@ pub struct StructElem {
     pub id: Option<Vec<u8>>,
     /// Whether the dictionary has the required `/P` (parent) entry.
     pub has_parent_entry: bool,
+    /// `/Role` of a `PrintField` attribute object (`/A`), if any.
+    pub print_field_role: Option<String>,
 }
 
 /// Value of a parent tree entry.
@@ -344,6 +346,24 @@ impl StructTree {
     }
 }
 
+/// `/Role` of a `PrintField` attribute object. `/A` is a dictionary or an array of
+/// dictionaries, each optionally followed by a revision number.
+fn print_field_role(d: &Dict<'_>) -> Option<String> {
+    let role = |a: &Dict<'_>| {
+        (a.get::<Name<'_>>(b"O").as_deref() == Some(b"PrintField".as_slice()))
+            .then(|| a.get::<Name<'_>>(b"Role").map(|r| r.as_str().to_string()))
+            .flatten()
+    };
+    match d.get::<Object<'_>>(b"A")? {
+        Object::Dict(a) => role(&a),
+        Object::Array(items) => items.iter::<Object<'_>>().find_map(|o| match o {
+            Object::Dict(a) => role(&a),
+            _ => None,
+        }),
+        _ => None,
+    }
+}
+
 fn elem_ref(o: &Object<'_>) -> Option<ObjRef> {
     match o {
         Object::Dict(d) => d.obj_id().map(ObjRef::from),
@@ -545,6 +565,7 @@ impl<'x> Reader<'_, 'x> {
             title: text(d, b"T"),
             id: d.get::<PdfString<'_>>(b"ID").map(|s| s.as_bytes().to_vec()),
             has_parent_entry: d.contains_key(b"P"),
+            print_field_role: print_field_role(d),
             ..Default::default()
         });
         if let Some(r) = obj {

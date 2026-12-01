@@ -13,3 +13,10 @@ Both are © the veraPDF Consortium and licensed under the
 [Creative Commons Attribution 4.0 International license (CC BY 4.0)](https://creativecommons.org/licenses/by/4.0/).
 The rule identifiers are derived from them; the rule logic and descriptions in this
 repository are our own. The corpus files are not redistributed here.
+
+## Adobe Glyph List
+
+`crates/a11y-pdf-model/src/agl.rs` contains the glyph names of the Adobe Glyph List
+(`glyphlist.txt` from https://github.com/adobe-type-tools/agl-aglfn), Copyright 2002-2019
+Adobe, used under the BSD 3-Clause license. The full license notice is kept at the top of
+that file.
