@@ -93,11 +93,23 @@ pub(super) fn rules() -> Vec<Rule> {
     ]
 }
 
+/// Clause 5 and 7.1 (paragraph 8) require properties *in* the XMP metadata, so a file
+/// without a Metadata stream, or with malformed XMP, fails them instead of being exempt
+/// (PAC reports these files the same way).
 fn identification(c: &Context<'_>, s: &mut Sink) {
-    if let Some(x) = c.xmp() {
-        s.check(x.part.is_some(), || {
+    match &c.xmp {
+        None => s.check(false, || {
+            Finding::new(
+                "the catalog has no Metadata stream, so the file is not identified as PDF/UA",
+            )
+            .object(c.catalog.obj)
+        }),
+        Some(Err(e)) => s.check(false, || {
+            Finding::new(format!("the XMP metadata is not well-formed: {e}"))
+        }),
+        Some(Ok(x)) => s.check(x.part.is_some(), || {
             Finding::new("the XMP metadata has no pdfuaid:part")
-        });
+        }),
     }
 }
 
@@ -172,7 +184,10 @@ fn metadata(c: &Context<'_>, s: &mut Sink) {
 
 fn dc_title(c: &Context<'_>, s: &mut Sink) {
     match &c.xmp {
-        None => {}
+        None => s.check(false, || {
+            Finding::new("the catalog has no Metadata stream, so there is no dc:title")
+                .object(c.catalog.obj)
+        }),
         Some(Err(e)) => s.check(false, || {
             Finding::new(format!("the XMP metadata is not well-formed: {e}"))
         }),
@@ -250,7 +265,7 @@ fn lang_syntax(c: &Context<'_>, s: &mut Sink) {
 fn metadata_lang(c: &Context<'_>, s: &mut Sink) {
     if let Some(x) = c.xmp() {
         for _ in 0..x.x_default_alternatives {
-            s.check(c.catalog.lang.is_some(), || {
+            s.check(c.has_catalog_lang(), || {
                 Finding::new("the metadata has an x-default language alternative but the catalog has no Lang")
             });
         }

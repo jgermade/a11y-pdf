@@ -1,0 +1,39 @@
+# Known differences between PAC 2026 (26.1.2) and the checker on the veraPDF PDF/UA-1 corpus.
+# Columns: check (as `compare` prints it: the PAC check path, "[group] name", or "*" for every
+# check of the file), file (a trailing "*" matches a prefix), side (pac-only, checker-only or
+# any), kind, reason.
+# Kinds:
+#   pac-misses       PAC passes a check the veraPDF corpus expects to fail; the checker fails it.
+#   pac-stricter     PAC fails something ISO 14289-1 does not require (reason says why).
+#   pac-fails-pass   PAC fails a file the veraPDF corpus expects to pass; not examined further yet.
+#   pac-parse-error  PAC stops reading part of the file, so its later checks are missing.
+#   attribution      PAC reports the problem under a check no rule is mapped to.
+#   interpretation   Both readings are defensible; the checker keeps the stricter one.
+*	7.21.3.3-t01-fail-a.pdf	any	pac-parse-error	PAC reports "Invalid predefined CMap name" under PDF syntax and does not run its font checks on this file.
+Basic requirements > Content > Mapping of characters to Unicode	7.21.7-t01-pass-a.pdf	pac-only	pac-fails-pass	The veraPDF corpus expects this file to pass 7.21.7.
+Basic requirements > Content > Optional Content > Name entry in OCCDs (optional content configuration dictionaries)	7.10-t01-fail-*	checker-only	pac-misses	PAC does not report optional content configurations without a Name (ISO 14289-1 7.10, Matterhorn 20-001/20-002).
+Basic requirements > Embedded Files > "F" and "UF" entries in file specifications	7.18.7-t01-fail-*	checker-only	pac-misses	PAC does not report these file specifications of file attachment annotations without F and UF (ISO 14289-1 7.11, Matterhorn 21-001/28-016).
+Basic requirements > Natural language > Correctness of language attribute	7.2-t02-fail-a.pdf	pac-only	pac-stricter	PAC requires a Lang entry in the catalog ("Document language metadata contains a syntax error") even when the language of all text is determinable; ISO 14289-1 7.2 only requires that it be determinable.
+Basic requirements > Natural language > Correctness of language attribute	7.2-t24-*	pac-only	pac-stricter	PAC requires a Lang entry in the catalog even when the language of all text is determinable (see 7.2-t02-fail-a).
+Basic requirements > Natural language > Correctness of language attribute	7.2-t25-fail-a.pdf	pac-only	pac-stricter	PAC requires a Lang entry in the catalog even when the language of all text is determinable (see 7.2-t02-fail-a).
+Basic requirements > Natural language > Correctness of language attribute	7.2-t33-pass-b.pdf	pac-only	pac-stricter	The catalog has Lang (en-US) and dc:title has an x-default alternative; PAC still reports "Document language metadata contains a syntax error". x-default is the standard XMP default alternative and the veraPDF corpus expects this file to pass.
+Basic requirements > Natural language > Correctness of language attribute	7.2-t29-pass-*	pac-only	pac-stricter	PAC rejects language tags whose primary subtag is not a registered language ("primary subtag is unknown"); the veraPDF corpus accepts these well-formed tags.
+Basic requirements > Natural language > Correctness of language attribute	7.2-t29-fail-n.pdf	checker-only	pac-misses	The catalog Lang is an empty string; PAC accepts it as a language tag.
+Basic requirements > Natural language > Natural language of alternate names of form fields	7.2-t25-fail-a.pdf	checker-only	pac-misses	PAC does not report the form field TU without a determinable language (ISO 14289-1 7.2, Matterhorn 11-005).
+Basic requirements > Natural language > Natural language of text objects	7.2-t21-fail-a.pdf	checker-only	interpretation	The H1 has ActualText but neither it nor the document has a language. PAC only checks the language of the ActualText; the checker also reports the replaced page content, whose language is not determinable either.
+Basic requirements > Natural language > Natural language of text objects	7.2-t30-fail-a.pdf	checker-only	interpretation	Same as 7.2-t21-fail-a, with ActualText on Span marked content.
+Basic requirements > PDF Syntax (ISO 32000-1) > Logical structure syntax	7.1-t11-fail-a.pdf	checker-only	pac-misses	The catalog has no StructTreeRoot; PAC does not report it under this check.
+Logical Structure > Alternative Descriptions > Alternate names for form fields	7.18.1-t03-pass-*	pac-only	pac-fails-pass	The veraPDF corpus expects these files to pass 7.18.1.
+Logical Structure > Alternative Descriptions > Alternate names for form fields	7.18.1-t03-fail-b.pdf	checker-only	pac-misses	PAC does not report this form field without TU and without Alt (ISO 14289-1 7.18.1, Matterhorn 28-005).
+Logical Structure > Alternative Descriptions > Alternative description for annotations	7.18.1-t02-fail-*	checker-only	pac-misses	PAC does not report these annotations without Contents and without Alt (ISO 14289-1 7.18.1, Matterhorn 28-004).
+Logical Structure > Alternative Descriptions > Alternative description for annotations	7.18.5-t02-fail-*	checker-only	pac-misses	PAC does not report these link annotations without Contents (ISO 14289-1 7.18.5, Matterhorn 28-012).
+Logical Structure > Structure Elements > Tables > Table header cell assignments	7.5-t01-pass-*	pac-only	pac-fails-pass	The veraPDF corpus expects these files to pass 7.5.
+Logical Structure > Structure Elements > Tables > Table regularity	7.2-t4*	checker-only	pac-misses	PAC does not report these irregular tables (rows with more or fewer cells than the first row, row spans past the last row).
+Logical Structure > Structure tree > "TOC" structure elements	7.2-t27-fail-c.pdf	checker-only	attribution	PAC reports this TOC nesting error under "P" structure elements, which no rule is mapped to.
+Metadata and Settings > Metadata > PDF/UA identifier	5-t0*	checker-only	pac-misses	PAC only checks that the PDF/UA identifier is present, not its value (5-t02) or the namespace prefix of amd and corr (5-t04, 5-t05).
+[group] CMaps	7.21.3.3-t03-fail-a.pdf	checker-only	pac-misses	PAC does not report an embedded CMap that references (usecmap) a CMap that is not predefined (Matterhorn 31-008).
+[group] Type 0 CIDSystemInfo	7.21.3.1-t01-pass-d.pdf	pac-only	pac-fails-pass	The veraPDF corpus expects this file to pass 7.21.3.1.
+[group] Type 0 CIDSystemInfo	7.21.3.1-t01-fail-c.pdf	checker-only	pac-misses	PAC does not report this CIDFont whose CIDSystemInfo is incompatible with its CMap (Matterhorn 31-001 to 31-003).
+[group] list structure	7.2-t19-fail-b.pdf	checker-only	attribution	PAC reports this list nesting error under "Span" structure elements, which no rule is mapped to.
+[group] list structure	7.2-t20-fail-*	checker-only	pac-misses	PAC does not report these LI elements with kids other than Lbl and LBody (ISO 32000-1 Table 336, Matterhorn 09-005).
+[group] table structure	7.2-t10-fail-a.pdf	checker-only	attribution	PAC reports this TR nesting error under "Span" structure elements, which no rule is mapped to.

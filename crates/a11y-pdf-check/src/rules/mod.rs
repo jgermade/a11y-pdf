@@ -145,9 +145,13 @@ impl<'d> Context<'d> {
         None
     }
 
-    /// Whether the catalog declares a language.
+    /// Whether the catalog declares a language. An empty `Lang` means "unknown language"
+    /// (ISO 32000-1, 14.9.2.1), so it does not count.
     pub(crate) fn has_catalog_lang(&self) -> bool {
-        self.catalog.lang.is_some()
+        self.catalog
+            .lang
+            .as_deref()
+            .is_some_and(|l| !l.trim().is_empty())
     }
 
     /// The parsed XMP packet, if present and well-formed.

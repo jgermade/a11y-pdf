@@ -90,7 +90,10 @@ fn run_compare(
         },
         None => compare::DEFAULT_MAPPING.to_owned(),
     };
-    let outcome = compare::parse_mapping(&text).and_then(|m| compare::compare(results, corpus, &m));
+    let outcome = compare::parse_mapping(&text).and_then(|m| {
+        let deviations = compare::parse_deviations(compare::DEFAULT_DEVIATIONS)?;
+        compare::compare(results, corpus, &m, &deviations)
+    });
     match outcome {
         Ok(cmp) => {
             print!("{}", cmp.to_text());

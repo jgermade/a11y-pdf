@@ -37,12 +37,19 @@ fn tagged_fixture_results() {
     ] {
         assert_eq!(outcome(&report, pass), Outcome::Pass, "{pass}");
     }
-    // Untagged text, no metadata stream, Helvetica not embedded.
-    for fail in ["ua1-7.1-3", "ua1-7.1-8", "ua1-7.21.4.1-1"] {
+    // Untagged text, no metadata stream, Helvetica not embedded. Without metadata the file
+    // has neither the PDF/UA identifier (5-1) nor a dc:title (7.1-9).
+    for fail in [
+        "ua1-5-1",
+        "ua1-7.1-3",
+        "ua1-7.1-8",
+        "ua1-7.1-9",
+        "ua1-7.21.4.1-1",
+    ] {
         assert_eq!(outcome(&report, fail), Outcome::Fail, "{fail}");
     }
-    // No XMP and no Figure: nothing to check.
-    assert_eq!(outcome(&report, "ua1-5-1"), Outcome::NotApplicable);
+    // No pdfuaid:part to inspect and no Figure: nothing to check.
+    assert_eq!(outcome(&report, "ua1-5-2"), Outcome::NotApplicable);
     assert_eq!(outcome(&report, "ua1-7.3-1"), Outcome::NotApplicable);
     let untagged = report.result("ua1-7.1-3").unwrap();
     assert_eq!(untagged.findings[0].page, Some(0));
@@ -252,7 +259,8 @@ fn table_report(rows: &[&[&str]]) -> Report {
 }
 
 const TH_COL: &str = "<< /Type /StructElem /S /TH /P PARENT /A << /O /Table /Scope /Column >> >>";
-const TD: &str = "<< /Type /StructElem /S /TD /P PARENT >>";
+/// A data cell with content (an MCID), so that header rules apply to it.
+const TD: &str = "<< /Type /StructElem /S /TD /P PARENT /K 0 >>";
 
 #[test]
 fn table_rules() {
@@ -281,15 +289,52 @@ fn table_rules() {
     assert_eq!(outcome(&no_scope, "ua1-7.5-1"), Outcome::Fail);
     let unknown = table_report(&[
         &["<< /Type /StructElem /S /TH /P PARENT /ID (h1) >>"],
-        &["<< /Type /StructElem /S /TD /P PARENT /A << /O /Table /Headers [(nope)] >> >>"],
+        &["<< /Type /StructElem /S /TD /P PARENT /A << /O /Table /Headers [(nope)] >> /K 0 >>"],
     ]);
     assert_eq!(outcome(&unknown, "ua1-7.5-2"), Outcome::Fail);
     let by_id = table_report(&[
         &["<< /Type /StructElem /S /TH /P PARENT /ID (h1) >>"],
-        &["<< /Type /StructElem /S /TD /P PARENT /A << /O /Table /Headers [(h1)] >> >>"],
+        &["<< /Type /StructElem /S /TD /P PARENT /A << /O /Table /Headers [(h1)] >> /K 0 >>"],
     ]);
     assert_eq!(outcome(&by_id, "ua1-7.5-1"), Outcome::Pass);
     assert_eq!(outcome(&by_id, "ua1-7.5-2"), Outcome::Pass);
+    // An empty corner cell needs no header (veraPDF corpus 7.2-t15-pass-a, PAC agrees).
+    let corner = table_report(&[
+        &["<< /Type /StructElem /S /TD /P PARENT >>", TH_COL],
+        &[
+            "<< /Type /StructElem /S /TH /P PARENT /A << /O /Table /Scope /Row >> >>",
+            TD,
+        ],
+    ]);
+    assert_eq!(outcome(&corner, "ua1-7.5-1"), Outcome::Pass);
+}
+
+/// One page, one outline item, the given catalog `Lang` entry (or none).
+fn outline_report(lang: &str) -> Report {
+    let mut b = PdfBuilder::new();
+    b.add(format!(
+        "<< /Type /Catalog /Pages 2 0 R /Outlines 4 0 R {lang} >>"
+    ));
+    b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] >>");
+    b.add("<< /Type /Outlines /First 5 0 R /Last 5 0 R /Count 1 >>");
+    b.add("<< /Title (Chapter) /Parent 4 0 R /Dest [3 0 R /Fit] >>");
+    b.trailer("/Root 1 0 R");
+    check(&Document::load(b.build(XrefStyle::Table)).unwrap())
+}
+
+#[test]
+fn outline_language_needs_a_non_empty_catalog_lang() {
+    assert_eq!(
+        outcome(&outline_report("/Lang (en)"), "ua1-7.2-2"),
+        Outcome::Pass
+    );
+    assert_eq!(outcome(&outline_report(""), "ua1-7.2-2"), Outcome::Fail);
+    // An empty Lang means "unknown language" (ISO 32000-1, 14.9.2.1).
+    assert_eq!(
+        outcome(&outline_report("/Lang ()"), "ua1-7.2-2"),
+        Outcome::Fail
+    );
 }
 
 #[test]
