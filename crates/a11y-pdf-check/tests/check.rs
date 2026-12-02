@@ -204,6 +204,53 @@ fn single_page_figures_have_a_bbox() {
     );
 }
 
+#[test]
+fn figure_alt_must_not_be_blank() {
+    let report = document(
+        &XMP.replace("PART", "1"),
+        "6 0 R 7 0 R",
+        &[
+            "<< /Type /StructElem /S /Figure /P 5 0 R /Alt ( ) >>",
+            "<< /Type /StructElem /S /Figure /P 5 0 R /Alt (A chart) >>",
+        ],
+    );
+    let r = report.result("ua1-7.3-1").unwrap();
+    assert_eq!(r.checked, 2);
+    assert_eq!(r.findings.len(), 1);
+    assert!(
+        r.findings[0].message.contains("blank Alt"),
+        "{}",
+        r.findings[0].message
+    );
+}
+
+#[test]
+fn content_under_an_unreferenced_mcid_is_untagged() {
+    let content = b"/P <</MCID 0>> BDC 0 0 10 10 re f EMC /P <</MCID 1>> BDC 20 20 10 10 re f EMC";
+    let referenced = |kids: &str| {
+        document_with(
+            "",
+            content,
+            "7 0 R",
+            &[&format!(
+                "<< /Type /StructElem /S /P /P 5 0 R /Pg 3 0 R /K [{kids}] >>"
+            )],
+            &[],
+        )
+    };
+    assert_eq!(outcome(&referenced("0 1"), "ua1-7.1-3"), Outcome::Pass);
+    let report = referenced("0");
+    let r = report.result("ua1-7.1-3").unwrap();
+    assert_eq!(r.outcome, Outcome::Fail);
+    assert!(
+        r.findings[0].message.contains(
+            "1 marked-content sequences have an MCID that no structure element references"
+        ),
+        "{}",
+        r.findings[0].message
+    );
+}
+
 /// A one-page document; `page_extra` goes into the page dictionary, `elements` are the
 /// structure elements (objects 7+), `extra` further objects after them.
 fn document_with(

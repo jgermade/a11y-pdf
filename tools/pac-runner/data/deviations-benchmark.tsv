@@ -1,0 +1,32 @@
+# Known differences between PAC 2026 (26.1.2) and the checker on the PDF Accessibility Benchmark
+# (https://github.com/Anukriti12/PDF-Accessibility-Benchmark, data/inputs, file names flattened
+# to `criterion.label.file.pdf`). Real-world files: none claims PDF/UA, so both tools fail all.
+# Columns: check (as `compare` prints it, "*" for every check of the file, or "rule <id>": that
+# rule's failures are not reported by PAC, in whichever check they are mapped to), file (a
+# pattern where "*" matches any run of characters), side (pac-only, checker-only or any), kind,
+# reason.
+# Kinds:
+#   pac-misses       PAC does not report a failure ISO 14289-1 defines; the checker does.
+#   pac-stricter     PAC fails something ISO 14289-1 does not require (reason says why).
+#   interpretation   The texts or their readings disagree; the reason says which one the checker follows.
+rule ua1-7.1-11	*	checker-only	pac-misses	The catalog has no StructTreeRoot. PAC does not report it as such; it reports the untagged content under "Tagged content and artifacts", as with veraPDF 7.1-t11-fail-a.
+rule ua1-7.10-1	*	checker-only	pac-misses	The default optional content configuration has no Name (ISO 14289-1 7.10, Matterhorn 20-001). PAC does not report it, as with veraPDF 7.10-t01-fail-*.
+rule ua1-7.2-42	*	checker-only	pac-misses	PAC does not report tables whose rows have more cells than the first row, as with veraPDF 7.2-t4*.
+rule ua1-7.2-43	*	checker-only	pac-misses	PAC does not report tables whose rows have fewer cells than the first row, as with veraPDF 7.2-t4*.
+rule ua1-7.18.1-2	*	checker-only	pac-misses	PAC checks only annotations that have Contents or Alt, so annotations with neither go unreported (Matterhorn 28-004), as with veraPDF 7.18.1-t02-fail-*.
+rule ua1-7.18.5-2	*	checker-only	pac-misses	PAC does not report link annotations without Contents (Matterhorn 28-012), as with veraPDF 7.18.5-t02-fail-*.
+rule ua1-7.21.4.2-2	*	checker-only	pac-misses	The CIDSet of a subset CIDFont does not identify every CID of its program (Matterhorn 31-014/31-015). PAC does not check CIDSet, as with veraPDF 7.21.4.2-t02-fail-a.
+rule ua1-7.21.8-1	functional_hyperlinks.not_present.*	checker-only	pac-misses	Cairo subsets of Nimbus Roman have no space glyph, yet the text shows code 32, which the encoding maps to /space, so every space references .notdef (ISO 14289-1 7.21.8, Matterhorn 31-030). Poppler draws nothing for it; PAC does not report it.
+rule ua1-7.21.8-1	*.W2039213038_1.pdf	checker-only	pac-misses	One "≤" (code 192) is drawn with .notdef (ISO 14289-1 7.21.8, Matterhorn 31-030); PAC does not report it.
+Basic requirements > Natural language > Correctness of language attribute	*	pac-only	pac-stricter	All 204 files lack a catalog Lang. PAC reports that as "Document language metadata contains a syntax error", as with veraPDF 7.2-t02-fail-a. Their text has no language either, which both tools report under "Natural language of text objects" (ua1-7.2-34).
+Basic requirements > Content > Mapping of characters to Unicode	functional_hyperlinks.*.W2893185172_*	pac-only	interpretation	Type 1 fonts without ToUnicode whose codes map to Unicode only through glyph names: fonts with their built-in encoding (no Encoding entry, such as Computer Modern or the arXiv stamp's Times-Roman) and Differences names outside the standard Latin and Symbol sets (such as ff). PAC applies ISO 32000-1 9.10.2 literally; the checker, like veraPDF, maps glyph names through the Adobe Glyph List.
+Basic requirements > Content > Mapping of characters to Unicode	functional_hyperlinks.*.W2991007371_0.pdf	pac-only	interpretation	Glyph names outside the standard Latin and Symbol sets without ToUnicode (see W2893185172).
+Basic requirements > Content > Mapping of characters to Unicode	functional_hyperlinks.*.W2991007371_1.pdf	pac-only	interpretation	Glyph names outside the standard Latin and Symbol sets without ToUnicode (see W2893185172).
+Basic requirements > Content > Mapping of characters to Unicode	functional_hyperlinks.*.W3018272089_*	pac-only	interpretation	Fonts with their built-in encoding and no ToUnicode (the arXiv stamp, rtxr), see W2893185172.
+Basic requirements > Content > Mapping of characters to Unicode	functional_hyperlinks.*.W3069372847_*	pac-only	interpretation	Fonts with their built-in encoding or non-Latin glyph names and no ToUnicode (the arXiv stamp, Computer Modern), see W2893185172.
+Basic requirements > Content > Tagged content and artifacts	semantic_tagging.passed.W2951147986.pdf	pac-only	interpretation	An Artifact sequence on page 1 draws form Fm0, whose image is in a Figure sequence with an MCID no structure element references. PAC counts the image as untagged; the checker counts it as an artifact (the enclosing sequence) and reports the MCID inside the artifact under "Tagged content inside artifacts".
+Basic requirements > Content > Tagged content inside artifacts	semantic_tagging.passed.W2951147986.pdf	checker-only	pac-misses	Form Fm0, drawn inside an Artifact sequence, has three sequences with MCIDs (Matterhorn 01-004). PAC does not look inside the form.
+[group] role mapping	*.W2296421107_2.pdf	pac-only	pac-stricter	The RoleMap maps Footnote to FE_Note, which is not a standard type, but no element uses Footnote. PAC checks every RoleMap entry; ISO 14289-1 7.1 requires that the structure types in use be mapped, and the checker, like veraPDF, checks the elements.
+[group] role mapping	*.W2296421107_4.pdf	pac-only	pac-stricter	An unused RoleMap entry maps Footnote to the non-standard FE_Note (see W2296421107_2).
+[group] role mapping	functional_hyperlinks.not_present.W2991007371_2.pdf	pac-only	pac-stricter	An unused RoleMap entry maps Footnote to the non-standard FE_Note (see W2296421107_2).
+[group] role mapping	functional_hyperlinks.not_present.W2991007371_3.pdf	pac-only	pac-stricter	An unused RoleMap entry maps Footnote to the non-standard FE_Note (see W2296421107_2).

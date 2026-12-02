@@ -472,13 +472,15 @@ fn parent_entry(c: &Context<'_>, s: &mut Sink) {
 fn figure_alt(c: &Context<'_>, s: &mut Sink) {
     let Some(tree) = &c.tree else { return };
     for (id, e) in of_type(tree, "Figure") {
-        let ok = e.alt.as_deref().is_some_and(|a| !a.is_empty()) || e.actual_text.is_some();
+        // An Alt of only white space describes nothing; PAC rejects it too.
+        let ok = e.alt.as_deref().is_some_and(|a| !a.trim().is_empty()) || e.actual_text.is_some();
         s.check(ok, || {
-            finding(
-                tree,
-                id,
-                "Figure has neither Alt nor ActualText".to_string(),
-            )
+            let msg = if e.alt.is_some() {
+                "Figure has a blank Alt and no ActualText"
+            } else {
+                "Figure has neither Alt nor ActualText"
+            };
+            finding(tree, id, msg.to_string())
         });
     }
 }

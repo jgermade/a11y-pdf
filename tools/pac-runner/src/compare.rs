@@ -120,9 +120,10 @@ pub enum Side {
 /// A known, justified difference (see `data/deviations.tsv`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Deviation {
-    /// Comparison unit name, or `*` for all units of the file.
+    /// Comparison unit name, `*` for all units of the file, or `rule <id>` for one rule of
+    /// the checker (see [`Deviation::explains_rule`]).
     pub unit: String,
-    /// File name; a trailing `*` matches a prefix.
+    /// File name pattern; `*` matches any run of characters.
     pub file: String,
     /// Side it explains (`None`: either).
     pub side: Option<Side>,
@@ -135,12 +136,37 @@ pub struct Deviation {
 impl Deviation {
     fn explains(&self, unit: &str, file: &str, side: Side) -> bool {
         let unit_ok = self.unit == "*" || self.unit == unit;
-        let file_ok = match self.file.strip_suffix('*') {
-            Some(prefix) => file.starts_with(prefix),
-            None => self.file == file,
-        };
-        unit_ok && file_ok && self.side.is_none_or(|s| s == side)
+        unit_ok && glob(&self.file, file) && self.side.is_none_or(|s| s == side)
     }
+
+    /// Whether this is a `rule <id>` entry for `rule` and `file`. Such an entry explains a
+    /// failure of that rule which PAC does not report, in whichever check it is mapped to:
+    /// a check that only the checker fails is explained when every rule failing in it is.
+    fn explains_rule(&self, rule: &str, file: &str) -> bool {
+        self.unit.strip_prefix("rule ") == Some(rule)
+            && glob(&self.file, file)
+            && self.side.is_none_or(|s| s == Side::CheckerOnly)
+    }
+}
+
+/// Matches `text` against `pattern`, where `*` stands for any run of characters.
+fn glob(pattern: &str, text: &str) -> bool {
+    let mut parts = pattern.split('*');
+    let first = parts.next().unwrap_or("");
+    let Some(mut rest) = text.strip_prefix(first) else {
+        return false;
+    };
+    let parts: Vec<&str> = parts.collect();
+    let Some((last, middle)) = parts.split_last() else {
+        return rest.is_empty();
+    };
+    for p in middle {
+        match rest.find(p) {
+            Some(i) => rest = &rest[i + p.len()..],
+            None => return false,
+        }
+    }
+    rest.len() >= last.len() && rest.ends_with(last)
 }
 
 /// Parses a deviations file.
@@ -376,9 +402,33 @@ pub fn compare(
                 }
             };
             file_matches = false;
+            let mut by_rule = || -> Option<usize> {
+                let failing: Vec<Option<usize>> = rules
+                    .iter()
+                    .filter(|r| ours.contains(*r))
+                    .map(|r| {
+                        deviations
+                            .iter()
+                            .position(|d| d.explains_rule(r, &pac.file))
+                    })
+                    .collect();
+                let found: Option<Vec<usize>> = failing.into_iter().collect();
+                let found = found?;
+                for &i in &found {
+                    used[i] = true;
+                }
+                found.first().copied()
+            };
             let known = deviations
                 .iter()
-                .position(|d| d.explains(&unit.name, &pac.file, side));
+                .position(|d| d.explains(&unit.name, &pac.file, side))
+                .or_else(|| {
+                    if side == Side::CheckerOnly {
+                        by_rule()
+                    } else {
+                        None
+                    }
+                });
             let t = cmp.checks.entry(unit.name.clone()).or_default();
             match known {
                 Some(i) => {
@@ -570,18 +620,23 @@ A > D	-
     fn bundled_deviations_parse_and_match() {
         let mapping = parse_mapping(DEFAULT_MAPPING).unwrap();
         let unit_names: Vec<String> = units(&mapping).into_iter().map(|u| u.name).collect();
+        let mapped_rules: Vec<&str> = mapping
+            .iter()
+            .flat_map(|c| c.rules.iter().map(String::as_str))
+            .collect();
         for text in [
             DEFAULT_DEVIATIONS,
             include_str!("../data/deviations-html.tsv"),
+            include_str!("../data/deviations-benchmark.tsv"),
         ] {
             let d = parse_deviations(text).unwrap();
             assert!(!d.is_empty());
             for dev in &d {
-                assert!(
-                    dev.unit == "*" || unit_names.contains(&dev.unit),
-                    "deviation for unknown check {:?}",
-                    dev.unit
-                );
+                let known = match dev.unit.strip_prefix("rule ") {
+                    Some(rule) => mapped_rules.contains(&rule),
+                    None => dev.unit == "*" || unit_names.contains(&dev.unit),
+                };
+                assert!(known, "deviation for unknown check {:?}", dev.unit);
             }
         }
         let prefix = Deviation {
@@ -594,6 +649,22 @@ A > D	-
         assert!(prefix.explains("x", "7.2-t42-fail-a.pdf", Side::CheckerOnly));
         assert!(!prefix.explains("x", "7.2-t42-fail-a.pdf", Side::PacOnly));
         assert!(!prefix.explains("x", "7.2-t15-pass-a.pdf", Side::CheckerOnly));
+
+        assert!(glob("a.*.W1_*", "a.passed.W1_3.pdf"));
+        assert!(!glob("a.*.W1_*", "a.passed.W2_3.pdf"));
+        assert!(glob("*", "") && glob("x.pdf", "x.pdf") && !glob("x.pdf", "x.pdfa"));
+        assert!(glob("*b*b", "abab") && !glob("ab*ba", "aba"));
+
+        let rule = Deviation {
+            unit: "rule ua1-7.10-1".into(),
+            file: "*".into(),
+            side: Some(Side::CheckerOnly),
+            kind: "k".into(),
+            reason: "r".into(),
+        };
+        assert!(rule.explains_rule("ua1-7.10-1", "f.pdf"));
+        assert!(!rule.explains_rule("ua1-7.10-2", "f.pdf"));
+        assert!(!rule.explains("ua1-7.10-1", "f.pdf", Side::CheckerOnly));
     }
 
     #[test]

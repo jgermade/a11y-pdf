@@ -1,6 +1,6 @@
 # Known differences between PAC 2026 (26.1.2) and the checker on the HTML-engine corpus (tools/pac-runner/corpus).
 # Columns: check (as `compare` prints it: the PAC check path, "[group] name", or "*" for every
-# check of the file), file (a trailing "*" matches a prefix), side (pac-only, checker-only or
+# check of the file), file (a pattern where "*" matches any run of characters), side (pac-only, checker-only or
 # any), kind, reason.
 # Kinds:
 #   pac-misses       PAC passes a check the source document gets wrong; the checker fails it.

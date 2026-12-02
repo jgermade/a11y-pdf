@@ -73,14 +73,35 @@ fn describe(stats: &ContentStats) -> String {
     parts.join(", ")
 }
 
+/// Content outside artifacts counts as tagged only if a structure element references its
+/// MCID: a marked-content sequence that no element claims is not part of the logical
+/// structure (ISO 32000-1, 14.7.4.2), so assistive technology never reaches it. PAC reads it
+/// the same way.
 fn untagged(c: &Context<'_>, s: &mut Sink) {
     for p in &c.content.pages {
-        s.check(p.untagged.is_empty(), || {
-            Finding::new(format!(
+        let mut stats = p.untagged.clone();
+        let mut unreferenced = 0;
+        for m in &p.marked {
+            if m.stats.is_empty() || c.mcid_elem(p.index, m.stream, m.mcid).is_some() {
+                continue;
+            }
+            unreferenced += 1;
+            stats.glyphs += m.stats.glyphs;
+            stats.paths += m.stats.paths;
+            stats.images += m.stats.images;
+            stats.text.push_str(&m.stats.text);
+        }
+        s.check(stats.is_empty(), || {
+            let mut msg = format!(
                 "content outside tagged content and artifacts: {}",
-                describe(&p.untagged)
-            ))
-            .page(p.index)
+                describe(&stats)
+            );
+            if unreferenced > 0 {
+                msg.push_str(&format!(
+                    " ({unreferenced} marked-content sequences have an MCID that no structure element references)"
+                ));
+            }
+            Finding::new(msg).page(p.index)
         });
     }
 }
