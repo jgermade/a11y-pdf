@@ -1,0 +1,358 @@
+//! Compares stored PAC results with the checker, file by file.
+//!
+//! The unit of comparison is a PAC check (a node of the "PDF/UA" section such as
+//! "Fonts > Font embedding"). PAC fails a check when its node has failed > 0. The checker
+//! fails it when any rule mapped to it in `data/pac-checks.tsv` fails. Failure details that
+//! PAC adds below a failed check (for example "Font not embedded") are not checks.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+
+use a11y_pdf_check::check;
+use a11y_pdf_model::Document;
+
+use crate::result::PacResult;
+
+/// The bundled mapping for PAC 2026 (English UI).
+pub const DEFAULT_MAPPING: &str = include_str!("../data/pac-checks.tsv");
+
+/// Name of PAC's top-level section the comparison covers.
+const SECTION: &str = "PDF/UA";
+
+/// One PAC check and the rules that test it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MappedCheck {
+    /// Path below the section, levels joined by `" > "`.
+    pub path: String,
+    /// Rules that test the check (empty when none does yet).
+    pub rules: Vec<String>,
+}
+
+/// Parses a mapping file (see `data/pac-checks.tsv`).
+pub fn parse_mapping(text: &str) -> Result<Vec<MappedCheck>, String> {
+    let mut checks = Vec::new();
+    for (n, line) in text.lines().enumerate() {
+        if line.trim().is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let (path, rules) = line
+            .split_once('\t')
+            .ok_or_else(|| format!("mapping line {}: expected two tab-separated columns", n + 1))?;
+        let rules = match rules.trim() {
+            "-" => Vec::new(),
+            r => r.split(',').map(|s| s.trim().to_owned()).collect(),
+        };
+        checks.push(MappedCheck {
+            path: path.trim().to_owned(),
+            rules,
+        });
+    }
+    Ok(checks)
+}
+
+/// Agreement counts for one PAC check.
+#[derive(Debug, Default)]
+pub struct CheckTally {
+    /// Files both fail.
+    pub both_fail: usize,
+    /// Files both pass.
+    pub both_pass: usize,
+    /// Files only PAC fails.
+    pub pac_only: Vec<String>,
+    /// Files only the checker fails.
+    pub ours_only: Vec<String>,
+}
+
+/// Result of comparing a set of files.
+#[derive(Debug, Default)]
+pub struct Comparison {
+    /// Files compared.
+    pub files: usize,
+    /// Files whose PAC results are partial (PAC reported an internal error).
+    pub partial: Vec<String>,
+    /// Files where every mapped check agrees.
+    pub matching_files: usize,
+    /// Per mapped check (with rules).
+    pub checks: BTreeMap<String, CheckTally>,
+    /// PAC failures of checks no rule tests yet: check → files.
+    pub unimplemented: BTreeMap<String, Vec<String>>,
+    /// PAC failures on nodes the mapping does not know: path → files.
+    pub unknown: BTreeMap<String, Vec<String>>,
+    /// Checker failures of rules no PAC check is mapped to: rule → files.
+    pub rules_without_pac_check: BTreeMap<String, Vec<String>>,
+    /// Mapped checks missing from PAC's output, with the number of files.
+    pub missing_checks: BTreeMap<String, usize>,
+    /// Files that could not be compared, with the reason.
+    pub skipped: Vec<String>,
+}
+
+fn pdfs_by_name(corpus: &Path) -> std::io::Result<HashMap<String, PathBuf>> {
+    fn visit(dir: &Path, out: &mut HashMap<String, PathBuf>) -> std::io::Result<()> {
+        for entry in std::fs::read_dir(dir)? {
+            let path = entry?.path();
+            if path.is_dir() {
+                visit(&path, out)?;
+            } else if let Some(name) = path.file_name().and_then(|n| n.to_str())
+                && name.to_ascii_lowercase().ends_with(".pdf")
+            {
+                out.insert(name.to_owned(), path);
+            }
+        }
+        Ok(())
+    }
+    let mut out = HashMap::new();
+    visit(corpus, &mut out)?;
+    Ok(out)
+}
+
+/// Compares every `*.pac.json` in `results` with the checker run on the same file in
+/// `corpus`.
+pub fn compare(
+    results: &Path,
+    corpus: &Path,
+    mapping: &[MappedCheck],
+) -> Result<Comparison, String> {
+    let pdfs =
+        pdfs_by_name(corpus).map_err(|e| format!("cannot read {}: {e}", corpus.display()))?;
+    let mut result_files: Vec<PathBuf> = std::fs::read_dir(results)
+        .map_err(|e| format!("cannot read {}: {e}", results.display()))?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.to_string_lossy().ends_with(".pac.json"))
+        .collect();
+    result_files.sort();
+
+    let mapped_rules: BTreeSet<&str> = mapping
+        .iter()
+        .flat_map(|c| c.rules.iter().map(String::as_str))
+        .collect();
+    let mut cmp = Comparison::default();
+    for file in result_files {
+        let pac: PacResult = match std::fs::read_to_string(&file)
+            .map_err(|e| e.to_string())
+            .and_then(|t| serde_json::from_str(&t).map_err(|e| e.to_string()))
+        {
+            Ok(p) => p,
+            Err(e) => {
+                cmp.skipped.push(format!("{}: {e}", file.display()));
+                continue;
+            }
+        };
+        let Some(pdf) = pdfs.get(&pac.file) else {
+            cmp.skipped
+                .push(format!("{}: not found in the corpus", pac.file));
+            continue;
+        };
+        let report = match std::fs::read(pdf)
+            .map_err(|e| e.to_string())
+            .and_then(|bytes| Document::load(bytes).map_err(|e| e.to_string()))
+        {
+            Ok(doc) => check(&doc),
+            Err(e) => {
+                cmp.skipped
+                    .push(format!("{}: checker cannot read it: {e}", pac.file));
+                continue;
+            }
+        };
+        cmp.files += 1;
+        if !pac.pac_messages.is_empty() {
+            cmp.partial.push(pac.file.clone());
+        }
+
+        // PAC: failed nodes of the section, keyed by path below the section.
+        let section: Vec<(String, u32)> = pac
+            .nodes
+            .iter()
+            .filter(|n| n.path.len() > 1 && n.path[0] == SECTION)
+            .map(|n| (n.path[1..].join(" > "), n.failed))
+            .collect();
+        let present: BTreeSet<&str> = section.iter().map(|(p, _)| p.as_str()).collect();
+        let is_known = |p: &str| {
+            mapping.iter().any(|c| {
+                c.path == p
+                    || p.starts_with(&format!("{} > ", c.path))
+                    || c.path.starts_with(&format!("{p} > "))
+            })
+        };
+        for (path, failed) in &section {
+            if *failed > 0 && !is_known(path) {
+                cmp.unknown
+                    .entry(path.clone())
+                    .or_default()
+                    .push(pac.file.clone());
+            }
+        }
+
+        // Checker: failed rules.
+        let ours: BTreeSet<&str> = report.failures().map(|r| r.rule).collect();
+        for rule in &ours {
+            if !mapped_rules.contains(rule) {
+                cmp.rules_without_pac_check
+                    .entry((*rule).to_owned())
+                    .or_default()
+                    .push(pac.file.clone());
+            }
+        }
+
+        let mut file_matches = true;
+        for c in mapping {
+            if !present.contains(c.path.as_str()) {
+                *cmp.missing_checks.entry(c.path.clone()).or_default() += 1;
+                continue;
+            }
+            let pac_fail = section.iter().any(|(p, f)| *p == c.path && *f > 0);
+            if c.rules.is_empty() {
+                if pac_fail {
+                    cmp.unimplemented
+                        .entry(c.path.clone())
+                        .or_default()
+                        .push(pac.file.clone());
+                }
+                continue;
+            }
+            let ours_fail = c.rules.iter().any(|r| ours.contains(r.as_str()));
+            let t = cmp.checks.entry(c.path.clone()).or_default();
+            match (pac_fail, ours_fail) {
+                (true, true) => t.both_fail += 1,
+                (false, false) => t.both_pass += 1,
+                (true, false) => {
+                    t.pac_only.push(pac.file.clone());
+                    file_matches = false;
+                }
+                (false, true) => {
+                    t.ours_only.push(pac.file.clone());
+                    file_matches = false;
+                }
+            }
+        }
+        if file_matches {
+            cmp.matching_files += 1;
+        }
+    }
+    Ok(cmp)
+}
+
+fn list(files: &[String], max: usize) -> String {
+    let mut s = files
+        .iter()
+        .take(max)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(", ");
+    if files.len() > max {
+        let _ = write!(s, ", … ({} more)", files.len() - max);
+    }
+    s
+}
+
+impl Comparison {
+    /// Renders the comparison as text.
+    pub fn to_text(&self) -> String {
+        let mut out = String::new();
+        let disagreements: Vec<_> = self
+            .checks
+            .iter()
+            .filter(|(_, t)| !t.pac_only.is_empty() || !t.ours_only.is_empty())
+            .collect();
+        let _ = writeln!(out, "Files compared: {}", self.files);
+        let _ = writeln!(
+            out,
+            "Files where every mapped PAC check agrees: {} / {}",
+            self.matching_files, self.files
+        );
+        let _ = writeln!(
+            out,
+            "Mapped PAC checks: {} ({} with disagreements)",
+            self.checks.len(),
+            disagreements.len()
+        );
+        if !self.partial.is_empty() {
+            let _ = writeln!(
+                out,
+                "Partial PAC results (internal PAC error): {}",
+                list(&self.partial, 10)
+            );
+        }
+        if !disagreements.is_empty() {
+            let _ = writeln!(
+                out,
+                "\nDisagreements (check: both fail / PAC only / checker only)"
+            );
+            for (path, t) in disagreements {
+                let _ = writeln!(
+                    out,
+                    "  {path}: {} / {} / {}",
+                    t.both_fail,
+                    t.pac_only.len(),
+                    t.ours_only.len()
+                );
+                if !t.pac_only.is_empty() {
+                    let _ = writeln!(out, "      PAC only: {}", list(&t.pac_only, 8));
+                }
+                if !t.ours_only.is_empty() {
+                    let _ = writeln!(out, "      checker only: {}", list(&t.ours_only, 8));
+                }
+            }
+        }
+        if !self.unimplemented.is_empty() {
+            let _ = writeln!(out, "\nPAC failures of checks no rule tests yet");
+            for (path, files) in &self.unimplemented {
+                let _ = writeln!(out, "  {path}: {} file(s): {}", files.len(), list(files, 6));
+            }
+        }
+        if !self.unknown.is_empty() {
+            let _ = writeln!(out, "\nPAC failures the mapping does not know");
+            for (path, files) in &self.unknown {
+                let _ = writeln!(out, "  {path}: {}", list(files, 6));
+            }
+        }
+        if !self.rules_without_pac_check.is_empty() {
+            let _ = writeln!(out, "\nChecker failures of rules no PAC check is mapped to");
+            for (rule, files) in &self.rules_without_pac_check {
+                let _ = writeln!(out, "  {rule}: {} file(s): {}", files.len(), list(files, 6));
+            }
+        }
+        if !self.missing_checks.is_empty() {
+            let _ = writeln!(
+                out,
+                "\nMapped checks missing from PAC's output (file count)"
+            );
+            for (path, n) in &self.missing_checks {
+                let _ = writeln!(out, "  {path}: {n}");
+            }
+        }
+        if !self.skipped.is_empty() {
+            let _ = writeln!(out, "\nSkipped: {}", list(&self.skipped, 10));
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bundled_mapping_parses_and_uses_known_rules() {
+        let mapping = parse_mapping(DEFAULT_MAPPING).unwrap();
+        assert!(mapping.len() > 100);
+        let rules: Vec<&str> = a11y_pdf_check::catalogue().iter().map(|r| r.id).collect();
+        for c in &mapping {
+            for r in &c.rules {
+                assert!(rules.contains(&r.as_str()), "{}: unknown rule {r}", c.path);
+            }
+        }
+        let mut paths: Vec<&str> = mapping.iter().map(|c| c.path.as_str()).collect();
+        paths.sort_unstable();
+        let before = paths.len();
+        paths.dedup();
+        assert_eq!(before, paths.len(), "duplicate PAC checks in the mapping");
+    }
+
+    #[test]
+    fn dash_means_no_rule() {
+        let m = parse_mapping("a > b\t-\nc\tua1-7.1-1,ua1-7.1-2\n").unwrap();
+        assert!(m[0].rules.is_empty());
+        assert_eq!(m[1].rules, ["ua1-7.1-1", "ua1-7.1-2"]);
+    }
+}

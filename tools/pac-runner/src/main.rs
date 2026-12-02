@@ -11,6 +11,7 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 
+mod compare;
 mod result;
 #[cfg(windows)]
 mod win;
@@ -42,6 +43,18 @@ enum Cmd {
         #[arg(long)]
         force: bool,
     },
+    /// Compare stored PAC results with the checker, file by file (any platform).
+    Compare {
+        /// Directory with `<name>.pac.json` files written by `check`.
+        #[arg(long)]
+        results: PathBuf,
+        /// Directory with the PDF files (searched recursively by file name).
+        #[arg(long)]
+        corpus: PathBuf,
+        /// PAC check → rule mapping (default: the bundled one for PAC 2026, English UI).
+        #[arg(long)]
+        mapping: Option<PathBuf>,
+    },
 }
 
 fn main() -> ExitCode {
@@ -54,6 +67,39 @@ fn main() -> ExitCode {
             timeout,
             force,
         } => run_check(inputs, out, pac, timeout, force),
+        Cmd::Compare {
+            results,
+            corpus,
+            mapping,
+        } => run_compare(&results, &corpus, mapping.as_deref()),
+    }
+}
+
+fn run_compare(
+    results: &std::path::Path,
+    corpus: &std::path::Path,
+    mapping: Option<&std::path::Path>,
+) -> ExitCode {
+    let text = match mapping {
+        Some(p) => match std::fs::read_to_string(p) {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("error: cannot read {}: {e}", p.display());
+                return ExitCode::from(2);
+            }
+        },
+        None => compare::DEFAULT_MAPPING.to_owned(),
+    };
+    let outcome = compare::parse_mapping(&text).and_then(|m| compare::compare(results, corpus, &m));
+    match outcome {
+        Ok(cmp) => {
+            print!("{}", cmp.to_text());
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::from(2)
+        }
     }
 }
 
