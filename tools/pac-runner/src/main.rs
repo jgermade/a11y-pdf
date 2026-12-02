@@ -143,8 +143,8 @@ fn run_check(
         let started = Instant::now();
         let outcome = pac
             .check(&absolute, Duration::from_secs(timeout))
-            .and_then(|rows| build_nodes(&rows))
-            .and_then(|nodes| {
+            .and_then(|(rows, messages)| Ok((build_nodes(&rows)?, messages)))
+            .and_then(|(nodes, pac_messages)| {
                 let result = PacResult {
                     format: FORMAT_VERSION,
                     file: pdf
@@ -152,20 +152,26 @@ fn run_check(
                         .map(|s| s.to_string_lossy().into_owned())
                         .unwrap_or_default(),
                     pac_version: pac_version.clone(),
+                    pac_messages,
                     nodes,
                 };
                 let json = serde_json::to_string_pretty(&result).map_err(|e| e.to_string())?;
                 std::fs::write(&target, json + "\n")
                     .map_err(|e| format!("cannot write {}: {e}", target.display()))?;
-                Ok(result.nodes.len())
+                Ok((result.nodes.len(), result.pac_messages.len()))
             });
         match outcome {
-            Ok(count) => eprintln!(
-                "[{}/{}] {} ({count} nodes, {:.1} s)",
+            Ok((count, messages)) => eprintln!(
+                "[{}/{}] {} ({count} nodes, {:.1} s{})",
                 n + 1,
                 files.len(),
                 pdf.display(),
-                started.elapsed().as_secs_f64()
+                started.elapsed().as_secs_f64(),
+                if messages > 0 {
+                    format!(", {messages} PAC message(s): results may be partial")
+                } else {
+                    String::new()
+                }
             ),
             Err(e) => {
                 failures += 1;

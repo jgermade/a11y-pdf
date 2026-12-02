@@ -41,6 +41,10 @@ pub struct PacResult {
     pub file: String,
     /// PAC version (file version of `PAC.exe`).
     pub pac_version: String,
+    /// Messages PAC showed while checking. PAC reports internal errors as "One or more
+    /// checks could not be completed."; the nodes are then partial.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pac_messages: Vec<String>,
     /// Every node of the result tree, in display order.
     pub nodes: Vec<PacNode>,
 }

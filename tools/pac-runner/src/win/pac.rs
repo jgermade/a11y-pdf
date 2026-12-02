@@ -291,37 +291,52 @@ impl Pac {
             })
     }
 
-    /// Dismisses a message box PAC shows (for example for an unreadable file) and returns
-    /// its text.
-    fn dismiss_message_box(&self) -> Option<String> {
-        let dialog = self.owned_windows().into_iter().find(|&h| {
-            class(h) == DIALOG_CLASS
-                && !child_windows(h)
-                    .into_iter()
-                    .any(|c| control_id(c) == FILE_NAME_EDIT_ID)
+    /// Whether `hwnd` is a "Results in detail" window (its title starts with the label).
+    fn is_details_window(hwnd: HWND) -> bool {
+        let title = text(hwnd).to_lowercase();
+        RESULTS_IN_DETAIL
+            .iter()
+            .any(|label| title.starts_with(&label.to_lowercase()))
+    }
+
+    fn details_windows(&self) -> Vec<HWND> {
+        self.owned_windows()
+            .into_iter()
+            .filter(|&h| Self::is_details_window(h))
+            .collect()
+    }
+
+    /// Closes a message PAC shows over its main window and returns its text.
+    ///
+    /// Messages are titled windows owned by the main window that are neither the file
+    /// dialog nor a details window: Win32 message boxes, and PAC's own error report
+    /// ("One or more checks could not be completed.", a WinForms window with a stack
+    /// trace). Only the title and the short texts are kept, not the stack trace.
+    fn dismiss_message(&self) -> Option<String> {
+        let file_dialog = self.file_dialog().map(|(d, _)| d);
+        let window = self.owned_windows().into_iter().find(|&h| {
+            !text(h).is_empty() && Some(h) != file_dialog && !Self::is_details_window(h)
         })?;
-        let texts: Vec<String> = child_windows(dialog)
+        let texts: Vec<String> = child_windows(window)
             .into_iter()
             .map(text)
-            .filter(|t| !t.is_empty())
+            .filter(|t| t.contains(' ') && t.chars().count() < 200)
             .collect();
-        close_window(dialog);
-        Some(format!("{}: {}", text(dialog), texts.join(" | ")))
+        let message = format!("{}: {}", text(window), texts.join(" | "));
+        // WM_CLOSE closes both kinds without depending on the button labels' language.
+        close_window(window);
+        let _ = wait(Duration::from_secs(5), || {
+            (!visible(window) || !self.owned_windows().contains(&window)).then_some(())
+        });
+        Some(message)
     }
 
     fn close_details_windows(&self) {
-        for hwnd in self
-            .owned_windows()
-            .into_iter()
-            .filter(|&h| class(h) != DIALOG_CLASS)
-        {
+        for hwnd in self.details_windows() {
             close_window(hwnd);
         }
         let _ = wait(Duration::from_secs(5), || {
-            self.owned_windows()
-                .into_iter()
-                .all(|h| class(h) == DIALOG_CLASS)
-                .then_some(())
+            self.details_windows().is_empty().then_some(())
         });
     }
 
@@ -349,10 +364,12 @@ impl Pac {
         Ok(())
     }
 
-    /// Checks `pdf` and returns the rows of the result tree.
+    /// Checks `pdf` and returns the rows of the result tree, and the messages PAC showed
+    /// while checking (for example that some checks could not be completed, in which case
+    /// the results are partial).
     ///
     /// `timeout` bounds the time PAC takes to check the file.
-    pub fn check(&self, pdf: &Path, timeout: Duration) -> Result<Vec<RawRow>> {
+    pub fn check(&self, pdf: &Path, timeout: Duration) -> Result<(Vec<RawRow>, Vec<String>)> {
         let file_name = pdf
             .file_name()
             .and_then(|n| n.to_str())
@@ -364,14 +381,23 @@ impl Pac {
         self.open_file(pdf)?;
 
         // While PAC checks, its main window does not respond to clicks. Keep asking for the
-        // details window until one for this file appears.
-        let deadline = Instant::now() + timeout;
+        // details window until one for this file appears. After a message, PAC may still
+        // show (partial) results; if it does not within three minutes, report the message.
+        // (One minute was too short once on the veraPDF corpus.)
+        let mut deadline = Instant::now() + timeout;
+        let mut messages = Vec::new();
         let details = loop {
             if Instant::now() > deadline {
-                return Err(format!("PAC did not finish within {} s", timeout.as_secs()));
+                return Err(if messages.is_empty() {
+                    format!("PAC did not finish within {} s", timeout.as_secs())
+                } else {
+                    format!("PAC message without results: {}", messages.join(" / "))
+                });
             }
-            if let Some(message) = self.dismiss_message_box() {
-                return Err(format!("PAC message: {message}"));
+            if let Some(message) = self.dismiss_message() {
+                messages.push(message);
+                deadline = deadline.min(Instant::now() + Duration::from_secs(180));
+                continue;
             }
             if let Some(button) = self
                 .control(RESULTS_IN_DETAIL)
@@ -379,9 +405,9 @@ impl Pac {
             {
                 click(button)?;
                 let found = wait(Duration::from_secs(3), || {
-                    self.owned_windows().into_iter().find(|&h| {
-                        class(h) != DIALOG_CLASS && text(h).ends_with(file_name.as_str())
-                    })
+                    self.details_windows()
+                        .into_iter()
+                        .find(|&h| text(h).ends_with(file_name.as_str()))
                 });
                 if let Some(window) = found {
                     break window;
@@ -393,7 +419,7 @@ impl Pac {
         };
         let rows = Self::read_tree(details);
         close_window(details);
-        rows
+        Ok((rows?, messages))
     }
 
     fn read_tree(details: HWND) -> Result<Vec<RawRow>> {
