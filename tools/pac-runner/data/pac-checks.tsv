@@ -7,7 +7,7 @@
 Basic requirements > PDF Syntax (ISO 32000-1) > PDF syntax	-
 Basic requirements > PDF Syntax (ISO 32000-1) > Parents of structure elements	ua1-7.1-12
 Basic requirements > PDF Syntax (ISO 32000-1) > Logical structure syntax	ua1-7.1-11
-Basic requirements > PDF Syntax (ISO 32000-1) > Structural parent tree	-
+Basic requirements > PDF Syntax (ISO 32000-1) > Structural parent tree	ua1-7.20-2
 Basic requirements > Fonts > "Registry" entries in Type 0 fonts	ua1-7.21.3.1-1	Type 0 CIDSystemInfo
 Basic requirements > Fonts > "Ordering" entries in Type 0 fonts	ua1-7.21.3.1-1	Type 0 CIDSystemInfo
 Basic requirements > Fonts > "Supplement" entries in Type 0 fonts	ua1-7.21.3.1-1	Type 0 CIDSystemInfo
@@ -15,14 +15,14 @@ Basic requirements > Fonts > "CID" to "GID" mapping of Type 2 CID fonts	ua1-7.21
 Basic requirements > Fonts > Predefined or embedded CMaps	ua1-7.21.3.3-1	CMaps
 Basic requirements > Fonts > "WMode" entry in CMap definition and CMap data	ua1-7.21.3.3-2	CMaps
 Basic requirements > Fonts > References inside CMaps to other CMaps	ua1-7.21.3.3-3	CMaps
-Basic requirements > Fonts > Font embedding	ua1-7.21.4.1-1
+Basic requirements > Fonts > Font embedding	ua1-7.21.4.1-1,ua1-7.21.4.1-2,ua1-7.21.4.2-1,ua1-7.21.4.2-2,ua1-7.21.5-1
 Basic requirements > Fonts > Encoding entry in non-symbolic TrueType font	ua1-7.21.6-2	non-symbolic TrueType encoding
 Basic requirements > Fonts > Encoding of symbolic TrueType fonts	ua1-7.21.6-3
 Basic requirements > Fonts > Glyph names in non-symbolic TrueType font	ua1-7.21.6-2	non-symbolic TrueType encoding
 Basic requirements > Content > Tagged content and artifacts	ua1-7.1-3
 Basic requirements > Content > Artifacts inside tagged content	ua1-7.1-1
 Basic requirements > Content > Tagged content inside artifacts	ua1-7.1-2
-Basic requirements > Content > Mapping of characters to Unicode	ua1-7.21.7-1,ua1-7.21.8-1
+Basic requirements > Content > Mapping of characters to Unicode	ua1-7.21.7-1,ua1-7.21.7-2,ua1-7.21.8-1
 Basic requirements > Content > Referenced external objects	ua1-7.20-1
 Basic requirements > Content > Optional Content > Name entry in OCCDs (optional content configuration dictionaries)	ua1-7.10-1
 Basic requirements > Content > Optional Content > AS entry in OCCDs (optional content configuration dictionaries)	ua1-7.10-2
@@ -55,9 +55,9 @@ Logical Structure > Structure tree > "Art" structure elements	-
 Logical Structure > Structure tree > "Sect" structure elements	-
 Logical Structure > Structure tree > "Div" structure elements	-
 Logical Structure > Structure tree > "BlockQuote" structure elements	-
-Logical Structure > Structure tree > "Caption" structure elements	ua1-7.2-16,ua1-7.2-28,ua1-7.2-39,ua1-7.2-40
-Logical Structure > Structure tree > "TOC" structure elements	ua1-7.2-27
-Logical Structure > Structure tree > "TOCI" structure elements	ua1-7.2-26
+Logical Structure > Structure tree > "Caption" structure elements	ua1-7.2-16,ua1-7.2-28,ua1-7.2-39,ua1-7.2-40	structure nesting
+Logical Structure > Structure tree > "TOC" structure elements	ua1-7.2-27	structure nesting
+Logical Structure > Structure tree > "TOCI" structure elements	ua1-7.2-26	structure nesting
 Logical Structure > Structure tree > "Index" structure elements	-
 Logical Structure > Structure tree > "Private" structure elements	-
 Logical Structure > Structure tree > "H" structure elements	-
@@ -67,19 +67,19 @@ Logical Structure > Structure tree > "H3" structure elements	-
 Logical Structure > Structure tree > "H4" structure elements	-
 Logical Structure > Structure tree > "H5" structure elements	-
 Logical Structure > Structure tree > "H6" structure elements	-
-Logical Structure > Structure tree > "P" structure elements	-
-Logical Structure > Structure tree > "L" structure elements	ua1-7.2-19	list structure
-Logical Structure > Structure tree > "LI" structure elements	ua1-7.2-17,ua1-7.2-20	list structure
-Logical Structure > Structure tree > "Lbl" structure elements	-	list structure
-Logical Structure > Structure tree > "LBody" structure elements	ua1-7.2-18	list structure
-Logical Structure > Structure tree > "Table" structure elements	ua1-7.2-3	table structure
-Logical Structure > Structure tree > "TR" structure elements	ua1-7.2-4,ua1-7.2-10	table structure
-Logical Structure > Structure tree > "TH" structure elements	ua1-7.2-8	table structure
-Logical Structure > Structure tree > "TD" structure elements	ua1-7.2-9	table structure
-Logical Structure > Structure tree > "THead" structure elements	ua1-7.2-5,ua1-7.2-11,ua1-7.2-14,ua1-7.2-36	table structure
-Logical Structure > Structure tree > "TBody" structure elements	ua1-7.2-6,ua1-7.2-37	table structure
-Logical Structure > Structure tree > "TFoot" structure elements	ua1-7.2-7,ua1-7.2-12,ua1-7.2-13,ua1-7.2-38	table structure
-Logical Structure > Structure tree > "Span" structure elements	-
+Logical Structure > Structure tree > "P" structure elements	-	structure nesting
+Logical Structure > Structure tree > "L" structure elements	ua1-7.2-19	structure nesting
+Logical Structure > Structure tree > "LI" structure elements	ua1-7.2-17,ua1-7.2-20	structure nesting
+Logical Structure > Structure tree > "Lbl" structure elements	-	structure nesting
+Logical Structure > Structure tree > "LBody" structure elements	ua1-7.2-18	structure nesting
+Logical Structure > Structure tree > "Table" structure elements	ua1-7.2-3	structure nesting
+Logical Structure > Structure tree > "TR" structure elements	ua1-7.2-4,ua1-7.2-10	structure nesting
+Logical Structure > Structure tree > "TH" structure elements	ua1-7.2-8	structure nesting
+Logical Structure > Structure tree > "TD" structure elements	ua1-7.2-9	structure nesting
+Logical Structure > Structure tree > "THead" structure elements	ua1-7.2-5,ua1-7.2-11,ua1-7.2-14,ua1-7.2-36	structure nesting
+Logical Structure > Structure tree > "TBody" structure elements	ua1-7.2-6,ua1-7.2-37	structure nesting
+Logical Structure > Structure tree > "TFoot" structure elements	ua1-7.2-7,ua1-7.2-12,ua1-7.2-13,ua1-7.2-38	structure nesting
+Logical Structure > Structure tree > "Span" structure elements	-	structure nesting
 Logical Structure > Structure tree > "Quote" structure elements	-
 Logical Structure > Structure tree > "Note" structure elements	-
 Logical Structure > Structure tree > "Reference" structure elements	-

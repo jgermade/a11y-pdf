@@ -185,6 +185,9 @@ pub const MAPPING: &[(&str, &[&str])] = &[
     ("ua1-7.20-1", &["30-001"]),
     ("ua1-7.20-2", &["30-002"]),
     // 7.21: fonts.
+    // 31-003 fails a CIDFont Supplement *less* than the CMap's; the rule follows ISO 14289-1 as
+    // the veraPDF corpus reads it, which fails a CIDFont Supplement *greater* than the CMap's
+    // (7.21.3.1-t01-pass-d and -fail-c). The condition is the same; the direction differs.
     ("ua1-7.21.3.1-1", &["31-001", "31-002", "31-003"]),
     ("ua1-7.21.3.2-1", &["31-004", "31-005"]),
     ("ua1-7.21.3.3-1", &["31-006"]),
