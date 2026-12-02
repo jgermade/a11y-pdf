@@ -628,6 +628,7 @@ A > D	-
             DEFAULT_DEVIATIONS,
             include_str!("../data/deviations-html.tsv"),
             include_str!("../data/deviations-benchmark.tsv"),
+            include_str!("../data/deviations-latex.tsv"),
         ] {
             let d = parse_deviations(text).unwrap();
             assert!(!d.is_empty());

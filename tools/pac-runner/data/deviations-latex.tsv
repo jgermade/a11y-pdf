@@ -1,0 +1,12 @@
+# Known differences between PAC 2026 (26.1.2) and the checker on the LaTeX tagging project's
+# PDF/UA-2 examples (PDF 2.0, mostly in -tagged, -se and -luamml variants of each document).
+# PAC reports "Unsupported PDF version" on every file but still runs its PDF/UA-1 checks.
+# Columns and kinds as in deviations-benchmark.tsv: check, "*" or "rule <id>"; file pattern
+# ("*" matches any run of characters); side; kind; reason.
+Metadata and Settings > Metadata > PDF/UA identifier	*	checker-only	interpretation	The files claim PDF/UA-2 (pdfuaid:part 2) and are PDF 2.0. The checker checks PDF/UA-1, so part 2 is not its identifier (it also fails ua1-6.1-1, the PDF version, which no PAC check is mapped to); PAC accepts part 2.
+rule ua1-7.1-11	*	checker-only	pac-misses	The catalog has no StructTreeRoot (the untagged variant). PAC does not report it as such, as with veraPDF 7.1-t11-fail-a.
+rule ua1-7.18.1-2	*	checker-only	pac-misses	PAC checks only annotations that have Contents or Alt (Matterhorn 28-004), as with veraPDF 7.18.1-t02-fail-*.
+rule ua1-7.18.5-2	*	checker-only	pac-misses	PAC does not report link annotations without Contents (Matterhorn 28-012), as with veraPDF 7.18.5-t02-fail-*.
+Basic requirements > Natural language > Correctness of language attribute	align.pdf	pac-only	pac-stricter	The untagged variant has no catalog Lang; PAC reports "Document language metadata contains a syntax error", as with veraPDF 7.2-t02-fail-a.
+Basic requirements > Content > Mapping of characters to Unicode	2401.09436v1-*	pac-only	interpretation	CMR10, CMMI10 and CMR7 (in an included figure) use their built-in encoding and have no ToUnicode. PAC applies ISO 32000-1 9.10.2 literally; the checker, like veraPDF, maps glyph names through the Adobe Glyph List (see deviations-benchmark.tsv).
+Logical Structure > Structure Elements > Tables > Table header cell assignments	amsldoc-*	pac-only	interpretation	PAC fails data cells without a header: 10 of the 11 tables have only TD cells, and in the other the first row of TD cells lies above the row of column headers. The checker, like veraPDF 7.5-1, checks header association only in tables with header cells and accepts a column header anywhere in the column; whether a table needs headers is Matterhorn 15-001, a human check.

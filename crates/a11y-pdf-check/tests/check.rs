@@ -251,6 +251,67 @@ fn content_under_an_unreferenced_mcid_is_untagged() {
     );
 }
 
+/// One page with `content`, a structure tree whose root has kid 7, the parent tree `nums`
+/// for the page, and the structure elements `elements` (objects 7+).
+fn document_with_parent_tree(content: &[u8], nums: &str, elements: &[&str]) -> Report {
+    let mut b = PdfBuilder::new();
+    b.add("<< /Type /Catalog /Pages 2 0 R /StructTreeRoot 5 0 R /MarkInfo << /Marked true >> /Lang (en) >>");
+    b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    b.add(
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Contents 4 0 R /StructParents 0 >>",
+    );
+    b.add_stream("", content);
+    b.add("<< /Type /StructTreeRoot /K [7 0 R] /ParentTree 6 0 R >>");
+    b.add(format!("<< /Nums [0 [{nums}]] >>"));
+    for e in elements {
+        b.add(e);
+    }
+    b.trailer("/Root 1 0 R");
+    check(&Document::load(b.build(XrefStyle::Table)).unwrap())
+}
+
+#[test]
+fn an_mcid_claimed_through_the_parent_tree_is_tagged() {
+    // Element 8 is not a kid of the tree, but the parent tree gives it for MCID 1.
+    let report = document_with_parent_tree(
+        b"/P <</MCID 0>> BDC 0 0 10 10 re f EMC /P <</MCID 1>> BDC 20 20 10 10 re f EMC",
+        "7 0 R 8 0 R",
+        &[
+            "<< /Type /StructElem /S /P /P 5 0 R /Pg 3 0 R /K [0] >>",
+            "<< /Type /StructElem /S /P /P 7 0 R /Pg 3 0 R /K [1] >>",
+        ],
+    );
+    assert_eq!(outcome(&report, "ua1-7.1-3"), Outcome::Pass);
+}
+
+#[test]
+fn an_artifact_claimed_by_a_real_element_is_both() {
+    // MCID 0 is an Artifact sequence claimed by a Formula: it counts as nested both ways.
+    // MCID 1 is an Artifact sequence claimed by a PDF 2.0 Artifact element: a plain artifact.
+    let content =
+        b"/Artifact <</MCID 0>> BDC 0 0 10 10 re f EMC /Artifact <</MCID 1>> BDC 20 20 10 10 re f EMC";
+    let report = document_with_parent_tree(
+        content,
+        "7 0 R 8 0 R",
+        &[
+            "<< /Type /StructElem /S /Formula /P 5 0 R /Pg 3 0 R /Alt (x) /K [0 8 0 R] >>",
+            "<< /Type /StructElem /S /Artifact /P 7 0 R /Pg 3 0 R /K [1] >>",
+        ],
+    );
+    for (rule, text) in [
+        ("ua1-7.1-1", "1 artifact sequences"),
+        ("ua1-7.1-2", "1 tagged sequences"),
+    ] {
+        let r = report.result(rule).unwrap();
+        assert_eq!(r.findings.len(), 1, "{rule}");
+        assert!(
+            r.findings[0].message.starts_with(text),
+            "{}",
+            r.findings[0].message
+        );
+    }
+}
+
 /// A one-page document; `page_extra` goes into the page dictionary, `elements` are the
 /// structure elements (objects 7+), `extra` further objects after them.
 fn document_with(
