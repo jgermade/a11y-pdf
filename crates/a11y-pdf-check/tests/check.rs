@@ -178,6 +178,32 @@ fn grouping_elements_hold_no_content() {
     );
 }
 
+#[test]
+fn single_page_figures_have_a_bbox() {
+    // Checked: 6 (no BBox), 7 (BBox). Left out: 8 (ActualText), 9 (no content).
+    let report = document(
+        &XMP.replace("PART", "1"),
+        "6 0 R 7 0 R 8 0 R 9 0 R",
+        &[
+            "<< /Type /StructElem /S /Figure /P 5 0 R /Pg 3 0 R /Alt (a) /K [0] >>",
+            "<< /Type /StructElem /S /Figure /P 5 0 R /Pg 3 0 R /Alt (b) /K [1] /A << /O /Layout /BBox [0 0 10 10] >> >>",
+            "<< /Type /StructElem /S /Figure /P 5 0 R /Pg 3 0 R /ActualText (c) /K [2] >>",
+            "<< /Type /StructElem /S /Figure /P 5 0 R /Alt (d) >>",
+        ],
+    );
+    let r = report.result("ua1-7.3-101").unwrap();
+    assert_eq!(r.outcome, Outcome::Fail);
+    assert_eq!(r.checked, 2);
+    assert_eq!(r.findings.len(), 1);
+    assert!(
+        r.findings[0]
+            .message
+            .starts_with("Figure on a single page has no BBox"),
+        "{}",
+        r.findings[0].message
+    );
+}
+
 /// A one-page document; `page_extra` goes into the page dictionary, `elements` are the
 /// structure elements (objects 7+), `extra` further objects after them.
 fn document_with(
@@ -422,5 +448,5 @@ fn catalogue_covers_the_verapdf_profile() {
     // Test numbers from 101 on are rules the veraPDF profile does not have.
     let verapdf = catalogue().iter().filter(|r| r.test < 101).count();
     assert_eq!(verapdf, 106);
-    assert_eq!(catalogue().len(), 107);
+    assert_eq!(catalogue().len(), 108);
 }

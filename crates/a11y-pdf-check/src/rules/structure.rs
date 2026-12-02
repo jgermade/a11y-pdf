@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 
 use a11y_pdf_model::{
-    ElemId, RoleResolution, StructElem, StructKid, StructTree, structure::is_standard_type,
+    ElemId, ObjRef, RoleResolution, StructElem, StructKid, StructTree, structure::is_standard_type,
 };
 
 use super::{Context, Rule, Sink, rule};
@@ -112,6 +112,12 @@ pub(super) fn rules() -> Vec<Rule> {
             1,
             "Figure has alternate text (Alt) or replacement text (ActualText).",
             figure_alt
+        ),
+        rule!(
+            "7.3",
+            101,
+            "Figure on a single page has a bounding box (Layout BBox attribute).",
+            figure_bbox
         ),
         rule!(
             "7.7",
@@ -473,6 +479,51 @@ fn figure_alt(c: &Context<'_>, s: &mut Sink) {
                 id,
                 "Figure has neither Alt nor ActualText".to_string(),
             )
+        });
+    }
+}
+
+/// The pages an element's content is on, through its descendants.
+fn content_pages(tree: &StructTree, e: &StructElem) -> Vec<ObjRef> {
+    fn collect(tree: &StructTree, e: &StructElem, depth: usize, out: &mut Vec<ObjRef>) {
+        for k in &e.kids {
+            let page = match k {
+                StructKid::Elem(id) => {
+                    if depth < MAX_DEPTH {
+                        collect(tree, tree.elem(*id), depth + 1, out);
+                    }
+                    continue;
+                }
+                StructKid::Mcid { page, .. } | StructKid::Object { page, .. } => page.or(e.page),
+            };
+            if let Some(p) = page
+                && !out.contains(&p)
+            {
+                out.push(p);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    collect(tree, e, 0, &mut out);
+    out
+}
+
+/// Bound on the depth of descendants followed by [`content_pages`].
+const MAX_DEPTH: usize = 64;
+
+/// ISO 32000-1 (Table 344) requires BBox on illustrations and tables that lie on a
+/// single page.
+/// PAC checks it for Figure only, and so do we. Like PAC, figures with ActualText are left
+/// out: that text replaces their content (ISO 32000-1, 14.9.4), so assistive technology does
+/// not present them as illustrations.
+fn figure_bbox(c: &Context<'_>, s: &mut Sink) {
+    let Some(tree) = &c.tree else { return };
+    for (id, e) in of_type(tree, "Figure") {
+        if e.actual_text.is_some() || content_pages(tree, e).len() != 1 {
+            continue;
+        }
+        s.check(e.has_bbox, || {
+            finding(tree, id, "Figure on a single page has no BBox".to_string())
         });
     }
 }
