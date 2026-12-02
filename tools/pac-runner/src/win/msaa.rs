@@ -6,6 +6,7 @@
 //! The list is virtualized: rows outside the viewport are INVISIBLE and report neither
 //! their expansion state nor a location, so the walk scrolls row by row.
 
+use std::collections::HashSet;
 use std::thread::sleep;
 use std::time::Duration;
 
@@ -20,7 +21,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::Interface;
 
-use crate::result::{RawRow, depths_from_x};
+use crate::result::{RawRow, depths_from_x, parse_value};
 
 const STATE_INVISIBLE: i32 = 0x8000;
 const STATE_COLLAPSED: i32 = 0x400;
@@ -162,11 +163,15 @@ impl ResultTree {
         Ok(())
     }
 
-    /// Expands every node and returns all rows in display order with their depth.
+    /// Expands the nodes and returns all rows in display order with their depth.
+    ///
+    /// With `expand_only`, a row is expanded only if its path (names from the top-level
+    /// section down) is in the set; other rows are read collapsed. Files with many findings
+    /// have thousands of rows below the checks, and reading them dominates the run time.
     ///
     /// The cursor only moves down: expanding row `i` inserts its children after it, so the
     /// rows already read keep their indices.
-    pub fn walk(&self) -> Result<Vec<RawRow>> {
+    pub fn walk(&self, expand_only: Option<&HashSet<Vec<String>>>) -> Result<Vec<RawRow>> {
         let mut rows = self.rows()?;
         if rows.is_empty() {
             return Ok(Vec::new());
@@ -182,6 +187,11 @@ impl ResultTree {
         }
 
         let mut xs = Vec::new();
+        // Indentations seen so far, sorted: a row's depth is the index of its own. Parents
+        // come before their children, so every shallower level is already known.
+        let mut levels: Vec<i32> = Vec::new();
+        // Names from the top-level section down to the current row.
+        let mut path: Vec<String> = Vec::new();
         let mut values = Vec::new();
         let mut i = 0;
         while i < rows.len() {
@@ -195,18 +205,27 @@ impl ResultTree {
                 }
                 st = state(&rows[i])?;
             }
-            if st & STATE_COLLAPSED != 0 {
+            let first_cell = children(&rows[i])?
+                .into_iter()
+                .next()
+                .ok_or_else(|| format!("row {i} has no cells"))?;
+            let x = location_x(&first_cell)?;
+            if let Err(at) = levels.binary_search(&x) {
+                levels.insert(at, x);
+            }
+            let depth = levels.binary_search(&x).unwrap_or(0);
+            let v = value(&rows[i])?;
+            path.truncate(depth);
+            path.push(parse_value(&v)?.0);
+            let wanted = expand_only.is_none_or(|p| p.contains(&path));
+            if st & STATE_COLLAPSED != 0 && wanted {
                 expand(&rows[i])?;
                 sleep(Duration::from_millis(50));
                 rows = self.rows()?;
                 continue;
             }
-            let first_cell = children(&rows[i])?
-                .into_iter()
-                .next()
-                .ok_or_else(|| format!("row {i} has no cells"))?;
-            xs.push(location_x(&first_cell)?);
-            values.push(value(&rows[i])?);
+            xs.push(x);
+            values.push(v);
             i += 1;
         }
 

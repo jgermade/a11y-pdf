@@ -42,6 +42,11 @@ enum Cmd {
         /// Check files again even if their result file exists.
         #[arg(long)]
         force: bool,
+        /// Expand only the rows above the checks of the bundled mapping: the findings below
+        /// each check and the WCAG and Quality sections are not read. Enough for `compare`,
+        /// and much faster on files with many findings.
+        #[arg(long)]
+        checks_only: bool,
     },
     /// Compare stored PAC results with the checker, file by file (any platform).
     Compare {
@@ -69,7 +74,8 @@ fn main() -> ExitCode {
             pac,
             timeout,
             force,
-        } => run_check(inputs, out, pac, timeout, force),
+            checks_only,
+        } => run_check(inputs, out, pac, timeout, force, checks_only),
         Cmd::Compare {
             results,
             corpus,
@@ -141,7 +147,14 @@ fn collect_pdfs(inputs: &[PathBuf]) -> std::io::Result<Vec<PathBuf>> {
 }
 
 #[cfg(not(windows))]
-fn run_check(_: Vec<PathBuf>, _: PathBuf, _: Option<PathBuf>, _: u64, _: bool) -> ExitCode {
+fn run_check(
+    _: Vec<PathBuf>,
+    _: PathBuf,
+    _: Option<PathBuf>,
+    _: u64,
+    _: bool,
+    _: bool,
+) -> ExitCode {
     eprintln!("pac-runner needs Windows: PAC is a Windows application");
     ExitCode::from(2)
 }
@@ -153,6 +166,7 @@ fn run_check(
     pac: Option<PathBuf>,
     timeout: u64,
     force: bool,
+    checks_only: bool,
 ) -> ExitCode {
     use std::time::{Duration, Instant};
 
@@ -171,6 +185,14 @@ fn run_check(
     let pac_version = match file_version(&exe) {
         Ok(v) => v,
         Err(e) => return fail(e),
+    };
+    let expand_only = if checks_only {
+        match compare::parse_mapping(compare::DEFAULT_MAPPING) {
+            Ok(m) => Some(compare::expansion_paths(&m)),
+            Err(e) => return fail(format!("bundled mapping: {e}")),
+        }
+    } else {
+        None
     };
     let files = match collect_pdfs(&inputs) {
         Ok(f) => f,
@@ -198,7 +220,11 @@ fn run_check(
         let absolute = std::path::absolute(pdf).unwrap_or_else(|_| pdf.clone());
         let started = Instant::now();
         let outcome = pac
-            .check(&absolute, Duration::from_secs(timeout))
+            .check(
+                &absolute,
+                Duration::from_secs(timeout),
+                expand_only.as_ref(),
+            )
             .and_then(|(rows, messages)| Ok((build_nodes(&rows)?, messages)))
             .and_then(|(nodes, pac_messages)| {
                 let result = PacResult {

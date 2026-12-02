@@ -10,6 +10,7 @@
 //! UI Automation is not used: the native UIA tree (`IUIAutomation`) does not contain PAC's
 //! DevExpress buttons, while plain window enumeration sees all of them.
 
+use std::collections::HashSet;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -369,7 +370,12 @@ impl Pac {
     /// the results are partial).
     ///
     /// `timeout` bounds the time PAC takes to check the file.
-    pub fn check(&self, pdf: &Path, timeout: Duration) -> Result<(Vec<RawRow>, Vec<String>)> {
+    pub fn check(
+        &self,
+        pdf: &Path,
+        timeout: Duration,
+        expand_only: Option<&HashSet<Vec<String>>>,
+    ) -> Result<(Vec<RawRow>, Vec<String>)> {
         let file_name = pdf
             .file_name()
             .and_then(|n| n.to_str())
@@ -417,18 +423,18 @@ impl Pac {
             }
             sleep(Duration::from_millis(500));
         };
-        let rows = Self::read_tree(details);
+        let rows = Self::read_tree(details, expand_only);
         close_window(details);
         Ok((rows?, messages))
     }
 
-    fn read_tree(details: HWND) -> Result<Vec<RawRow>> {
+    fn read_tree(details: HWND, expand_only: Option<&HashSet<Vec<String>>>) -> Result<Vec<RawRow>> {
         let tree = wait(Duration::from_secs(10), || {
             child_windows(details)
                 .into_iter()
                 .find_map(|h| ResultTree::open(h).ok())
         })
         .ok_or("no result tree in the details window")?;
-        tree.walk()
+        tree.walk(expand_only)
     }
 }

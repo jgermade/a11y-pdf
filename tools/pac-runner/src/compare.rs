@@ -5,7 +5,7 @@
 //! fails it when any rule mapped to it in `data/pac-checks.tsv` fails. Failure details that
 //! PAC adds below a failed check (for example "Font not embedded") are not checks.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
@@ -30,6 +30,23 @@ pub struct MappedCheck {
     /// Comparison group. Checks of one group are compared as a unit: PAC and the checker
     /// sometimes attribute the same problem to different checks of the group.
     pub group: Option<String>,
+}
+
+/// The rows `check --checks-only` expands: the "PDF/UA" section and every node above a
+/// mapped check, as full paths. The checks themselves stay collapsed, so the findings
+/// below them are not read.
+pub fn expansion_paths(mapping: &[MappedCheck]) -> HashSet<Vec<String>> {
+    let mut paths = HashSet::new();
+    for check in mapping {
+        let mut path = vec![SECTION.to_owned()];
+        paths.insert(path.clone());
+        let names: Vec<&str> = check.path.split(" > ").collect();
+        for name in &names[..names.len() - 1] {
+            path.push((*name).to_owned());
+            paths.insert(path.clone());
+        }
+    }
+    paths
 }
 
 /// Parses a mapping file (see `data/pac-checks.tsv`).
@@ -515,6 +532,22 @@ impl Comparison {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn expansion_stops_above_the_checks() {
+        let mapping = parse_mapping(
+            "A > B > C	ua1-1-1
+A > D	-
+",
+        )
+        .unwrap();
+        let paths = expansion_paths(&mapping);
+        let has =
+            |p: &[&str]| paths.contains(&p.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>());
+        assert!(has(&["PDF/UA"]) && has(&["PDF/UA", "A"]) && has(&["PDF/UA", "A", "B"]));
+        assert!(!has(&["PDF/UA", "A", "B", "C"]) && !has(&["PDF/UA", "A", "D"]));
+        assert_eq!(paths.len(), 3);
+    }
 
     #[test]
     fn bundled_mapping_parses_and_uses_known_rules() {
