@@ -535,16 +535,21 @@ mod tests {
 
     #[test]
     fn bundled_deviations_parse_and_match() {
-        let d = parse_deviations(DEFAULT_DEVIATIONS).unwrap();
-        assert!(!d.is_empty());
         let mapping = parse_mapping(DEFAULT_MAPPING).unwrap();
         let unit_names: Vec<String> = units(&mapping).into_iter().map(|u| u.name).collect();
-        for dev in &d {
-            assert!(
-                dev.unit == "*" || unit_names.contains(&dev.unit),
-                "deviation for unknown check {:?}",
-                dev.unit
-            );
+        for text in [
+            DEFAULT_DEVIATIONS,
+            include_str!("../data/deviations-html.tsv"),
+        ] {
+            let d = parse_deviations(text).unwrap();
+            assert!(!d.is_empty());
+            for dev in &d {
+                assert!(
+                    dev.unit == "*" || unit_names.contains(&dev.unit),
+                    "deviation for unknown check {:?}",
+                    dev.unit
+                );
+            }
         }
         let prefix = Deviation {
             unit: "*".into(),

@@ -3,6 +3,8 @@
 //! Rule identifiers follow the clause and test numbers of ISO 14289-1 as used by the
 //! veraPDF PDF/UA-1 validation profile and test corpus (CC BY 4.0), so that every rule can
 //! be measured against the corpus files named after it. Rule logic and wording are our own.
+//! Rules the veraPDF profile does not have take test numbers from 101 on, within the clause
+//! they belong to (for example `ua1-7.2-101`).
 
 mod annotations;
 mod content;

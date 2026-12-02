@@ -97,7 +97,7 @@ Logical Structure > Structure tree > "WT" structure elements	-
 Logical Structure > Structure tree > "Figure" structure elements	-
 Logical Structure > Structure tree > "Formula" structure elements	-
 Logical Structure > Structure tree > "Form" structure elements	ua1-7.18.4-2
-Logical Structure > Structure tree > Content is present in admissible locations	-
+Logical Structure > Structure tree > Content is present in admissible locations	ua1-7.2-101	structure nesting
 Logical Structure > Role mapping > Role mapping for standard structure types	ua1-7.1-7	role mapping
 Logical Structure > Role mapping > Role mapping of non-standard structure types	ua1-7.1-5	role mapping
 Logical Structure > Role mapping > Circular role mapping	ua1-7.1-6	role mapping

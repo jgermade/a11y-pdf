@@ -1,0 +1,20 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Sample document</title><style>body{font-family:Arial,sans-serif;margin:2cm} table{border-collapse:collapse} td,th{border:1px solid #444;padding:4px}</style>
+</head>
+<body>
+<h1>Tables</h1>
+<table><caption>Sales by region</caption>
+<thead><tr><th scope="col">Region</th><th scope="col">Q1</th><th scope="col">Q2</th></tr></thead>
+<tbody><tr><th scope="row">North</th><td>10</td><td>12</td></tr><tr><th scope="row">South</th><td>8</td><td>9</td></tr></tbody>
+<tfoot><tr><th scope="row">Total</th><td>18</td><td>21</td></tr></tfoot></table>
+<h2>Headers and IDs</h2>
+<table><tr><td></td><th id="c1">2024</th><th id="c2">2025</th></tr>
+<tr><th id="r1">Staff</th><td headers="r1 c1">40</td><td headers="r1 c2">44</td></tr></table>
+<h2>Spans</h2>
+<table><tr><th scope="col">Name</th><th scope="col" colspan="2">Contact</th></tr>
+<tr><td rowspan="2">Ana</td><td>Phone</td><td>555-0100</td></tr><tr><td>Email</td><td>ana@example.com</td></tr></table>
+</body>
+</html>

@@ -125,6 +125,57 @@ fn structure_rules() {
     assert_eq!(outcome(&report, "ua1-7.1-12"), Outcome::Fail);
     let table_kids = report.result("ua1-7.2-3").unwrap();
     assert_eq!(table_kids.findings[0].struct_path.as_deref(), Some("Table"));
+    assert_eq!(outcome(&report, "ua1-7.2-101"), Outcome::Pass);
+}
+
+#[test]
+fn nesting_rules_look_through_nonstruct() {
+    // L > LI > NonStruct > LBody and Table > NonStruct > TR > TD are valid nesting; an LI
+    // with only a NonStruct (Chrome wraps item text in one) holds no invalid kid either.
+    let report = document(
+        &XMP.replace("PART", "1"),
+        "6 0 R 11 0 R",
+        &[
+            "<< /Type /StructElem /S /L /P 5 0 R /K [7 0 R 10 0 R] >>",
+            "<< /Type /StructElem /S /LI /P 6 0 R /K [8 0 R] >>",
+            "<< /Type /StructElem /S /NonStruct /P 7 0 R /K [9 0 R] >>",
+            "<< /Type /StructElem /S /LBody /P 8 0 R >>",
+            "<< /Type /StructElem /S /LI /P 6 0 R /K [15 0 R] >>",
+            "<< /Type /StructElem /S /Table /P 5 0 R /K [12 0 R] >>",
+            "<< /Type /StructElem /S /NonStruct /P 11 0 R /K [13 0 R] >>",
+            "<< /Type /StructElem /S /TR /P 12 0 R /K [14 0 R] >>",
+            "<< /Type /StructElem /S /TD /P 13 0 R >>",
+            "<< /Type /StructElem /S /NonStruct /P 10 0 R >>",
+        ],
+    );
+    for rule in ["ua1-7.2-3", "ua1-7.2-4", "ua1-7.2-18", "ua1-7.2-20"] {
+        assert_eq!(outcome(&report, rule), Outcome::Pass, "{rule}");
+    }
+}
+
+#[test]
+fn grouping_elements_hold_no_content() {
+    // Chrome tags table borders as marked content directly in Table; a P may hold it.
+    let report = document(
+        &XMP.replace("PART", "1"),
+        "6 0 R 9 0 R",
+        &[
+            "<< /Type /StructElem /S /Table /P 5 0 R /Pg 3 0 R /K [0 7 0 R] >>",
+            "<< /Type /StructElem /S /TR /P 6 0 R /K [8 0 R] >>",
+            "<< /Type /StructElem /S /TD /P 7 0 R /Pg 3 0 R /K [1] >>",
+            "<< /Type /StructElem /S /P /P 5 0 R /Pg 3 0 R /K [2] >>",
+        ],
+    );
+    let r = report.result("ua1-7.2-101").unwrap();
+    assert_eq!(r.outcome, Outcome::Fail);
+    assert_eq!(r.findings.len(), 1);
+    assert!(
+        r.findings[0]
+            .message
+            .starts_with("Table contains 1 marked-content sequences directly"),
+        "{}",
+        r.findings[0].message
+    );
 }
 
 /// A one-page document; `page_extra` goes into the page dictionary, `elements` are the
@@ -368,5 +419,8 @@ fn formula_and_object_rules() {
 
 #[test]
 fn catalogue_covers_the_verapdf_profile() {
-    assert_eq!(catalogue().len(), 106);
+    // Test numbers from 101 on are rules the veraPDF profile does not have.
+    let verapdf = catalogue().iter().filter(|r| r.test < 101).count();
+    assert_eq!(verapdf, 106);
+    assert_eq!(catalogue().len(), 107);
 }

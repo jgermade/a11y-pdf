@@ -54,6 +54,9 @@ enum Cmd {
         /// PAC check → rule mapping (default: the bundled one for PAC 2026, English UI).
         #[arg(long)]
         mapping: Option<PathBuf>,
+        /// Known deviations (default: the bundled ones for the veraPDF PDF/UA-1 corpus).
+        #[arg(long)]
+        deviations: Option<PathBuf>,
     },
 }
 
@@ -71,7 +74,18 @@ fn main() -> ExitCode {
             results,
             corpus,
             mapping,
-        } => run_compare(&results, &corpus, mapping.as_deref()),
+            deviations,
+        } => run_compare(&results, &corpus, mapping.as_deref(), deviations.as_deref()),
+    }
+}
+
+/// Reads `path`, or returns `default` when no path is given.
+fn read_or(path: Option<&std::path::Path>, default: &str) -> Result<String, String> {
+    match path {
+        Some(p) => {
+            std::fs::read_to_string(p).map_err(|e| format!("cannot read {}: {e}", p.display()))
+        }
+        None => Ok(default.to_owned()),
     }
 }
 
@@ -79,19 +93,12 @@ fn run_compare(
     results: &std::path::Path,
     corpus: &std::path::Path,
     mapping: Option<&std::path::Path>,
+    deviations: Option<&std::path::Path>,
 ) -> ExitCode {
-    let text = match mapping {
-        Some(p) => match std::fs::read_to_string(p) {
-            Ok(t) => t,
-            Err(e) => {
-                eprintln!("error: cannot read {}: {e}", p.display());
-                return ExitCode::from(2);
-            }
-        },
-        None => compare::DEFAULT_MAPPING.to_owned(),
-    };
-    let outcome = compare::parse_mapping(&text).and_then(|m| {
-        let deviations = compare::parse_deviations(compare::DEFAULT_DEVIATIONS)?;
+    let outcome = read_or(mapping, compare::DEFAULT_MAPPING).and_then(|text| {
+        let m = compare::parse_mapping(&text)?;
+        let text = read_or(deviations, compare::DEFAULT_DEVIATIONS)?;
+        let deviations = compare::parse_deviations(&text)?;
         compare::compare(results, corpus, &m, &deviations)
     });
     match outcome {

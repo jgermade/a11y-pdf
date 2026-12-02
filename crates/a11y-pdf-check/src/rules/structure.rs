@@ -86,6 +86,12 @@ pub(super) fn rules() -> Vec<Rule> {
             "A TOC Caption is its first kid.",
             toc_caption_position
         ),
+        rule!(
+            "7.2",
+            101,
+            "Table, TR, THead, TBody and TFoot contain no content directly.",
+            no_direct_content
+        ),
         rule!("7.2", 36, "THead contains only TR.", thead_kids),
         rule!("7.2", 37, "TBody contains only TR.", tbody_kids),
         rule!("7.2", 38, "TFoot contains only TR.", tfoot_kids),
@@ -158,25 +164,44 @@ fn finding(tree: &StructTree, id: ElemId, message: String) -> Finding {
     f
 }
 
+/// NonStruct has no structural significance and its descendants are processed normally
+/// (ISO 32000-1 14.8.4.2), so the nesting rules look through it, as PAC does.
+const TRANSPARENT: &str = "NonStruct";
+
+/// Bound on nested NonStruct elements followed, against malformed (cyclic) trees.
+const MAX_TRANSPARENT_DEPTH: usize = 32;
+
 fn kid_types(tree: &StructTree, e: &StructElem) -> Vec<String> {
-    e.kids
-        .iter()
-        .filter_map(|k| match k {
-            StructKid::Elem(id) => {
-                let kid = tree.elem(*id);
-                Some(
+    fn collect(tree: &StructTree, e: &StructElem, depth: usize, out: &mut Vec<String>) {
+        for k in &e.kids {
+            let StructKid::Elem(id) = k else { continue };
+            let kid = tree.elem(*id);
+            if kid.standard_type.as_deref() == Some(TRANSPARENT) && depth < MAX_TRANSPARENT_DEPTH {
+                collect(tree, kid, depth + 1, out);
+            } else {
+                out.push(
                     kid.standard_type
                         .clone()
                         .unwrap_or_else(|| kid.raw_type.clone()),
-                )
+                );
             }
-            _ => None,
-        })
-        .collect()
+        }
+    }
+    let mut out = Vec::new();
+    collect(tree, e, 0, &mut out);
+    out
 }
 
 fn parent_type(tree: &StructTree, e: &StructElem) -> Option<String> {
-    e.parent.and_then(|p| tree.elem(p).standard_type.clone())
+    let mut parent = e.parent;
+    for _ in 0..MAX_TRANSPARENT_DEPTH {
+        let p = tree.elem(parent?);
+        match p.standard_type.as_deref() {
+            Some(TRANSPARENT) => parent = p.parent,
+            ty => return ty.map(str::to_owned),
+        }
+    }
+    None
 }
 
 fn of_type<'t>(
@@ -215,6 +240,46 @@ fn only_kids(c: &Context<'_>, s: &mut Sink, ty: &'static str, allowed: &[&str]) 
             .collect();
         s.check(bad.is_empty(), || {
             finding(tree, id, format!("{ty} contains {}", bad.join(", ")))
+        });
+    }
+}
+
+/// Table structure types whose children ISO 32000-1 Table 337 lists as structure elements
+/// only, so marked content or objects directly inside them belong to no cell. List and TOC
+/// elements are left out: content directly in LI is common, and PAC and the veraPDF corpus
+/// accept it.
+const NO_DIRECT_CONTENT: &[&str] = &["Table", "TR", "THead", "TBody", "TFoot"];
+
+fn no_direct_content(c: &Context<'_>, s: &mut Sink) {
+    let Some(tree) = &c.tree else { return };
+    for (id, e) in each(tree) {
+        let Some(ty) = e.standard_type.as_deref() else {
+            continue;
+        };
+        if !NO_DIRECT_CONTENT.contains(&ty) {
+            continue;
+        }
+        let (mut mcids, mut objects) = (0, 0);
+        for k in &e.kids {
+            match k {
+                StructKid::Elem(_) => {}
+                StructKid::Mcid { .. } => mcids += 1,
+                _ => objects += 1,
+            }
+        }
+        s.check(mcids + objects == 0, || {
+            let mut what = Vec::new();
+            if mcids > 0 {
+                what.push(format!("{mcids} marked-content sequences"));
+            }
+            if objects > 0 {
+                what.push(format!("{objects} objects"));
+            }
+            finding(
+                tree,
+                id,
+                format!("{ty} contains {} directly", what.join(" and ")),
+            )
         });
     }
 }
