@@ -1,0 +1,397 @@
+//! Shorthand properties, expanded into longhands after `var()` substitution.
+
+use super::properties::BorderStyle;
+use super::values::{LengthContext, Rgba, color, components, length_percentage, parse_all};
+
+/// Expands a declaration into longhand declarations. A longhand is returned as is; an
+/// unknown property returns `None`; an invalid shorthand value returns an empty list.
+pub fn expand(name: &str, value: &str) -> Option<Vec<(String, String)>> {
+    let parts = components(value);
+    let one = |n: &str| vec![(n.to_owned(), value.to_owned())];
+    let global = is_global_keyword(value);
+    let out = match name {
+        "margin" | "padding" => box_sides(name, "", &parts, global, value),
+        "inset" => box_sides_named(["top", "right", "bottom", "left"], &parts, global, value),
+        "border-width" | "border-style" | "border-color" => {
+            let suffix = &name["border".len()..];
+            box_sides("border", suffix, &parts, global, value)
+        }
+        "border" => {
+            let sides = ["top", "right", "bottom", "left"];
+            let mut out = Vec::new();
+            for side in sides {
+                out.extend(border_side(
+                    &format!("border-{side}"),
+                    &parts,
+                    global,
+                    value,
+                )?);
+            }
+            out
+        }
+        "border-top" | "border-right" | "border-bottom" | "border-left" => {
+            border_side(name, &parts, global, value)?
+        }
+        "border-block" | "border-inline" => {
+            let sides = if name == "border-block" {
+                ["top", "bottom"]
+            } else {
+                ["left", "right"]
+            };
+            let mut out = Vec::new();
+            for side in sides {
+                out.extend(border_side(
+                    &format!("border-{side}"),
+                    &parts,
+                    global,
+                    value,
+                )?);
+            }
+            out
+        }
+        "margin-block" | "margin-inline" | "padding-block" | "padding-inline" => {
+            let (prop, axis) = name.split_once('-').expect("hyphenated name");
+            let sides = if axis == "block" {
+                ["top", "bottom"]
+            } else {
+                ["left", "right"]
+            };
+            let (a, b) = match parts.as_slice() {
+                [a] => (a.clone(), a.clone()),
+                [a, b] => (a.clone(), b.clone()),
+                _ if global => (value.to_owned(), value.to_owned()),
+                _ => return Some(Vec::new()),
+            };
+            vec![
+                (format!("{prop}-{}", sides[0]), a),
+                (format!("{prop}-{}", sides[1]), b),
+            ]
+        }
+        "margin-block-start" => vec![("margin-top".into(), value.into())],
+        "margin-block-end" => vec![("margin-bottom".into(), value.into())],
+        "margin-inline-start" => vec![("margin-left".into(), value.into())],
+        "margin-inline-end" => vec![("margin-right".into(), value.into())],
+        "padding-block-start" => vec![("padding-top".into(), value.into())],
+        "padding-block-end" => vec![("padding-bottom".into(), value.into())],
+        "padding-inline-start" => vec![("padding-left".into(), value.into())],
+        "padding-inline-end" => vec![("padding-right".into(), value.into())],
+        "inline-size" => vec![("width".into(), value.into())],
+        "block-size" => vec![("height".into(), value.into())],
+        "min-inline-size" => vec![("min-width".into(), value.into())],
+        "min-block-size" => vec![("min-height".into(), value.into())],
+        "max-inline-size" => vec![("max-width".into(), value.into())],
+        "max-block-size" => vec![("max-height".into(), value.into())],
+        "font" => font(&parts, global, value),
+        "background" => background(&parts, global, value),
+        "list-style" => list_style(&parts, global, value),
+        "text-decoration" => text_decoration(&parts, global, value),
+        "flex" => flex(&parts, global, value),
+        "flex-flow" => flex_flow(&parts, global, value),
+        "gap" | "grid-gap" => match parts.as_slice() {
+            [a] => vec![
+                ("row-gap".into(), a.clone()),
+                ("column-gap".into(), a.clone()),
+            ],
+            [a, b] => vec![
+                ("row-gap".into(), a.clone()),
+                ("column-gap".into(), b.clone()),
+            ],
+            _ => Vec::new(),
+        },
+        "page-break-before" | "page-break-after" => {
+            let target = name.trim_start_matches("page-");
+            vec![(target.to_owned(), value.to_owned())]
+        }
+        "page-break-inside" => vec![("break-inside".into(), value.into())],
+        "word-wrap" => vec![("overflow-wrap".into(), value.into())],
+        "grid-row-gap" => vec![("row-gap".into(), value.into())],
+        "grid-column-gap" => vec![("column-gap".into(), value.into())],
+        _ if super::properties::is_inherited(name).is_some() => one(name),
+        _ => return None,
+    };
+    Some(out)
+}
+
+/// `inherit`, `initial`, `unset`, `revert` and `revert-layer`.
+pub fn is_global_keyword(value: &str) -> bool {
+    matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "inherit" | "initial" | "unset" | "revert" | "revert-layer"
+    )
+}
+
+fn box_sides(
+    prefix: &str,
+    suffix: &str,
+    parts: &[String],
+    global: bool,
+    value: &str,
+) -> Vec<(String, String)> {
+    let names = ["top", "right", "bottom", "left"].map(|s| format!("{prefix}-{s}{suffix}"));
+    box_values(names, parts, global, value)
+}
+
+fn box_sides_named(
+    names: [&str; 4],
+    parts: &[String],
+    global: bool,
+    value: &str,
+) -> Vec<(String, String)> {
+    box_values(names.map(str::to_owned), parts, global, value)
+}
+
+fn box_values(
+    names: [String; 4],
+    parts: &[String],
+    global: bool,
+    value: &str,
+) -> Vec<(String, String)> {
+    let values: [String; 4] = if global {
+        [0, 0, 0, 0].map(|_| value.to_owned())
+    } else {
+        match parts {
+            [a] => [a, a, a, a].map(Clone::clone),
+            [a, b] => [a, b, a, b].map(Clone::clone),
+            [a, b, c] => [a, b, c, b].map(Clone::clone),
+            [a, b, c, d] => [a, b, c, d].map(Clone::clone),
+            _ => return Vec::new(),
+        }
+    };
+    names.into_iter().zip(values).collect()
+}
+
+const CTX: LengthContext = LengthContext {
+    em: 16.0,
+    rem: 16.0,
+    vw: 800.0,
+    vh: 1000.0,
+};
+
+fn is_length(s: &str) -> bool {
+    parse_all(s, |i| length_percentage(i, &CTX)).is_some()
+}
+
+fn is_color(s: &str) -> bool {
+    parse_all(s, |i| color(i, Rgba::BLACK)).is_some()
+}
+
+fn border_side(
+    prefix: &str,
+    parts: &[String],
+    global: bool,
+    value: &str,
+) -> Option<Vec<(String, String)>> {
+    let names = ["width", "style", "color"].map(|p| format!("{prefix}-{p}"));
+    if global {
+        return Some(names.into_iter().map(|n| (n, value.to_owned())).collect());
+    }
+    let (mut width, mut style, mut col) = (None, None, None);
+    for p in parts {
+        let lower = p.to_ascii_lowercase();
+        if width.is_none()
+            && (matches!(lower.as_str(), "thin" | "medium" | "thick") || is_length(p))
+        {
+            width = Some(p.clone());
+        } else if style.is_none() && BorderStyle::from_ident(&lower).is_some() {
+            style = Some(p.clone());
+        } else if col.is_none() && is_color(p) {
+            col = Some(p.clone());
+        } else {
+            return Some(Vec::new());
+        }
+    }
+    Some(vec![
+        (names[0].clone(), width.unwrap_or_else(|| "medium".into())),
+        (names[1].clone(), style.unwrap_or_else(|| "none".into())),
+        (
+            names[2].clone(),
+            col.unwrap_or_else(|| "currentcolor".into()),
+        ),
+    ])
+}
+
+fn font(parts: &[String], global: bool, value: &str) -> Vec<(String, String)> {
+    let names = [
+        "font-style",
+        "font-weight",
+        "font-size",
+        "line-height",
+        "font-family",
+    ];
+    if global {
+        return names
+            .iter()
+            .map(|n| (n.to_string(), value.to_owned()))
+            .collect();
+    }
+    let mut style = "normal".to_owned();
+    let mut weight = "normal".to_owned();
+    let mut i = 0;
+    // Style, variant, weight and stretch, in any order, before the size.
+    while i < parts.len() {
+        let p = parts[i].to_ascii_lowercase();
+        match p.as_str() {
+            "normal" | "small-caps" => {}
+            "italic" | "oblique" => style = p.clone(),
+            "bold" | "bolder" | "lighter" => weight = p.clone(),
+            _ if p.parse::<f32>().is_ok_and(|n| (1.0..=1000.0).contains(&n)) => weight = p.clone(),
+            "ultra-condensed" | "extra-condensed" | "condensed" | "semi-condensed"
+            | "semi-expanded" | "expanded" | "extra-expanded" | "ultra-expanded" => {}
+            _ => break,
+        }
+        i += 1;
+    }
+    let Some(size) = parts.get(i) else {
+        return Vec::new();
+    };
+    i += 1;
+    let mut line_height = "normal".to_owned();
+    if parts.get(i).is_some_and(|p| p == "/") {
+        match parts.get(i + 1) {
+            Some(lh) => line_height = lh.clone(),
+            None => return Vec::new(),
+        }
+        i += 2;
+    }
+    let family: String = parts[i..]
+        .iter()
+        .map(|p| {
+            if p == "," {
+                ",".to_owned()
+            } else {
+                format!(" {p}")
+            }
+        })
+        .collect::<String>()
+        .trim()
+        .to_owned();
+    if family.is_empty() {
+        return Vec::new();
+    }
+    vec![
+        ("font-style".into(), style),
+        ("font-weight".into(), weight),
+        ("font-size".into(), size.clone()),
+        ("line-height".into(), line_height),
+        ("font-family".into(), family),
+    ]
+}
+
+fn background(parts: &[String], global: bool, value: &str) -> Vec<(String, String)> {
+    if global {
+        return vec![("background-color".into(), value.to_owned())];
+    }
+    // Only the color layer is supported; images, positions and sizes are ignored.
+    let color = parts
+        .iter()
+        .rev()
+        .find(|p| is_color(p))
+        .cloned()
+        .unwrap_or_else(|| "transparent".into());
+    vec![("background-color".into(), color)]
+}
+
+fn list_style(parts: &[String], global: bool, value: &str) -> Vec<(String, String)> {
+    if global {
+        return vec![
+            ("list-style-type".into(), value.to_owned()),
+            ("list-style-position".into(), value.to_owned()),
+        ];
+    }
+    let mut position = "outside".to_owned();
+    let mut kind: Option<String> = None;
+    let mut nones = 0;
+    for p in parts {
+        let lower = p.to_ascii_lowercase();
+        match lower.as_str() {
+            "inside" | "outside" => position = lower,
+            "none" => nones += 1,
+            _ if lower.starts_with("url(") || lower.contains("gradient(") => {}
+            _ => kind = Some(p.clone()),
+        }
+    }
+    let kind = match (kind, nones) {
+        (Some(k), _) => k,
+        (None, n) if n > 0 => "none".into(),
+        (None, _) => "disc".into(),
+    };
+    vec![
+        ("list-style-type".into(), kind),
+        ("list-style-position".into(), position),
+    ]
+}
+
+fn text_decoration(parts: &[String], global: bool, value: &str) -> Vec<(String, String)> {
+    if global {
+        return vec![
+            ("text-decoration-line".into(), value.to_owned()),
+            ("text-decoration-color".into(), value.to_owned()),
+        ];
+    }
+    let mut lines = Vec::new();
+    let mut col = "currentcolor".to_owned();
+    for p in parts {
+        let lower = p.to_ascii_lowercase();
+        match lower.as_str() {
+            "none" | "underline" | "overline" | "line-through" | "blink" => lines.push(lower),
+            "solid" | "double" | "dotted" | "dashed" | "wavy" | "auto" | "from-font" => {}
+            _ if is_color(p) => col = p.clone(),
+            _ if is_length(p) => {}
+            _ => return Vec::new(),
+        }
+    }
+    let line = if lines.is_empty() {
+        "none".to_owned()
+    } else {
+        lines.join(" ")
+    };
+    vec![
+        ("text-decoration-line".into(), line),
+        ("text-decoration-color".into(), col),
+    ]
+}
+
+fn flex(parts: &[String], global: bool, value: &str) -> Vec<(String, String)> {
+    let names = ["flex-grow", "flex-shrink", "flex-basis"];
+    let set = |g: &str, s: &str, b: &str| {
+        names
+            .iter()
+            .zip([g, s, b])
+            .map(|(n, v)| (n.to_string(), v.to_owned()))
+            .collect()
+    };
+    if global {
+        return set(value, value, value);
+    }
+    let is_num = |s: &str| s.parse::<f32>().is_ok();
+    match parts {
+        [n] if n.eq_ignore_ascii_case("none") => set("0", "0", "auto"),
+        [n] if n.eq_ignore_ascii_case("auto") => set("1", "1", "auto"),
+        [g] if is_num(g) => set(g, "1", "0%"),
+        [b] => set("1", "1", b),
+        [g, s] if is_num(g) && is_num(s) => set(g, s, "0%"),
+        [g, b] if is_num(g) => set(g, "1", b),
+        [g, s, b] if is_num(g) && is_num(s) => set(g, s, b),
+        _ => Vec::new(),
+    }
+}
+
+fn flex_flow(parts: &[String], global: bool, value: &str) -> Vec<(String, String)> {
+    if global {
+        return vec![
+            ("flex-direction".into(), value.to_owned()),
+            ("flex-wrap".into(), value.to_owned()),
+        ];
+    }
+    let mut dir = "row".to_owned();
+    let mut wrap = "nowrap".to_owned();
+    for p in parts {
+        let lower = p.to_ascii_lowercase();
+        match lower.as_str() {
+            "row" | "row-reverse" | "column" | "column-reverse" => dir = lower,
+            "nowrap" | "wrap" | "wrap-reverse" => wrap = lower,
+            _ => return Vec::new(),
+        }
+    }
+    vec![("flex-direction".into(), dir), ("flex-wrap".into(), wrap)]
+}

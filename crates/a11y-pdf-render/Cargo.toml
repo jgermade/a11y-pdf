@@ -9,3 +9,9 @@ publish.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+cssparser = "0.38.0"
+html5ever = "0.40.1"
+precomputed-hash = "0.1"
+selectors = "0.43.0"
