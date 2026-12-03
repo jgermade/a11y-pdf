@@ -14,7 +14,7 @@ use crate::css::Declaration;
 
 /// Loads a font file by URL (as written in the style sheet); `None` if it cannot be
 /// loaded.
-pub type FontLoadFn = dyn Fn(&str) -> Option<Vec<u8>>;
+pub type FontLoadFn<'a> = dyn Fn(&str) -> Option<Vec<u8>> + 'a;
 
 /// What could not be loaded from `@font-face` rules.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -30,6 +30,7 @@ pub struct FontFaceDiagnostics {
 ///
 /// Only bundled fonts and fonts added explicitly (including `@font-face` fonts) are
 /// used; system fonts never are, so output is the same on every machine and in wasm.
+#[derive(Clone)]
 pub struct FontDb {
     pub(crate) cx: FontContext,
     /// The bundled family names, used as the fallback list after every font stack.
@@ -164,7 +165,7 @@ impl FontDb {
     pub fn add_font_faces(
         &mut self,
         faces: &[Vec<Declaration>],
-        load: &FontLoadFn,
+        load: &FontLoadFn<'_>,
     ) -> FontFaceDiagnostics {
         let mut diagnostics = FontFaceDiagnostics::default();
         for face in faces {

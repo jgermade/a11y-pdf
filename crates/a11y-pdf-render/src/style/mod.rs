@@ -21,7 +21,7 @@ use values::{LengthContext, substitute_vars};
 pub const USER_AGENT_CSS: &str = include_str!("ua.css");
 
 /// Loads a style sheet by URL; `None` if it cannot be loaded.
-pub type LoadFn = dyn Fn(&str) -> Option<String>;
+pub type LoadFn<'a> = dyn Fn(&str) -> Option<String> + 'a;
 
 /// Inputs to styling besides the document.
 #[derive(Default)]
@@ -31,7 +31,7 @@ pub struct StyleOptions<'a> {
     /// Extra author style sheets, applied after the document's own.
     pub stylesheets: Vec<String>,
     /// Loads a linked or imported style sheet by URL (as written in the document).
-    pub load: Option<&'a LoadFn>,
+    pub load: Option<&'a LoadFn<'a>>,
 }
 
 /// What styling could not apply, for coverage reports.

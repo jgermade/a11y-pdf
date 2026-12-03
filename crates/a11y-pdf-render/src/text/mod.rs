@@ -119,10 +119,17 @@ pub struct GlyphRun {
     pub text_range: Range<usize>,
     /// Whether the run is right to left.
     pub rtl: bool,
+    /// The text of [`Self::text_range`].
+    pub text: String,
+    /// Underline position (from the baseline, positive is down) and thickness, if the
+    /// text is underlined.
+    pub underline: Option<(f32, f32)>,
+    /// Line-through position and thickness, if the text is struck through.
+    pub strikethrough: Option<(f32, f32)>,
 }
 
 /// A positioned glyph.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Glyph {
     /// Glyph id in the font; 0 is `.notdef`.
     pub id: u32,
@@ -132,6 +139,10 @@ pub struct Glyph {
     pub y: f32,
     /// Advance width.
     pub advance: f32,
+    /// The text the glyph stands for, as a byte range of [`GlyphRun::text`]. Every glyph
+    /// of a cluster has the cluster's range; a ligature has the range of all its
+    /// characters.
+    pub cluster: Range<usize>,
 }
 
 /// The parley brush: the box a range of text belongs to.
@@ -379,10 +390,15 @@ pub fn layout_paragraph(
             text_range: line.text_range(),
             items: Vec::new(),
         };
+        let mut groups: std::collections::HashMap<usize, usize> = Default::default();
         for item in line.items() {
             match item {
                 PositionedLayoutItem::GlyphRun(run) => {
-                    let glyph_run = glyph_run(&run, &collected.text, &mut paragraph.missing_glyphs);
+                    // Which glyph run of its shaping run this is.
+                    let group = groups.entry(run.run().index()).or_insert(0);
+                    let glyph_run =
+                        glyph_run(&run, *group, &collected.text, &mut paragraph.missing_glyphs);
+                    *group += 1;
                     out.items.push(LineItem::Glyphs(glyph_run));
                 }
                 PositionedLayoutItem::InlineBox(b) => out.items.push(LineItem::Atomic {
@@ -486,36 +502,87 @@ fn text_properties(
     ]
 }
 
-fn glyph_run(run: &parley::GlyphRun<'_, Brush>, text: &str, missing: &mut Vec<char>) -> GlyphRun {
+fn glyph_run(
+    run: &parley::GlyphRun<'_, Brush>,
+    group: usize,
+    text: &str,
+    missing: &mut Vec<char>,
+) -> GlyphRun {
     let r = run.run();
     let font = r.font();
     let synthesis = r.synthesis();
-    let text_range = r.text_range();
-    let glyphs: Vec<Glyph> = run
-        .positioned_glyphs()
-        .map(|g| Glyph {
+
+    // The clusters of this glyph run: the `group`-th sequence of consecutive clusters
+    // of the shaping run with the same style.
+    let mut groups: Vec<Vec<parley::Cluster<'_, Brush>>> = Vec::new();
+    let mut last_style = None;
+    for cluster in r.visual_clusters() {
+        if last_style != Some(cluster.style_index()) {
+            groups.push(Vec::new());
+            last_style = Some(cluster.style_index());
+        }
+        if let Some(g) = groups.last_mut() {
+            g.push(cluster);
+        }
+    }
+    let clusters = groups.into_iter().nth(group).unwrap_or_default();
+    let start = clusters.iter().map(|c| c.text_range().start).min();
+    let end = clusters.iter().map(|c| c.text_range().end).max();
+    let text_range = match (start, end) {
+        (Some(s), Some(e)) => s..e,
+        _ => r.text_range(),
+    };
+    // One text range per glyph; a cluster without glyphs (a ligature continuation)
+    // extends the previous glyph's range.
+    let mut ranges: Vec<Range<usize>> = Vec::new();
+    for c in &clusters {
+        let range = c.text_range();
+        let n = c.glyphs().count();
+        if n == 0 {
+            if let Some(last) = ranges.last_mut() {
+                last.start = last.start.min(range.start);
+                last.end = last.end.max(range.end);
+            }
+        } else {
+            ranges.extend(std::iter::repeat_n(range, n));
+        }
+        if c.glyphs().any(|g| g.id == 0) {
+            // Report the characters of clusters shaped as `.notdef`.
+            missing.extend(
+                text.get(c.text_range())
+                    .unwrap_or_default()
+                    .chars()
+                    .filter(|ch| !ch.is_whitespace() && !ch.is_control() && *ch != OBJECT),
+            );
+        }
+    }
+    let positioned: Vec<parley::Glyph> = run.positioned_glyphs().collect();
+    if ranges.len() != positioned.len() {
+        // Unexpected cluster structure: map every glyph to the whole run.
+        ranges = vec![text_range.clone(); positioned.len()];
+    }
+    let glyphs: Vec<Glyph> = positioned
+        .into_iter()
+        .zip(ranges)
+        .map(|(g, cluster)| Glyph {
             id: g.id,
             x: g.x,
             y: g.y - run.baseline(),
             advance: g.advance,
+            cluster: cluster.start.saturating_sub(text_range.start)
+                ..cluster.end.saturating_sub(text_range.start),
         })
         .collect();
-    if glyphs.iter().any(|g| g.id == 0) {
-        // Report the characters of clusters shaped as `.notdef`.
-        for cluster in r.clusters() {
-            if cluster.glyphs().any(|g| g.id == 0) {
-                let range = cluster.text_range();
-                missing.extend(
-                    text.get(range)
-                        .unwrap_or_default()
-                        .chars()
-                        .filter(|c| !c.is_whitespace() && !c.is_control() && *c != OBJECT),
-                );
-            }
-        }
-    }
+
+    let metrics = r.font_metrics();
+    let style = run.style();
+    // Font metrics measure up from the baseline.
+    let decoration = |d: &Option<parley::Decoration<Brush>>, offset: f32, size: f32| {
+        d.as_ref()
+            .map(|d| (-d.offset.unwrap_or(offset), d.size.unwrap_or(size).max(0.5)))
+    };
     GlyphRun {
-        id: BoxId(run.style().brush.0),
+        id: BoxId(style.brush.0),
         font: font.data.clone(),
         font_index: font.index,
         font_size: r.font_size(),
@@ -523,7 +590,18 @@ fn glyph_run(run: &parley::GlyphRun<'_, Brush>, text: &str, missing: &mut Vec<ch
         synthetic_skew: synthesis.skew(),
         baseline: run.baseline(),
         glyphs,
+        text: text.get(text_range.clone()).unwrap_or_default().to_owned(),
         text_range,
         rtl: r.is_rtl(),
+        underline: decoration(
+            &style.underline,
+            metrics.underline_offset,
+            metrics.underline_size,
+        ),
+        strikethrough: decoration(
+            &style.strikethrough,
+            metrics.strikethrough_offset,
+            metrics.strikethrough_size,
+        ),
     }
 }

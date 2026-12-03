@@ -1,11 +1,12 @@
 //! `a11y-pdf` command-line interface.
 //!
 //! Exit codes of `check`: 0 when no rule fails, 1 when at least one rule fails, 2 when the
-//! file cannot be read.
+//! file cannot be read. Exit codes of `render`: 0 when the PDF was written, 2 otherwise.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use a11y_pdf_render::pdf::{RenderOptions, render_html};
 use clap::{Parser, Subcommand, ValueEnum};
 
 /// Render accessible PDFs from HTML and check PDFs for accessibility (PDF/UA).
@@ -37,7 +38,10 @@ enum Command {
     },
     /// List the rules of the checker.
     Rules,
-    /// Render an HTML document to a PDF/UA-1 file.
+    /// Render an HTML document to PDF (untagged for now; PDF/UA-1 is the goal).
+    ///
+    /// Style sheets, fonts and images are loaded from paths relative to the HTML file;
+    /// network URLs are not fetched.
     Render {
         /// HTML file to render.
         input: PathBuf,
@@ -47,7 +51,7 @@ enum Command {
     },
 }
 
-fn check(input: &PathBuf, format: Format) -> ExitCode {
+fn check(input: &Path, format: Format) -> ExitCode {
     let data = match std::fs::read(input) {
         Ok(d) => d,
         Err(e) => {
@@ -77,6 +81,75 @@ fn check(input: &PathBuf, format: Format) -> ExitCode {
     }
 }
 
+/// Loads a resource referenced by the document: a path relative to the document's
+/// directory or a `file:` URL. Network URLs are not fetched.
+fn load_local(base: &Path, url: &str) -> Option<Vec<u8>> {
+    let url = url.split(['#', '?']).next().unwrap_or(url);
+    let path = if let Some(rest) = url.strip_prefix("file://") {
+        PathBuf::from(rest.trim_start_matches('/').replace("%20", " "))
+    } else if url.contains("://") || url.starts_with("data:") || url.starts_with("//") {
+        return None;
+    } else {
+        base.join(url.replace("%20", " "))
+    };
+    std::fs::read(path).ok()
+}
+
+/// A URL cut to 80 characters for messages (`data:` URLs can be long).
+fn shorten(url: &str) -> String {
+    match url.char_indices().nth(80) {
+        Some((i, _)) => format!("{}...", &url[..i]),
+        None => url.to_owned(),
+    }
+}
+
+fn render(input: &Path, output: &Path) -> ExitCode {
+    let html = match std::fs::read(input) {
+        Ok(d) => String::from_utf8_lossy(&d).into_owned(),
+        Err(e) => {
+            eprintln!("a11y-pdf: cannot read {}: {e}", input.display());
+            return ExitCode::from(2);
+        }
+    };
+    let base = input.parent().map(Path::to_path_buf).unwrap_or_default();
+    let load = |url: &str| load_local(&base, url);
+    let options = RenderOptions {
+        load: Some(&load),
+        ..RenderOptions::default()
+    };
+    let out = match render_html(&html, &options) {
+        Ok(out) => out,
+        Err(e) => {
+            eprintln!("a11y-pdf: cannot render {}: {e}", input.display());
+            return ExitCode::from(2);
+        }
+    };
+    if let Err(e) = std::fs::write(output, &out.pdf) {
+        eprintln!("a11y-pdf: cannot write {}: {e}", output.display());
+        return ExitCode::from(2);
+    }
+    eprintln!(
+        "a11y-pdf: wrote {} ({} pages, {} bytes); the PDF is not tagged yet, so it is not PDF/UA",
+        output.display(),
+        out.pages,
+        out.pdf.len()
+    );
+    for url in &out.unloaded_stylesheets {
+        eprintln!("  style sheet not loaded: {}", shorten(url));
+    }
+    for url in &out.unloaded_images {
+        eprintln!("  image not loaded: {}", shorten(url));
+    }
+    for (url, reason) in &out.fonts.unloaded {
+        eprintln!("  font not loaded: {} ({reason})", shorten(url));
+    }
+    if !out.missing_glyphs.is_empty() {
+        let chars: String = out.missing_glyphs.iter().collect();
+        eprintln!("  characters without a glyph in any font: {chars}");
+    }
+    ExitCode::SUCCESS
+}
+
 fn main() -> ExitCode {
     match Cli::parse().command {
         Command::Check { input, format } => check(&input, format),
@@ -86,12 +159,7 @@ fn main() -> ExitCode {
             }
             ExitCode::SUCCESS
         }
-        Command::Render { .. } => {
-            eprintln!(
-                "a11y-pdf render: not implemented yet (milestone M3, see ROADMAP/2026-11-30/overview.md)"
-            );
-            ExitCode::from(2)
-        }
+        Command::Render { input, output } => render(&input, &output),
     }
 }
 

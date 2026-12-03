@@ -21,6 +21,11 @@ dejavu = ["a11y-pdf-fonts/dejavu"]
 a11y-pdf-fonts = { path = "../a11y-pdf-fonts", default-features = false }
 cssparser = "0.38.0"
 html5ever = "0.40.1"
+krilla = { version = "0.8.2", default-features = false, features = ["raster-images"] }
 parley = { version = "0.14", default-features = false, features = ["std"] }
 precomputed-hash = "0.1"
 selectors = "0.43.0"
+
+[dev-dependencies]
+a11y-pdf-check = { path = "../a11y-pdf-check" }
+a11y-pdf-model = { path = "../a11y-pdf-model" }
