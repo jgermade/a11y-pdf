@@ -10,8 +10,17 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = ["noto"]
+# Bundle Noto Serif, Sans and Sans Mono (the default fonts).
+noto = ["a11y-pdf-fonts/noto"]
+# Bundle DejaVu Serif, Sans and Sans Mono as well.
+dejavu = ["a11y-pdf-fonts/dejavu"]
+
 [dependencies]
+a11y-pdf-fonts = { path = "../a11y-pdf-fonts", default-features = false }
 cssparser = "0.38.0"
 html5ever = "0.40.1"
+parley = { version = "0.14", default-features = false, features = ["std"] }
 precomputed-hash = "0.1"
 selectors = "0.43.0"

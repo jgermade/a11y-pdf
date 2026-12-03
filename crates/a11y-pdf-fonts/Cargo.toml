@@ -1,0 +1,20 @@
+[package]
+name = "a11y-pdf-fonts"
+description = "Free fonts bundled with the a11y-pdf renderer"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license = "MIT AND OFL-1.1 AND Bitstream-Vera"
+publish.workspace = true
+include = ["src", "fonts/noto", "fonts/dejavu", "Cargo.toml"]
+
+[features]
+default = ["noto"]
+# Noto Serif, Noto Sans and Noto Sans Mono (SIL Open Font License 1.1).
+noto = []
+# DejaVu Serif, Sans and Sans Mono 2.37 (Bitstream Vera license, public domain changes).
+dejavu = []
+
+[lints]
+workspace = true
