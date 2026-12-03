@@ -1,0 +1,609 @@
+//! PDF output with `krilla`: pages, text, backgrounds, borders and images.
+//!
+//! The output is not tagged yet (the structure tree is the next step), so it is not
+//! PDF/UA yet. Text is written with real fonts (subset and embedded by `krilla`) and
+//! with the source text of every glyph cluster, so it can be extracted and searched.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use krilla::color::rgb;
+use krilla::geom::{PathBuilder, Point, Rect as KRect, Size, Transform};
+use krilla::image::Image;
+use krilla::metadata::Metadata;
+use krilla::num::NormalizedF32;
+use krilla::page::PageSettings;
+use krilla::paint::{Fill, FillRule, Stroke, StrokeDash};
+use krilla::surface::Surface;
+use krilla::text::{Font, GlyphId, KrillaGlyph};
+use krilla::{Data, Document};
+
+use crate::boxes::{BoxKind, BoxTree, Replaced};
+use crate::dom::NodeData;
+use crate::layout::{
+    Fragment, FragmentKind, LayoutOptions, PagedLayout, border_widths, layout_document, paddings,
+};
+use crate::style::properties::{BorderStyle, Visibility};
+use crate::style::values::Rgba;
+use crate::style::{StyleOptions, StyledDocument, style_document};
+use crate::text::{FontDb, FontFaceDiagnostics, GlyphRun, LineItem, TextContext};
+
+/// CSS pixels to PDF points.
+const PT_PER_PX: f32 = 0.75;
+
+/// Loads a resource (style sheet, font or image) by URL, as written in the document.
+pub type ResourceLoadFn<'a> = dyn Fn(&str) -> Option<Vec<u8>> + 'a;
+
+/// Inputs to PDF output besides the layout.
+#[derive(Default)]
+pub struct PdfOptions<'a> {
+    /// Decoded images by `src`; images not in the map are left empty.
+    pub images: Option<&'a HashMap<String, Image>>,
+}
+
+/// Writes a laid-out document as PDF.
+pub fn write_pdf(
+    doc: &StyledDocument,
+    tree: &BoxTree,
+    layout: &PagedLayout,
+    options: &PdfOptions,
+) -> Result<Vec<u8>, String> {
+    let mut document = Document::new();
+    let mut painter = Painter {
+        tree,
+        fonts: HashMap::new(),
+        images: options.images,
+    };
+    let canvas = canvas_background(doc, tree);
+    for page in &layout.pages {
+        let g = &page.geometry;
+        let settings = PageSettings::from_wh(g.width * PT_PER_PX, g.height * PT_PER_PX)
+            .ok_or_else(|| format!("invalid page size {}x{}", g.width, g.height))?;
+        let mut pdf_page = document.start_page_with(settings);
+        let mut surface = pdf_page.surface();
+        surface.push_transform(&Transform::from_scale(PT_PER_PX, PT_PER_PX));
+        if let Some(color) = canvas {
+            fill_rect(&mut surface, 0.0, 0.0, g.width, g.height, color);
+        }
+        for f in &page.fragments {
+            painter.paint(&mut surface, f, g.width);
+        }
+        surface.pop();
+        surface.finish();
+        pdf_page.finish();
+    }
+    document.set_metadata(metadata(doc));
+    document.finish().map_err(|e| format!("{e:?}"))
+}
+
+/// The document title (`<title>`) and language (`lang` of the root element).
+fn metadata(doc: &StyledDocument) -> Metadata {
+    let d = &doc.document;
+    let mut m = Metadata::new().producer("a11y-pdf".to_owned());
+    if let Some(title) = d.find_html("title") {
+        let title = d.text_content(title);
+        let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !title.is_empty() {
+            m = m.title(title);
+        }
+    }
+    if let Some(root) = d.document_element()
+        && let NodeData::Element(e) = &d.node(root).data
+        && let Some(lang) = e.attr("lang").filter(|l| !l.trim().is_empty())
+    {
+        m = m.language(lang.trim().to_owned());
+    }
+    m
+}
+
+/// The root's background (or the body's, when the root has none) covers the page.
+fn canvas_background(doc: &StyledDocument, tree: &BoxTree) -> Option<Rgba> {
+    let root = tree.root?;
+    let root_bg = tree.get(root).style.background_color;
+    if root_bg.a > 0.0 {
+        return Some(root_bg);
+    }
+    let body = tree.get(root).children.iter().copied().find(|&c| {
+        tree.get(c)
+            .node
+            .and_then(|n| doc.document.element(n))
+            .is_some_and(|e| e.is_html("body"))
+    })?;
+    let bg = tree.get(body).style.background_color;
+    (bg.a > 0.0).then_some(bg)
+}
+
+struct Painter<'a> {
+    tree: &'a BoxTree,
+    fonts: HashMap<(u64, u32), Option<Font>>,
+    images: Option<&'a HashMap<String, Image>>,
+}
+
+fn fill(color: Rgba) -> Fill {
+    Fill {
+        paint: rgb::Color::new(color.r, color.g, color.b).into(),
+        opacity: NormalizedF32::new(color.a.clamp(0.0, 1.0)).unwrap_or(NormalizedF32::ONE),
+        rule: FillRule::NonZero,
+    }
+}
+
+fn fill_rect(surface: &mut Surface, x: f32, y: f32, w: f32, h: f32, color: Rgba) {
+    if color.a <= 0.0 || w <= 0.0 || h <= 0.0 {
+        return;
+    }
+    let Some(rect) = KRect::from_xywh(x, y, w, h) else {
+        return;
+    };
+    let mut pb = PathBuilder::new();
+    pb.push_rect(rect);
+    if let Some(path) = pb.finish() {
+        surface.set_fill(Some(fill(color)));
+        surface.set_stroke(None);
+        surface.draw_path(&path);
+    }
+}
+
+fn stroke_line(
+    surface: &mut Surface,
+    from: (f32, f32),
+    to: (f32, f32),
+    width: f32,
+    color: Rgba,
+    style: BorderStyle,
+) {
+    let mut pb = PathBuilder::new();
+    pb.move_to(from.0, from.1);
+    pb.line_to(to.0, to.1);
+    let Some(path) = pb.finish() else { return };
+    let dash = match style {
+        BorderStyle::Dashed => Some(StrokeDash {
+            array: vec![3.0 * width, 3.0 * width],
+            offset: 0.0,
+        }),
+        BorderStyle::Dotted => Some(StrokeDash {
+            array: vec![width, width],
+            offset: 0.0,
+        }),
+        _ => None,
+    };
+    surface.set_fill(None);
+    surface.set_stroke(Some(Stroke {
+        paint: rgb::Color::new(color.r, color.g, color.b).into(),
+        width,
+        opacity: NormalizedF32::new(color.a.clamp(0.0, 1.0)).unwrap_or(NormalizedF32::ONE),
+        dash,
+        ..Stroke::default()
+    }));
+    surface.draw_path(&path);
+    surface.set_stroke(None);
+}
+
+impl Painter<'_> {
+    fn font(&mut self, run: &GlyphRun) -> Option<Font> {
+        self.fonts
+            .entry((run.font.id(), run.font_index))
+            .or_insert_with(|| {
+                let data: Arc<dyn AsRef<[u8]> + Send + Sync> = Arc::new(run.font.clone());
+                Font::new(Data::from(data), run.font_index)
+            })
+            .clone()
+    }
+
+    /// Paints a fragment and its descendants; `cb_width` is the containing block width
+    /// (for percentage paddings).
+    fn paint(&mut self, surface: &mut Surface, f: &Fragment, cb_width: f32) {
+        let b = self.tree.get(f.id);
+        let s = &b.style;
+        let opacity = s.opacity.clamp(0.0, 1.0);
+        if opacity < 1.0 {
+            surface.push_opacity(NormalizedF32::new(opacity).unwrap_or(NormalizedF32::ONE));
+        }
+        let visible = s.visibility == Visibility::Visible;
+        match &f.kind {
+            FragmentKind::Line { line, .. } => {
+                for item in &line.items {
+                    if let LineItem::Glyphs(run) = item {
+                        self.paint_run(surface, f.rect.x, f.rect.y, run);
+                    }
+                }
+            }
+            FragmentKind::Box => {
+                let r = f.rect;
+                let is_root = self.tree.root == Some(f.id);
+                if visible && !is_root {
+                    fill_rect(surface, r.x, r.y, r.width, r.height, s.background_color);
+                }
+                if visible {
+                    self.paint_borders(surface, f);
+                }
+                if visible
+                    && let BoxKind::Replaced(Replaced::Image { src: Some(src), .. }) = &b.kind
+                    && let Some(image) = self.images.and_then(|m| m.get(src))
+                {
+                    let border = border_widths(s);
+                    let padding = paddings(s, cb_width);
+                    let x = r.x + border.left + padding.left;
+                    let y = r.y + border.top + padding.top;
+                    let w = r.width - border.left - border.right - padding.left - padding.right;
+                    let h = r.height - border.top - border.bottom - padding.top - padding.bottom;
+                    if let Some(size) = Size::from_wh(w, h) {
+                        surface.push_transform(&Transform::from_translate(x, y));
+                        surface.draw_image(image.clone(), size);
+                        surface.pop();
+                    }
+                }
+            }
+        }
+        for c in &f.children {
+            self.paint(surface, c, f.rect.width);
+        }
+        if opacity < 1.0 {
+            surface.pop();
+        }
+    }
+
+    fn paint_borders(&self, surface: &mut Surface, f: &Fragment) {
+        let s = &self.tree.get(f.id).style;
+        let w = border_widths(s);
+        let r = f.rect;
+        let color = |c: Option<Rgba>| c.unwrap_or(s.color);
+        // Sliced boxes have no border where they continue.
+        let top = if f.continues_before { 0.0 } else { w.top };
+        let bottom = if f.continues_after { 0.0 } else { w.bottom };
+        let sides = [
+            (
+                top,
+                s.border_top_style,
+                color(s.border_top_color),
+                (r.x, r.y + top / 2.0),
+                (r.x + r.width, r.y + top / 2.0),
+            ),
+            (
+                w.right,
+                s.border_right_style,
+                color(s.border_right_color),
+                (r.x + r.width - w.right / 2.0, r.y),
+                (r.x + r.width - w.right / 2.0, r.y + r.height),
+            ),
+            (
+                bottom,
+                s.border_bottom_style,
+                color(s.border_bottom_color),
+                (r.x, r.y + r.height - bottom / 2.0),
+                (r.x + r.width, r.y + r.height - bottom / 2.0),
+            ),
+            (
+                w.left,
+                s.border_left_style,
+                color(s.border_left_color),
+                (r.x + w.left / 2.0, r.y),
+                (r.x + w.left / 2.0, r.y + r.height),
+            ),
+        ];
+        for (width, style, color, from, to) in sides {
+            if width <= 0.0 || color.a <= 0.0 {
+                continue;
+            }
+            if style == BorderStyle::Double && width >= 3.0 {
+                // Two lines of a third of the width each.
+                let third = width / 3.0;
+                let (dx, dy) = if from.1 == to.1 {
+                    (0.0, third)
+                } else {
+                    (third, 0.0)
+                };
+                let line = |p: (f32, f32), k: f32| (p.0 + dx * k, p.1 + dy * k);
+                stroke_line(
+                    surface,
+                    line(from, -1.0),
+                    line(to, -1.0),
+                    third,
+                    color,
+                    style,
+                );
+                stroke_line(surface, line(from, 1.0), line(to, 1.0), third, color, style);
+            } else {
+                stroke_line(surface, from, to, width, color, style);
+            }
+        }
+    }
+
+    fn paint_run(&mut self, surface: &mut Surface, x: f32, y: f32, run: &GlyphRun) {
+        let s = &self.tree.get(run.id).style;
+        if s.visibility != Visibility::Visible || run.glyphs.is_empty() {
+            return;
+        }
+        let Some(font) = self.font(run) else { return };
+        let size = run.font_size;
+        let baseline = y + run.baseline;
+        let start_x = x + run.glyphs[0].x;
+        let mut cursor = run.glyphs[0].x;
+        let glyphs: Vec<KrillaGlyph> = run
+            .glyphs
+            .iter()
+            .map(|g| {
+                let glyph = KrillaGlyph {
+                    glyph_id: GlyphId::new(g.id),
+                    text_range: g.cluster.clone(),
+                    x_advance: g.advance / size,
+                    x_offset: (g.x - cursor) / size,
+                    y_offset: -g.y / size,
+                    y_advance: 0.0,
+                    location: None,
+                };
+                cursor = g.x + g.advance;
+                glyph
+            })
+            .collect();
+
+        surface.set_fill(Some(fill(s.color)));
+        surface.set_stroke(run.synthetic_bold.then(|| Stroke {
+            paint: rgb::Color::new(s.color.r, s.color.g, s.color.b).into(),
+            width: size * 0.03,
+            opacity: NormalizedF32::new(s.color.a.clamp(0.0, 1.0)).unwrap_or(NormalizedF32::ONE),
+            ..Stroke::default()
+        }));
+        let skew = run.synthetic_skew.map(|deg| deg.to_radians().tan());
+        if let Some(k) = skew {
+            surface.push_transform(&Transform::from_row(1.0, 0.0, -k, 1.0, k * baseline, 0.0));
+        }
+        surface.draw_glyphs(
+            Point::from_xy(start_x, baseline),
+            &glyphs,
+            font,
+            &run.text,
+            size,
+            false,
+        );
+        if skew.is_some() {
+            surface.pop();
+        }
+        surface.set_stroke(None);
+
+        let left = start_x;
+        let right = x + run
+            .glyphs
+            .iter()
+            .map(|g| g.x + g.advance)
+            .fold(f32::MIN, f32::max);
+        let color = s.text_decoration_color.unwrap_or(s.color);
+        for (offset, thickness) in [run.underline, run.strikethrough].into_iter().flatten() {
+            fill_rect(
+                surface,
+                left,
+                baseline + offset - thickness / 2.0,
+                right - left,
+                thickness,
+                color,
+            );
+        }
+    }
+}
+
+/// Everything [`render_html`] needs besides the HTML.
+#[derive(Default)]
+pub struct RenderOptions<'a> {
+    /// Extra author style sheets, applied after the document's own.
+    pub stylesheets: Vec<String>,
+    /// Loads linked style sheets, `@font-face` fonts and images by URL.
+    pub load: Option<&'a ResourceLoadFn<'a>>,
+    /// Bundled and added fonts; [`FontDb::new`] when `None`.
+    pub fonts: Option<FontDb>,
+}
+
+/// What [`render_html`] produced and what it could not use.
+#[derive(Debug, Clone, Default)]
+pub struct RenderOutput {
+    /// The PDF file.
+    pub pdf: Vec<u8>,
+    /// Number of pages.
+    pub pages: usize,
+    /// Characters no font had.
+    pub missing_glyphs: Vec<char>,
+    /// `@font-face` fonts that could not be loaded.
+    pub fonts: FontFaceDiagnostics,
+    /// Image URLs that could not be loaded or decoded.
+    pub unloaded_images: Vec<String>,
+    /// Style sheets that could not be loaded.
+    pub unloaded_stylesheets: Vec<String>,
+}
+
+/// Renders an HTML document to PDF: parse, style, build boxes, lay out into pages and
+/// write the PDF.
+pub fn render_html(html: &str, options: &RenderOptions) -> Result<RenderOutput, String> {
+    // `data:` URLs are decoded here; other URLs go to the caller's loader.
+    let load = |url: &str| {
+        if url
+            .trim_start()
+            .get(..5)
+            .is_some_and(|s| s.eq_ignore_ascii_case("data:"))
+        {
+            decode_data_url(url)
+        } else {
+            options.load.and_then(|f| f(url))
+        }
+    };
+    let load_text = |url: &str| load(url).map(|b| String::from_utf8_lossy(&b).into_owned());
+    let style_options = StyleOptions {
+        stylesheets: options.stylesheets.clone(),
+        load: Some(&load_text),
+        ..StyleOptions::default()
+    };
+    let doc = style_document(crate::dom::Document::parse(html), &style_options);
+    let tree = crate::boxes::build_box_tree(&doc);
+
+    let mut fonts = options.fonts.clone().unwrap_or_default();
+    let font_faces = fonts.add_font_faces(&doc.font_faces, &load);
+
+    // Decode every image once: their sizes are needed by layout.
+    let mut images = HashMap::new();
+    let mut unloaded_images = Vec::new();
+    for id in tree.root.map(|r| tree.descendants(r)).unwrap_or_default() {
+        if let BoxKind::Replaced(Replaced::Image { src: Some(src), .. }) = &tree.get(id).kind
+            && !images.contains_key(src)
+            && !unloaded_images.contains(src)
+        {
+            match load(src).and_then(decode_image) {
+                Some(image) => {
+                    images.insert(src.clone(), image);
+                }
+                None => unloaded_images.push(src.clone()),
+            }
+        }
+    }
+    let image_size = |src: &str| {
+        images.get(src).map(|i: &Image| {
+            let (w, h) = i.size();
+            (w as f32, h as f32)
+        })
+    };
+
+    let mut text = TextContext::new(fonts);
+    let layout = layout_document(
+        &doc,
+        &tree,
+        &mut text,
+        &LayoutOptions {
+            image_size: Some(&image_size),
+        },
+    );
+    let missing_glyphs = missing_glyphs(&layout);
+    let pdf = write_pdf(
+        &doc,
+        &tree,
+        &layout,
+        &PdfOptions {
+            images: Some(&images),
+        },
+    )?;
+    Ok(RenderOutput {
+        pdf,
+        pages: layout.pages.len(),
+        missing_glyphs,
+        fonts: font_faces,
+        unloaded_images,
+        unloaded_stylesheets: doc.diagnostics.unloaded_stylesheets.clone(),
+    })
+}
+
+/// Decodes a PNG, JPEG, GIF or WebP image.
+pub fn decode_image(data: Vec<u8>) -> Option<Image> {
+    let kind = match data.get(..12)? {
+        [0x89, b'P', b'N', b'G', ..] => 0,
+        [0xff, 0xd8, 0xff, ..] => 1,
+        [b'G', b'I', b'F', b'8', ..] => 2,
+        [b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'E', b'B', b'P'] => 3,
+        _ => return None,
+    };
+    let data = Data::from(data);
+    match kind {
+        0 => Image::from_png(data, true),
+        1 => Image::from_jpeg(data, true),
+        2 => Image::from_gif(data, true),
+        _ => Image::from_webp(data, true),
+    }
+    .ok()
+}
+
+/// The characters without a glyph in a laid-out document, without repeats.
+fn missing_glyphs(layout: &PagedLayout) -> Vec<char> {
+    // Glyph id 0 is `.notdef`.
+    let mut out = Vec::new();
+    fn walk(f: &Fragment, out: &mut Vec<char>) {
+        if let FragmentKind::Line { line, .. } = &f.kind {
+            for item in &line.items {
+                if let LineItem::Glyphs(run) = item {
+                    for g in run.glyphs.iter().filter(|g| g.id == 0) {
+                        for c in run.text.get(g.cluster.clone()).unwrap_or_default().chars() {
+                            if !c.is_whitespace() && !c.is_control() && !out.contains(&c) {
+                                out.push(c);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for c in &f.children {
+            walk(c, out);
+        }
+    }
+    for page in &layout.pages {
+        for f in &page.fragments {
+            walk(f, &mut out);
+        }
+    }
+    out
+}
+
+/// Decodes a `data:` URL (RFC 2397), base64 or percent-encoded.
+pub fn decode_data_url(url: &str) -> Option<Vec<u8>> {
+    let rest = url.trim().get(5..)?;
+    let (header, payload) = rest.split_once(',')?;
+    if header.to_ascii_lowercase().ends_with(";base64") {
+        decode_base64(payload)
+    } else {
+        Some(percent_decode(payload))
+    }
+}
+
+fn decode_base64(s: &str) -> Option<Vec<u8>> {
+    let value = |c: u8| match c {
+        b'A'..=b'Z' => Some(c - b'A'),
+        b'a'..=b'z' => Some(c - b'a' + 26),
+        b'0'..=b'9' => Some(c - b'0' + 52),
+        b'+' | b'-' => Some(62),
+        b'/' | b'_' => Some(63),
+        _ => None,
+    };
+    let mut out = Vec::with_capacity(s.len() * 3 / 4);
+    let mut acc = 0u32;
+    let mut bits = 0;
+    for c in percent_decode(s) {
+        if c == b'=' || c.is_ascii_whitespace() {
+            continue;
+        }
+        acc = (acc << 6) | u32::from(value(c)?);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+            acc &= (1 << bits) - 1;
+        }
+    }
+    Some(out)
+}
+
+fn percent_decode(s: &str) -> Vec<u8> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && let Some(hex) = s.get(i + 1..i + 3)
+            && let Ok(b) = u8::from_str_radix(hex, 16)
+        {
+            out.push(b);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn data_urls() {
+        assert_eq!(decode_data_url("data:,a%20b").unwrap(), b"a b");
+        assert_eq!(
+            decode_data_url("data:text/plain;base64,SGVsbG8sIFdvcmxkIQ==").unwrap(),
+            b"Hello, World!"
+        );
+        assert_eq!(decode_data_url("data:;base64,YQ").unwrap(), b"a");
+        assert!(decode_data_url("data:;base64,*").is_none());
+    }
+}

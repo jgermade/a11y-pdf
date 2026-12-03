@@ -25,14 +25,14 @@ use crate::style::{ComputedStyle, StyledDocument};
 use crate::text::{AtomicSize, Line, LineItem, TextContext, layout_paragraph};
 
 /// Gives the natural size of an image by its `src`, in CSS pixels.
-pub type ImageSizeFn = dyn Fn(&str) -> Option<(f32, f32)>;
+pub type ImageSizeFn<'a> = dyn Fn(&str) -> Option<(f32, f32)> + 'a;
 
 /// Inputs to layout besides the document.
 #[derive(Default)]
 pub struct LayoutOptions<'a> {
     /// Natural image sizes; images without one and without a CSS or attribute size
     /// are laid out empty.
-    pub image_size: Option<&'a ImageSizeFn>,
+    pub image_size: Option<&'a ImageSizeFn<'a>>,
 }
 
 /// A rectangle in CSS pixels, from the top-left corner of the page.
@@ -359,14 +359,14 @@ impl Flow {
 
 /// Used box metrics, in pixels.
 #[derive(Debug, Clone, Copy, Default)]
-struct Edges {
-    top: f32,
-    right: f32,
-    bottom: f32,
-    left: f32,
+pub(crate) struct Edges {
+    pub(crate) top: f32,
+    pub(crate) right: f32,
+    pub(crate) bottom: f32,
+    pub(crate) left: f32,
 }
 
-fn border_widths(s: &ComputedStyle) -> Edges {
+pub(crate) fn border_widths(s: &ComputedStyle) -> Edges {
     let w = |style: BorderStyle, width: f32| {
         if matches!(style, BorderStyle::None | BorderStyle::Hidden) {
             0.0
@@ -382,7 +382,7 @@ fn border_widths(s: &ComputedStyle) -> Edges {
     }
 }
 
-fn paddings(s: &ComputedStyle, cb_width: f32) -> Edges {
+pub(crate) fn paddings(s: &ComputedStyle, cb_width: f32) -> Edges {
     Edges {
         top: s.padding_top.resolve(cb_width),
         right: s.padding_right.resolve(cb_width),
