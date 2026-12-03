@@ -1,12 +1,14 @@
 //! HTML to PDF/UA-1 renderer.
 //!
 //! The engine is an own, pagination-native engine (see
-//! `ROADMAP/2026-12-02/renderer-scope.md`). This crate currently holds its front end:
-//! the HTML parser ([`dom`]), the CSS parser ([`css`]), the style system ([`style`]), the
-//! box tree ([`boxes`]) and text shaping and line breaking ([`text`]).
+//! `ROADMAP/2026-12-02/renderer-scope.md`). This crate currently holds the HTML parser
+//! ([`dom`]), the CSS parser ([`css`]), the style system ([`style`]), the box tree
+//! ([`boxes`]), text shaping and line breaking ([`text`]) and paginated layout
+//! ([`layout`]); PDF output comes next.
 
 pub mod boxes;
 pub mod css;
 pub mod dom;
+pub mod layout;
 pub mod style;
 pub mod text;

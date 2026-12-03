@@ -337,11 +337,17 @@ pub fn layout_paragraph(
     let mut layout = build(cx, doc, tree, block, &collected, measure);
 
     let wraps = block_style.white_space.wraps();
+    // An unbounded width is used to measure content: it is no percentage basis and
+    // leaves no room to align in.
+    let bounded = width.is_finite();
     layout.set_text_indent(
-        block_style.text_indent.resolve(width),
+        block_style
+            .text_indent
+            .resolve(if bounded { width } else { 0.0 }),
         IndentOptions::default(),
     );
     let alignment = match block_style.text_align {
+        _ if !bounded => Alignment::Start,
         TextAlign::Start | TextAlign::MatchParent => Alignment::Start,
         TextAlign::End => Alignment::End,
         TextAlign::Left => Alignment::Left,
