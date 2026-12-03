@@ -27,7 +27,7 @@ use crate::boxes::{BoxKind, BoxTree, Replaced};
 use crate::layout::{
     Fragment, FragmentKind, LayoutOptions, PagedLayout, border_widths, layout_document, paddings,
 };
-use crate::style::properties::{BorderStyle, Visibility};
+use crate::style::properties::{BorderCollapse, BorderStyle, Visibility};
 use crate::style::values::Rgba;
 use crate::style::{StyleOptions, StyledDocument, style_document};
 use crate::tagging::{AccessibilityIssue, Severity, Tagger};
@@ -152,6 +152,8 @@ fn write(
         fonts: HashMap::new(),
         images: options.images,
         tagger: &mut tagger,
+        artifact: false,
+        collapsed: false,
     };
     let canvas = canvas_background(doc, tree);
     for (index, page) in layout.pages.iter().enumerate() {
@@ -228,6 +230,11 @@ struct Painter<'a, 't> {
     fonts: HashMap<(u64, u32), Option<Font>>,
     images: Option<&'a HashMap<String, Image>>,
     tagger: &'t mut Tagger<'a>,
+    /// Inside a repeated copy: everything is an artifact.
+    artifact: bool,
+    /// Inside a table with collapsed borders: rows and cells were decorated with the
+    /// table.
+    collapsed: bool,
 }
 
 fn fill(color: Rgba) -> Fill {
@@ -310,6 +317,14 @@ impl Painter<'_, '_> {
             surface.push_opacity(NormalizedF32::new(opacity).unwrap_or(NormalizedF32::ONE));
         }
         let visible = s.visibility == Visibility::Visible;
+        let saved = (self.artifact, self.collapsed);
+        if f.repeated {
+            self.artifact = true;
+        }
+        let table_part = matches!(
+            b.kind,
+            BoxKind::TableRow | BoxKind::TableCell | BoxKind::TableRowGroup
+        );
         match &f.kind {
             FragmentKind::Line { line, .. } => {
                 for item in &line.items {
@@ -321,13 +336,21 @@ impl Painter<'_, '_> {
             FragmentKind::Box => {
                 let r = f.rect;
                 let is_root = self.tree.root == Some(f.id);
-                if visible {
+                if visible && !(self.collapsed && table_part) {
                     Tagger::start_artifact(surface);
                     if !is_root {
                         fill_rect(surface, r.x, r.y, r.width, r.height, s.background_color);
                     }
+                    if b.kind == BoxKind::Table && s.border_collapse == BorderCollapse::Collapse {
+                        // Collapsed borders go over every background of the table.
+                        self.paint_table_parts(surface, f, false);
+                        self.paint_table_parts(surface, f, true);
+                    }
                     self.paint_borders(surface, f);
                     surface.end_tagged();
+                }
+                if b.kind == BoxKind::Table {
+                    self.collapsed = s.border_collapse == BorderCollapse::Collapse;
                 }
                 if visible
                     && let BoxKind::Replaced(Replaced::Image { src: Some(src), .. }) = &b.kind
@@ -342,7 +365,7 @@ impl Painter<'_, '_> {
                     if let Some(size) = Size::from_wh(w, h)
                         && let Some(rect) = KRect::from_xywh(x, y, w, h)
                     {
-                        self.tagger.start(surface, f.id, rect);
+                        self.mark(surface, f.id, rect);
                         surface.push_transform(&Transform::from_translate(x, y));
                         surface.draw_image(image.clone(), size);
                         surface.pop();
@@ -355,12 +378,55 @@ impl Painter<'_, '_> {
             self.paint(surface, c, f.rect.width);
         }
         if matches!(f.kind, FragmentKind::Box)
+            && !self.artifact
             && let Some(rect) = KRect::from_xywh(f.rect.x, f.rect.y, f.rect.width, f.rect.height)
         {
             self.tagger.mark_empty_cell(surface, f.id, rect);
         }
+        (self.artifact, self.collapsed) = saved;
         if opacity < 1.0 {
             surface.pop();
+        }
+    }
+
+    /// Starts marking content: tagged, or an artifact inside a repeated copy.
+    fn mark(&mut self, surface: &mut Surface, id: crate::boxes::BoxId, rect: KRect) {
+        if self.artifact {
+            Tagger::start_artifact(surface);
+        } else {
+            self.tagger.start(surface, id, rect);
+        }
+    }
+
+    /// Backgrounds (`borders` false) or borders of the rows and cells of a table with
+    /// collapsed borders.
+    fn paint_table_parts(&self, surface: &mut Surface, f: &Fragment, borders: bool) {
+        for c in &f.children {
+            let b = self.tree.get(c.id);
+            if !matches!(c.kind, FragmentKind::Box)
+                || !matches!(
+                    b.kind,
+                    BoxKind::TableRow | BoxKind::TableCell | BoxKind::TableRowGroup
+                )
+            {
+                continue;
+            }
+            if b.style.visibility == Visibility::Visible {
+                if borders {
+                    self.paint_borders(surface, c);
+                } else {
+                    let r = c.rect;
+                    fill_rect(
+                        surface,
+                        r.x,
+                        r.y,
+                        r.width,
+                        r.height,
+                        b.style.background_color,
+                    );
+                }
+            }
+            self.paint_table_parts(surface, c, borders);
         }
     }
 
@@ -479,7 +545,7 @@ impl Painter<'_, '_> {
             line.rect.height.max(0.01),
         );
         if let Some(area) = area {
-            self.tagger.start(surface, run.id, area);
+            self.mark(surface, run.id, area);
         }
         let skew = run.synthetic_skew.map(|deg| deg.to_radians().tan());
         if let Some(k) = skew {
