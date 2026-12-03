@@ -3,6 +3,8 @@
 //! Rule identifiers follow the clause and test numbers of ISO 14289-1 as used by the
 //! veraPDF PDF/UA-1 validation profile and test corpus (CC BY 4.0), so that every rule can
 //! be measured against the corpus files named after it. Rule logic and wording are our own.
+//! Rules the veraPDF profile does not have take test numbers from 101 on, within the clause
+//! they belong to (for example `ua1-7.2-101`).
 
 mod annotations;
 mod content;
@@ -47,6 +49,8 @@ pub struct RuleMeta {
     pub severity: Severity,
     /// What the rule requires, in our own words.
     pub summary: &'static str,
+    /// Matterhorn Protocol 1.1 failure conditions the rule tests (see [`crate::matterhorn`]).
+    pub matterhorn: &'static [&'static str],
 }
 
 /// Everything the rules read, computed once per document.
@@ -143,9 +147,13 @@ impl<'d> Context<'d> {
         None
     }
 
-    /// Whether the catalog declares a language.
+    /// Whether the catalog declares a language. An empty `Lang` means "unknown language"
+    /// (ISO 32000-1, 14.9.2.1), so it does not count.
     pub(crate) fn has_catalog_lang(&self) -> bool {
-        self.catalog.lang.is_some()
+        self.catalog
+            .lang
+            .as_deref()
+            .is_some_and(|l| !l.trim().is_empty())
     }
 
     /// The parsed XMP packet, if present and well-formed.
@@ -199,6 +207,7 @@ impl Rule {
             rule: self.meta.id,
             clause: self.meta.clause,
             summary: self.meta.summary,
+            matterhorn: self.meta.matterhorn,
             severity: self.meta.severity,
             outcome,
             checked: sink.checked,
@@ -218,6 +227,7 @@ macro_rules! rule {
                 kind: $crate::rules::RuleKind::Machine,
                 severity: a11y_pdf_model::Severity::Error,
                 summary: $summary,
+                matterhorn: $crate::matterhorn::for_rule(concat!("ua1-", $clause, "-", $test)),
             },
             check: $check,
         }

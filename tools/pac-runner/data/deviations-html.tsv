@@ -1,0 +1,12 @@
+# Known differences between PAC 2026 (26.1.2) and the checker on the HTML-engine corpus (tools/pac-runner/corpus).
+# Columns: check (as `compare` prints it: the PAC check path, "[group] name", or "*" for every
+# check of the file), file (a pattern where "*" matches any run of characters), side (pac-only, checker-only or
+# any), kind, reason.
+# Kinds:
+#   pac-misses       PAC passes a check the source document gets wrong; the checker fails it.
+#   pac-stricter     PAC fails something ISO 14289-1 does not require (reason says why).
+#   pac-parse-error  PAC stops reading part of the file, so its later checks are missing.
+#   interpretation   The texts or their readings disagree; the reason says which one the checker follows.
+Logical Structure > Alternative Descriptions > Alternative description for annotations	links.chrome.pdf	checker-only	pac-misses	Chrome writes link annotations without Contents; PAC does not report them (ISO 14289-1 7.18.5, Matterhorn 28-012), as with veraPDF 7.18.5-t02.
+Logical Structure > Structure Elements > Tables > Table regularity	tables.chrome.pdf	checker-only	pac-misses	Chrome drops the empty corner cell of the headers-and-IDs table, so its first row has 2 cells and the second 3. PAC does not report irregular tables, as with veraPDF 7.2-t4*.
+[group] structure nesting	lists.chrome.pdf	checker-only	pac-misses	Chrome puts the nested list (L) directly in LI instead of in LBody. PAC does not report LI kids other than Lbl and LBody (Matterhorn 09-005), as with veraPDF 7.2-t20.

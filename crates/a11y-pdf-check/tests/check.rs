@@ -37,12 +37,19 @@ fn tagged_fixture_results() {
     ] {
         assert_eq!(outcome(&report, pass), Outcome::Pass, "{pass}");
     }
-    // Untagged text, no metadata stream, Helvetica not embedded.
-    for fail in ["ua1-7.1-3", "ua1-7.1-8", "ua1-7.21.4.1-1"] {
+    // Untagged text, no metadata stream, Helvetica not embedded. Without metadata the file
+    // has neither the PDF/UA identifier (5-1) nor a dc:title (7.1-9).
+    for fail in [
+        "ua1-5-1",
+        "ua1-7.1-3",
+        "ua1-7.1-8",
+        "ua1-7.1-9",
+        "ua1-7.21.4.1-1",
+    ] {
         assert_eq!(outcome(&report, fail), Outcome::Fail, "{fail}");
     }
-    // No XMP and no Figure: nothing to check.
-    assert_eq!(outcome(&report, "ua1-5-1"), Outcome::NotApplicable);
+    // No pdfuaid:part to inspect and no Figure: nothing to check.
+    assert_eq!(outcome(&report, "ua1-5-2"), Outcome::NotApplicable);
     assert_eq!(outcome(&report, "ua1-7.3-1"), Outcome::NotApplicable);
     let untagged = report.result("ua1-7.1-3").unwrap();
     assert_eq!(untagged.findings[0].page, Some(0));
@@ -118,6 +125,191 @@ fn structure_rules() {
     assert_eq!(outcome(&report, "ua1-7.1-12"), Outcome::Fail);
     let table_kids = report.result("ua1-7.2-3").unwrap();
     assert_eq!(table_kids.findings[0].struct_path.as_deref(), Some("Table"));
+    assert_eq!(outcome(&report, "ua1-7.2-101"), Outcome::Pass);
+}
+
+#[test]
+fn nesting_rules_look_through_nonstruct() {
+    // L > LI > NonStruct > LBody and Table > NonStruct > TR > TD are valid nesting; an LI
+    // with only a NonStruct (Chrome wraps item text in one) holds no invalid kid either.
+    let report = document(
+        &XMP.replace("PART", "1"),
+        "6 0 R 11 0 R",
+        &[
+            "<< /Type /StructElem /S /L /P 5 0 R /K [7 0 R 10 0 R] >>",
+            "<< /Type /StructElem /S /LI /P 6 0 R /K [8 0 R] >>",
+            "<< /Type /StructElem /S /NonStruct /P 7 0 R /K [9 0 R] >>",
+            "<< /Type /StructElem /S /LBody /P 8 0 R >>",
+            "<< /Type /StructElem /S /LI /P 6 0 R /K [15 0 R] >>",
+            "<< /Type /StructElem /S /Table /P 5 0 R /K [12 0 R] >>",
+            "<< /Type /StructElem /S /NonStruct /P 11 0 R /K [13 0 R] >>",
+            "<< /Type /StructElem /S /TR /P 12 0 R /K [14 0 R] >>",
+            "<< /Type /StructElem /S /TD /P 13 0 R >>",
+            "<< /Type /StructElem /S /NonStruct /P 10 0 R >>",
+        ],
+    );
+    for rule in ["ua1-7.2-3", "ua1-7.2-4", "ua1-7.2-18", "ua1-7.2-20"] {
+        assert_eq!(outcome(&report, rule), Outcome::Pass, "{rule}");
+    }
+}
+
+#[test]
+fn grouping_elements_hold_no_content() {
+    // Chrome tags table borders as marked content directly in Table; a P may hold it.
+    let report = document(
+        &XMP.replace("PART", "1"),
+        "6 0 R 9 0 R",
+        &[
+            "<< /Type /StructElem /S /Table /P 5 0 R /Pg 3 0 R /K [0 7 0 R] >>",
+            "<< /Type /StructElem /S /TR /P 6 0 R /K [8 0 R] >>",
+            "<< /Type /StructElem /S /TD /P 7 0 R /Pg 3 0 R /K [1] >>",
+            "<< /Type /StructElem /S /P /P 5 0 R /Pg 3 0 R /K [2] >>",
+        ],
+    );
+    let r = report.result("ua1-7.2-101").unwrap();
+    assert_eq!(r.outcome, Outcome::Fail);
+    assert_eq!(r.findings.len(), 1);
+    assert!(
+        r.findings[0]
+            .message
+            .starts_with("Table contains 1 marked-content sequences directly"),
+        "{}",
+        r.findings[0].message
+    );
+}
+
+#[test]
+fn single_page_figures_have_a_bbox() {
+    // Checked: 6 (no BBox), 7 (BBox). Left out: 8 (ActualText), 9 (no content).
+    let report = document(
+        &XMP.replace("PART", "1"),
+        "6 0 R 7 0 R 8 0 R 9 0 R",
+        &[
+            "<< /Type /StructElem /S /Figure /P 5 0 R /Pg 3 0 R /Alt (a) /K [0] >>",
+            "<< /Type /StructElem /S /Figure /P 5 0 R /Pg 3 0 R /Alt (b) /K [1] /A << /O /Layout /BBox [0 0 10 10] >> >>",
+            "<< /Type /StructElem /S /Figure /P 5 0 R /Pg 3 0 R /ActualText (c) /K [2] >>",
+            "<< /Type /StructElem /S /Figure /P 5 0 R /Alt (d) >>",
+        ],
+    );
+    let r = report.result("ua1-7.3-101").unwrap();
+    assert_eq!(r.outcome, Outcome::Fail);
+    assert_eq!(r.checked, 2);
+    assert_eq!(r.findings.len(), 1);
+    assert!(
+        r.findings[0]
+            .message
+            .starts_with("Figure on a single page has no BBox"),
+        "{}",
+        r.findings[0].message
+    );
+}
+
+#[test]
+fn figure_alt_must_not_be_blank() {
+    let report = document(
+        &XMP.replace("PART", "1"),
+        "6 0 R 7 0 R",
+        &[
+            "<< /Type /StructElem /S /Figure /P 5 0 R /Alt ( ) >>",
+            "<< /Type /StructElem /S /Figure /P 5 0 R /Alt (A chart) >>",
+        ],
+    );
+    let r = report.result("ua1-7.3-1").unwrap();
+    assert_eq!(r.checked, 2);
+    assert_eq!(r.findings.len(), 1);
+    assert!(
+        r.findings[0].message.contains("blank Alt"),
+        "{}",
+        r.findings[0].message
+    );
+}
+
+#[test]
+fn content_under_an_unreferenced_mcid_is_untagged() {
+    let content = b"/P <</MCID 0>> BDC 0 0 10 10 re f EMC /P <</MCID 1>> BDC 20 20 10 10 re f EMC";
+    let referenced = |kids: &str| {
+        document_with(
+            "",
+            content,
+            "7 0 R",
+            &[&format!(
+                "<< /Type /StructElem /S /P /P 5 0 R /Pg 3 0 R /K [{kids}] >>"
+            )],
+            &[],
+        )
+    };
+    assert_eq!(outcome(&referenced("0 1"), "ua1-7.1-3"), Outcome::Pass);
+    let report = referenced("0");
+    let r = report.result("ua1-7.1-3").unwrap();
+    assert_eq!(r.outcome, Outcome::Fail);
+    assert!(
+        r.findings[0].message.contains(
+            "1 marked-content sequences have an MCID that no structure element references"
+        ),
+        "{}",
+        r.findings[0].message
+    );
+}
+
+/// One page with `content`, a structure tree whose root has kid 7, the parent tree `nums`
+/// for the page, and the structure elements `elements` (objects 7+).
+fn document_with_parent_tree(content: &[u8], nums: &str, elements: &[&str]) -> Report {
+    let mut b = PdfBuilder::new();
+    b.add("<< /Type /Catalog /Pages 2 0 R /StructTreeRoot 5 0 R /MarkInfo << /Marked true >> /Lang (en) >>");
+    b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    b.add(
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Contents 4 0 R /StructParents 0 >>",
+    );
+    b.add_stream("", content);
+    b.add("<< /Type /StructTreeRoot /K [7 0 R] /ParentTree 6 0 R >>");
+    b.add(format!("<< /Nums [0 [{nums}]] >>"));
+    for e in elements {
+        b.add(e);
+    }
+    b.trailer("/Root 1 0 R");
+    check(&Document::load(b.build(XrefStyle::Table)).unwrap())
+}
+
+#[test]
+fn an_mcid_claimed_through_the_parent_tree_is_tagged() {
+    // Element 8 is not a kid of the tree, but the parent tree gives it for MCID 1.
+    let report = document_with_parent_tree(
+        b"/P <</MCID 0>> BDC 0 0 10 10 re f EMC /P <</MCID 1>> BDC 20 20 10 10 re f EMC",
+        "7 0 R 8 0 R",
+        &[
+            "<< /Type /StructElem /S /P /P 5 0 R /Pg 3 0 R /K [0] >>",
+            "<< /Type /StructElem /S /P /P 7 0 R /Pg 3 0 R /K [1] >>",
+        ],
+    );
+    assert_eq!(outcome(&report, "ua1-7.1-3"), Outcome::Pass);
+}
+
+#[test]
+fn an_artifact_claimed_by_a_real_element_is_both() {
+    // MCID 0 is an Artifact sequence claimed by a Formula: it counts as nested both ways.
+    // MCID 1 is an Artifact sequence claimed by a PDF 2.0 Artifact element: a plain artifact.
+    let content =
+        b"/Artifact <</MCID 0>> BDC 0 0 10 10 re f EMC /Artifact <</MCID 1>> BDC 20 20 10 10 re f EMC";
+    let report = document_with_parent_tree(
+        content,
+        "7 0 R 8 0 R",
+        &[
+            "<< /Type /StructElem /S /Formula /P 5 0 R /Pg 3 0 R /Alt (x) /K [0 8 0 R] >>",
+            "<< /Type /StructElem /S /Artifact /P 7 0 R /Pg 3 0 R /K [1] >>",
+        ],
+    );
+    for (rule, text) in [
+        ("ua1-7.1-1", "1 artifact sequences"),
+        ("ua1-7.1-2", "1 tagged sequences"),
+    ] {
+        let r = report.result(rule).unwrap();
+        assert_eq!(r.findings.len(), 1, "{rule}");
+        assert!(
+            r.findings[0].message.starts_with(text),
+            "{}",
+            r.findings[0].message
+        );
+    }
 }
 
 /// A one-page document; `page_extra` goes into the page dictionary, `elements` are the
@@ -252,7 +444,8 @@ fn table_report(rows: &[&[&str]]) -> Report {
 }
 
 const TH_COL: &str = "<< /Type /StructElem /S /TH /P PARENT /A << /O /Table /Scope /Column >> >>";
-const TD: &str = "<< /Type /StructElem /S /TD /P PARENT >>";
+/// A data cell with content (an MCID), so that header rules apply to it.
+const TD: &str = "<< /Type /StructElem /S /TD /P PARENT /K 0 >>";
 
 #[test]
 fn table_rules() {
@@ -281,15 +474,52 @@ fn table_rules() {
     assert_eq!(outcome(&no_scope, "ua1-7.5-1"), Outcome::Fail);
     let unknown = table_report(&[
         &["<< /Type /StructElem /S /TH /P PARENT /ID (h1) >>"],
-        &["<< /Type /StructElem /S /TD /P PARENT /A << /O /Table /Headers [(nope)] >> >>"],
+        &["<< /Type /StructElem /S /TD /P PARENT /A << /O /Table /Headers [(nope)] >> /K 0 >>"],
     ]);
     assert_eq!(outcome(&unknown, "ua1-7.5-2"), Outcome::Fail);
     let by_id = table_report(&[
         &["<< /Type /StructElem /S /TH /P PARENT /ID (h1) >>"],
-        &["<< /Type /StructElem /S /TD /P PARENT /A << /O /Table /Headers [(h1)] >> >>"],
+        &["<< /Type /StructElem /S /TD /P PARENT /A << /O /Table /Headers [(h1)] >> /K 0 >>"],
     ]);
     assert_eq!(outcome(&by_id, "ua1-7.5-1"), Outcome::Pass);
     assert_eq!(outcome(&by_id, "ua1-7.5-2"), Outcome::Pass);
+    // An empty corner cell needs no header (veraPDF corpus 7.2-t15-pass-a, PAC agrees).
+    let corner = table_report(&[
+        &["<< /Type /StructElem /S /TD /P PARENT >>", TH_COL],
+        &[
+            "<< /Type /StructElem /S /TH /P PARENT /A << /O /Table /Scope /Row >> >>",
+            TD,
+        ],
+    ]);
+    assert_eq!(outcome(&corner, "ua1-7.5-1"), Outcome::Pass);
+}
+
+/// One page, one outline item, the given catalog `Lang` entry (or none).
+fn outline_report(lang: &str) -> Report {
+    let mut b = PdfBuilder::new();
+    b.add(format!(
+        "<< /Type /Catalog /Pages 2 0 R /Outlines 4 0 R {lang} >>"
+    ));
+    b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] >>");
+    b.add("<< /Type /Outlines /First 5 0 R /Last 5 0 R /Count 1 >>");
+    b.add("<< /Title (Chapter) /Parent 4 0 R /Dest [3 0 R /Fit] >>");
+    b.trailer("/Root 1 0 R");
+    check(&Document::load(b.build(XrefStyle::Table)).unwrap())
+}
+
+#[test]
+fn outline_language_needs_a_non_empty_catalog_lang() {
+    assert_eq!(
+        outcome(&outline_report("/Lang (en)"), "ua1-7.2-2"),
+        Outcome::Pass
+    );
+    assert_eq!(outcome(&outline_report(""), "ua1-7.2-2"), Outcome::Fail);
+    // An empty Lang means "unknown language" (ISO 32000-1, 14.9.2.1).
+    assert_eq!(
+        outcome(&outline_report("/Lang ()"), "ua1-7.2-2"),
+        Outcome::Fail
+    );
 }
 
 #[test]
@@ -323,5 +553,8 @@ fn formula_and_object_rules() {
 
 #[test]
 fn catalogue_covers_the_verapdf_profile() {
-    assert_eq!(catalogue().len(), 106);
+    // Test numbers from 101 on are rules the veraPDF profile does not have.
+    let verapdf = catalogue().iter().filter(|r| r.test < 101).count();
+    assert_eq!(verapdf, 106);
+    assert_eq!(catalogue().len(), 108);
 }

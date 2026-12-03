@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 
 use a11y_pdf_model::{
-    ElemId, RoleResolution, StructElem, StructKid, StructTree, structure::is_standard_type,
+    ElemId, ObjRef, RoleResolution, StructElem, StructKid, StructTree, structure::is_standard_type,
 };
 
 use super::{Context, Rule, Sink, rule};
@@ -86,6 +86,12 @@ pub(super) fn rules() -> Vec<Rule> {
             "A TOC Caption is its first kid.",
             toc_caption_position
         ),
+        rule!(
+            "7.2",
+            101,
+            "Table, TR, THead, TBody and TFoot contain no content directly.",
+            no_direct_content
+        ),
         rule!("7.2", 36, "THead contains only TR.", thead_kids),
         rule!("7.2", 37, "TBody contains only TR.", tbody_kids),
         rule!("7.2", 38, "TFoot contains only TR.", tfoot_kids),
@@ -106,6 +112,12 @@ pub(super) fn rules() -> Vec<Rule> {
             1,
             "Figure has alternate text (Alt) or replacement text (ActualText).",
             figure_alt
+        ),
+        rule!(
+            "7.3",
+            101,
+            "Figure on a single page has a bounding box (Layout BBox attribute).",
+            figure_bbox
         ),
         rule!(
             "7.7",
@@ -158,25 +170,44 @@ fn finding(tree: &StructTree, id: ElemId, message: String) -> Finding {
     f
 }
 
+/// NonStruct has no structural significance and its descendants are processed normally
+/// (ISO 32000-1 14.8.4.2), so the nesting rules look through it, as PAC does.
+const TRANSPARENT: &str = "NonStruct";
+
+/// Bound on nested NonStruct elements followed, against malformed (cyclic) trees.
+const MAX_TRANSPARENT_DEPTH: usize = 32;
+
 fn kid_types(tree: &StructTree, e: &StructElem) -> Vec<String> {
-    e.kids
-        .iter()
-        .filter_map(|k| match k {
-            StructKid::Elem(id) => {
-                let kid = tree.elem(*id);
-                Some(
+    fn collect(tree: &StructTree, e: &StructElem, depth: usize, out: &mut Vec<String>) {
+        for k in &e.kids {
+            let StructKid::Elem(id) = k else { continue };
+            let kid = tree.elem(*id);
+            if kid.standard_type.as_deref() == Some(TRANSPARENT) && depth < MAX_TRANSPARENT_DEPTH {
+                collect(tree, kid, depth + 1, out);
+            } else {
+                out.push(
                     kid.standard_type
                         .clone()
                         .unwrap_or_else(|| kid.raw_type.clone()),
-                )
+                );
             }
-            _ => None,
-        })
-        .collect()
+        }
+    }
+    let mut out = Vec::new();
+    collect(tree, e, 0, &mut out);
+    out
 }
 
 fn parent_type(tree: &StructTree, e: &StructElem) -> Option<String> {
-    e.parent.and_then(|p| tree.elem(p).standard_type.clone())
+    let mut parent = e.parent;
+    for _ in 0..MAX_TRANSPARENT_DEPTH {
+        let p = tree.elem(parent?);
+        match p.standard_type.as_deref() {
+            Some(TRANSPARENT) => parent = p.parent,
+            ty => return ty.map(str::to_owned),
+        }
+    }
+    None
 }
 
 fn of_type<'t>(
@@ -215,6 +246,46 @@ fn only_kids(c: &Context<'_>, s: &mut Sink, ty: &'static str, allowed: &[&str]) 
             .collect();
         s.check(bad.is_empty(), || {
             finding(tree, id, format!("{ty} contains {}", bad.join(", ")))
+        });
+    }
+}
+
+/// Table structure types whose children ISO 32000-1 Table 337 lists as structure elements
+/// only, so marked content or objects directly inside them belong to no cell. List and TOC
+/// elements are left out: content directly in LI is common, and PAC and the veraPDF corpus
+/// accept it.
+const NO_DIRECT_CONTENT: &[&str] = &["Table", "TR", "THead", "TBody", "TFoot"];
+
+fn no_direct_content(c: &Context<'_>, s: &mut Sink) {
+    let Some(tree) = &c.tree else { return };
+    for (id, e) in each(tree) {
+        let Some(ty) = e.standard_type.as_deref() else {
+            continue;
+        };
+        if !NO_DIRECT_CONTENT.contains(&ty) {
+            continue;
+        }
+        let (mut mcids, mut objects) = (0, 0);
+        for k in &e.kids {
+            match k {
+                StructKid::Elem(_) => {}
+                StructKid::Mcid { .. } => mcids += 1,
+                _ => objects += 1,
+            }
+        }
+        s.check(mcids + objects == 0, || {
+            let mut what = Vec::new();
+            if mcids > 0 {
+                what.push(format!("{mcids} marked-content sequences"));
+            }
+            if objects > 0 {
+                what.push(format!("{objects} objects"));
+            }
+            finding(
+                tree,
+                id,
+                format!("{ty} contains {} directly", what.join(" and ")),
+            )
         });
     }
 }
@@ -401,13 +472,60 @@ fn parent_entry(c: &Context<'_>, s: &mut Sink) {
 fn figure_alt(c: &Context<'_>, s: &mut Sink) {
     let Some(tree) = &c.tree else { return };
     for (id, e) in of_type(tree, "Figure") {
-        let ok = e.alt.as_deref().is_some_and(|a| !a.is_empty()) || e.actual_text.is_some();
+        // An Alt of only white space describes nothing; PAC rejects it too.
+        let ok = e.alt.as_deref().is_some_and(|a| !a.trim().is_empty()) || e.actual_text.is_some();
         s.check(ok, || {
-            finding(
-                tree,
-                id,
-                "Figure has neither Alt nor ActualText".to_string(),
-            )
+            let msg = if e.alt.is_some() {
+                "Figure has a blank Alt and no ActualText"
+            } else {
+                "Figure has neither Alt nor ActualText"
+            };
+            finding(tree, id, msg.to_string())
+        });
+    }
+}
+
+/// The pages an element's content is on, through its descendants.
+fn content_pages(tree: &StructTree, e: &StructElem) -> Vec<ObjRef> {
+    fn collect(tree: &StructTree, e: &StructElem, depth: usize, out: &mut Vec<ObjRef>) {
+        for k in &e.kids {
+            let page = match k {
+                StructKid::Elem(id) => {
+                    if depth < MAX_DEPTH {
+                        collect(tree, tree.elem(*id), depth + 1, out);
+                    }
+                    continue;
+                }
+                StructKid::Mcid { page, .. } | StructKid::Object { page, .. } => page.or(e.page),
+            };
+            if let Some(p) = page
+                && !out.contains(&p)
+            {
+                out.push(p);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    collect(tree, e, 0, &mut out);
+    out
+}
+
+/// Bound on the depth of descendants followed by [`content_pages`].
+const MAX_DEPTH: usize = 64;
+
+/// ISO 32000-1 (Table 344) requires BBox on illustrations and tables that lie on a
+/// single page.
+/// PAC checks it for Figure only, and so do we. Like PAC, figures with ActualText are left
+/// out: that text replaces their content (ISO 32000-1, 14.9.4), so assistive technology does
+/// not present them as illustrations.
+fn figure_bbox(c: &Context<'_>, s: &mut Sink) {
+    let Some(tree) = &c.tree else { return };
+    for (id, e) in of_type(tree, "Figure") {
+        if e.actual_text.is_some() || content_pages(tree, e).len() != 1 {
+            continue;
+        }
+        s.check(e.has_bbox, || {
+            finding(tree, id, "Figure on a single page has no BBox".to_string())
         });
     }
 }

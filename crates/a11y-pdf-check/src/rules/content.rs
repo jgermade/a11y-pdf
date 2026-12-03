@@ -1,6 +1,6 @@
 //! Content rules: tagged content, artifacts and form XObjects.
 
-use a11y_pdf_model::{ContentStats, ContentStream};
+use a11y_pdf_model::{ContentStats, ContentStream, PageContent, ParentTreeValue};
 
 use super::{Context, Rule, Sink, rule};
 use crate::report::Finding;
@@ -34,12 +34,29 @@ pub(super) fn rules() -> Vec<Rule> {
     ]
 }
 
+/// Artifact sequences of a page whose MCID an element other than an Artifact element claims:
+/// they are artifacts and real content at once, so each counts as nested in the other. PAC
+/// reports them under both checks. Unclaimed ones, or ones claimed by a PDF 2.0 Artifact
+/// structure element, are plain artifacts.
+fn claimed_artifacts(c: &Context<'_>, p: &PageContent) -> usize {
+    let Some(tree) = &c.tree else { return 0 };
+    p.artifacts_with_mcid
+        .iter()
+        .filter(|(stream, mcid)| {
+            c.mcid_elem(p.index, *stream, *mcid).is_some_and(|id| {
+                let e = tree.elem(id);
+                e.standard_type.as_deref().unwrap_or(&e.raw_type) != "Artifact"
+            })
+        })
+        .count()
+}
+
 fn artifact_in_tagged(c: &Context<'_>, s: &mut Sink) {
     for p in &c.content.pages {
-        s.check(p.artifact_inside_mcid == 0, || {
+        let n = p.artifact_inside_mcid + claimed_artifacts(c, p);
+        s.check(n == 0, || {
             Finding::new(format!(
-                "{} artifact sequences are opened inside tagged content",
-                p.artifact_inside_mcid
+                "{n} artifact sequences are opened inside tagged content or belong to a structure element"
             ))
             .page(p.index)
         });
@@ -48,10 +65,10 @@ fn artifact_in_tagged(c: &Context<'_>, s: &mut Sink) {
 
 fn tagged_in_artifact(c: &Context<'_>, s: &mut Sink) {
     for p in &c.content.pages {
-        s.check(p.mcid_inside_artifact == 0, || {
+        let n = p.mcid_inside_artifact + claimed_artifacts(c, p);
+        s.check(n == 0, || {
             Finding::new(format!(
-                "{} tagged sequences are opened inside artifacts",
-                p.mcid_inside_artifact
+                "{n} tagged sequences are opened inside artifacts or are themselves artifacts"
             ))
             .page(p.index)
         });
@@ -73,14 +90,39 @@ fn describe(stats: &ContentStats) -> String {
     parts.join(", ")
 }
 
+/// Content outside artifacts counts as tagged only if a structure element claims its MCID:
+/// a marked-content sequence that no element claims is not part of the logical structure
+/// (ISO 32000-1, 14.7.4.2), so assistive technology never reaches it. An element claims an
+/// MCID through its K entry or, for page content, through the parent tree (the page's
+/// StructParents entry), which is how PAC resolves it.
 fn untagged(c: &Context<'_>, s: &mut Sink) {
     for p in &c.content.pages {
-        s.check(p.untagged.is_empty(), || {
-            Finding::new(format!(
+        let mut stats = p.untagged.clone();
+        let mut unreferenced = 0;
+        for m in &p.marked {
+            if m.stats.is_empty()
+                || c.mcid_elem(p.index, m.stream, m.mcid).is_some()
+                || (m.stream == ContentStream::Page && in_parent_tree(c, p.index, m.mcid))
+            {
+                continue;
+            }
+            unreferenced += 1;
+            stats.glyphs += m.stats.glyphs;
+            stats.paths += m.stats.paths;
+            stats.images += m.stats.images;
+            stats.text.push_str(&m.stats.text);
+        }
+        s.check(stats.is_empty(), || {
+            let mut msg = format!(
                 "content outside tagged content and artifacts: {}",
-                describe(&p.untagged)
-            ))
-            .page(p.index)
+                describe(&stats)
+            );
+            if unreferenced > 0 {
+                msg.push_str(&format!(
+                    " ({unreferenced} marked-content sequences have an MCID that no structure element references)"
+                ));
+            }
+            Finding::new(msg).page(p.index)
         });
     }
 }
@@ -113,4 +155,19 @@ fn form_reuse(c: &Context<'_>, s: &mut Sink) {
             .object(Some(form))
         });
     }
+}
+
+/// Whether the parent tree gives an element for an MCID of a page's own content stream.
+fn in_parent_tree(c: &Context<'_>, page: usize, mcid: i64) -> bool {
+    let (Some(tree), Some(key)) = (&c.tree, c.pages.get(page).and_then(|p| p.struct_parents))
+    else {
+        return false;
+    };
+    let Ok(i) = usize::try_from(mcid) else {
+        return false;
+    };
+    matches!(
+        tree.parent_tree.get(&key),
+        Some(ParentTreeValue::Elems(v)) if v.get(i).copied().flatten().is_some()
+    )
 }

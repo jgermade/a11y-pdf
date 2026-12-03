@@ -289,6 +289,12 @@ fn header_association(c: &Context<'_>, s: &mut Sink) {
             if !unknown.is_empty() {
                 continue; // reported by 7.5-2
             }
+            // An empty data cell (typically the corner cell of a table with row and column
+            // headers) has no content to associate with a header. PAC and the veraPDF
+            // corpus (7.2-t15-pass-a) accept it.
+            if tree.elem(id).kids.is_empty() {
+                continue;
+            }
             s.check(connected, || {
                 finding(
                     tree,

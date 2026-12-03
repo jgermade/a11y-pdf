@@ -134,6 +134,8 @@ pub struct StructElem {
     pub print_field_role: Option<String>,
     /// Attributes with owner `Table` (from `/A` or attribute classes `/C`).
     pub table: TableAttributes,
+    /// Whether a `Layout` attribute gives a `BBox` of four numbers (ISO 32000-1, 14.8.5.4.3).
+    pub has_bbox: bool,
 }
 
 /// Table attributes of a structure element (ISO 32000-1, 14.8.5.7).
@@ -377,6 +379,7 @@ impl StructTree {
 struct Attrs {
     table: TableAttributes,
     print_field_role: Option<String>,
+    has_bbox: bool,
 }
 
 impl Attrs {
@@ -400,6 +403,12 @@ impl Attrs {
                         .collect();
                 }
             }
+            Some(b"Layout") => {
+                if let Some(b) = a.get::<Array<'_>>(b"BBox") {
+                    let nums = b.iter::<f64>().count();
+                    self.has_bbox = nums == 4 && b.raw_iter().count() == 4;
+                }
+            }
             Some(b"PrintField") => {
                 if let Some(r) = a.get::<Name<'_>>(b"Role") {
                     self.print_field_role = Some(r.as_str().to_string());
@@ -418,6 +427,7 @@ impl Attrs {
         if !t.headers.is_empty() {
             self.table.headers = t.headers.clone();
         }
+        self.has_bbox |= other.has_bbox;
         self.print_field_role = other
             .print_field_role
             .clone()
@@ -668,6 +678,7 @@ impl<'x> Reader<'_, 'x> {
             has_parent_entry: d.contains_key(b"P"),
             print_field_role: attrs.print_field_role,
             table: attrs.table,
+            has_bbox: attrs.has_bbox,
             ..Default::default()
         });
         if let Some(r) = obj {

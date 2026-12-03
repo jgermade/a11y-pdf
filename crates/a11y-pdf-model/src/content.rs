@@ -93,6 +93,10 @@ pub struct PageContent {
     pub mcid_inside_artifact: usize,
     /// Artifact sequences opened inside content with an MCID.
     pub artifact_inside_mcid: usize,
+    /// Artifact sequences that carry an MCID themselves, as (stream, MCID). PDF 2.0 uses
+    /// them for Artifact structure elements; whether one is also real content depends on
+    /// the element that claims the MCID.
+    pub artifacts_with_mcid: Vec<(ContentStream, i64)>,
     /// MCIDs used more than once in the same stream.
     pub duplicate_mcids: Vec<(ContentStream, i64)>,
     /// `Lang` values of marked-content property lists, as (tag, language).
@@ -625,6 +629,11 @@ impl<'a> Device<'a> for Classifier<'_> {
         let in_mcid = self.stack.iter().any(|o| o.mcid.is_some());
         if tag == "Artifact" && in_mcid {
             self.content.artifact_inside_mcid += 1;
+        }
+        if tag == "Artifact"
+            && let Some(m) = mcid
+        {
+            self.content.artifacts_with_mcid.push((stream, m));
         }
         if let Some(m) = mcid {
             if in_artifact {

@@ -1,0 +1,116 @@
+# PAC 2026 (26.1.2) checks in the "PDF/UA" section of "Results in detail" -> checker rules.
+# Columns: check path (below "PDF/UA", English UI, " > " between levels), rules ("-" when
+# no rule tests it yet). A PAC check fails when its node has failed > 0; the checker is
+# taken to fail it when any of its rules fails. Mapped by meaning, not by number.
+# Optional third column: comparison group. Checks of one group are compared as a unit,
+# because PAC and the checker sometimes report the same problem under different checks.
+Basic requirements > PDF Syntax (ISO 32000-1) > PDF syntax	-
+Basic requirements > PDF Syntax (ISO 32000-1) > Parents of structure elements	ua1-7.1-12
+Basic requirements > PDF Syntax (ISO 32000-1) > Logical structure syntax	ua1-7.1-11
+Basic requirements > PDF Syntax (ISO 32000-1) > Structural parent tree	ua1-7.20-2
+Basic requirements > Fonts > "Registry" entries in Type 0 fonts	ua1-7.21.3.1-1	Type 0 CIDSystemInfo
+Basic requirements > Fonts > "Ordering" entries in Type 0 fonts	ua1-7.21.3.1-1	Type 0 CIDSystemInfo
+Basic requirements > Fonts > "Supplement" entries in Type 0 fonts	ua1-7.21.3.1-1	Type 0 CIDSystemInfo
+Basic requirements > Fonts > "CID" to "GID" mapping of Type 2 CID fonts	ua1-7.21.3.2-1
+Basic requirements > Fonts > Predefined or embedded CMaps	ua1-7.21.3.3-1	CMaps
+Basic requirements > Fonts > "WMode" entry in CMap definition and CMap data	ua1-7.21.3.3-2	CMaps
+Basic requirements > Fonts > References inside CMaps to other CMaps	ua1-7.21.3.3-3	CMaps
+Basic requirements > Fonts > Font embedding	ua1-7.21.4.1-1,ua1-7.21.4.1-2,ua1-7.21.4.2-1,ua1-7.21.4.2-2,ua1-7.21.5-1
+Basic requirements > Fonts > Encoding entry in non-symbolic TrueType font	ua1-7.21.6-2	non-symbolic TrueType encoding
+Basic requirements > Fonts > Encoding of symbolic TrueType fonts	ua1-7.21.6-3
+Basic requirements > Fonts > Glyph names in non-symbolic TrueType font	ua1-7.21.6-2	non-symbolic TrueType encoding
+Basic requirements > Content > Tagged content and artifacts	ua1-7.1-3
+Basic requirements > Content > Artifacts inside tagged content	ua1-7.1-1
+Basic requirements > Content > Tagged content inside artifacts	ua1-7.1-2
+Basic requirements > Content > Mapping of characters to Unicode	ua1-7.21.7-1,ua1-7.21.7-2,ua1-7.21.8-1
+Basic requirements > Content > Referenced external objects	ua1-7.20-1
+Basic requirements > Content > Optional Content > Name entry in OCCDs (optional content configuration dictionaries)	ua1-7.10-1
+Basic requirements > Content > Optional Content > AS entry in OCCDs (optional content configuration dictionaries)	ua1-7.10-2
+Basic requirements > Embedded Files > "F" and "UF" entries in file specifications	ua1-7.11-1
+Basic requirements > Natural language > Correctness of language attribute	ua1-7.2-29,ua1-7.2-33
+Basic requirements > Natural language > Natural language of text objects	ua1-7.2-34
+Basic requirements > Natural language > Natural language of alternative text	ua1-7.2-22,ua1-7.2-31
+Basic requirements > Natural language > Natural language of actual text	ua1-7.2-21,ua1-7.2-30
+Basic requirements > Natural language > Natural language of expansion text	ua1-7.2-23,ua1-7.2-32
+Basic requirements > Natural language > Natural language of bookmarks (document outline)	ua1-7.2-2
+Basic requirements > Natural language > Natural language of "Contents" entries in annotations	ua1-7.2-24
+Basic requirements > Natural language > Natural language of alternate names of form fields	ua1-7.2-25
+Logical Structure > Structure Elements > Headings > Use of either "H" or "Hn" structure elements	ua1-7.4.4-2,ua1-7.4.4-3
+Logical Structure > Structure Elements > Headings > First heading level	ua1-7.4.2-1	heading levels
+Logical Structure > Structure Elements > Headings > Nesting of heading levels	ua1-7.4.2-1	heading levels
+Logical Structure > Structure Elements > Headings > "H" structure elements within a structure node	ua1-7.4.4-1
+Logical Structure > Structure Elements > Notes > IDs of "Note" structure elements	ua1-7.9-1
+Logical Structure > Structure Elements > Notes > Unique" ID" entries in Note structure elements	ua1-7.9-2
+Logical Structure > Structure Elements > Annotations > "TrapNet" annotations	ua1-7.18.2-1
+Logical Structure > Structure Elements > Annotations > Nesting of "Widget" annotations inside a "Form" structure elements	ua1-7.18.4-1
+Logical Structure > Structure Elements > Annotations > Nesting of "Link" annotations inside "Link" structure elements	ua1-7.18.5-1
+Logical Structure > Structure Elements > Annotations > Nesting of annotations in Annot structure elements	ua1-7.18.1-1
+Logical Structure > Structure Elements > Annotations > "PrinterMark" annotations	ua1-7.18.8-1
+Logical Structure > Structure Elements > Figures > Bounding boxes	ua1-7.3-101
+Logical Structure > Structure Elements > Tables > Table regularity	ua1-7.2-15,ua1-7.2-41,ua1-7.2-42,ua1-7.2-43
+Logical Structure > Structure Elements > Tables > Table header cell assignments	ua1-7.5-1,ua1-7.5-2
+Logical Structure > Structure tree > "Document" structure elements	-
+Logical Structure > Structure tree > "Part" structure elements	-
+Logical Structure > Structure tree > "Art" structure elements	-
+Logical Structure > Structure tree > "Sect" structure elements	-
+Logical Structure > Structure tree > "Div" structure elements	-
+Logical Structure > Structure tree > "BlockQuote" structure elements	-
+Logical Structure > Structure tree > "Caption" structure elements	ua1-7.2-16,ua1-7.2-28,ua1-7.2-39,ua1-7.2-40	structure nesting
+Logical Structure > Structure tree > "TOC" structure elements	ua1-7.2-27	structure nesting
+Logical Structure > Structure tree > "TOCI" structure elements	ua1-7.2-26	structure nesting
+Logical Structure > Structure tree > "Index" structure elements	-
+Logical Structure > Structure tree > "Private" structure elements	-
+Logical Structure > Structure tree > "H" structure elements	-
+Logical Structure > Structure tree > "H1" structure elements	-
+Logical Structure > Structure tree > "H2" structure elements	-
+Logical Structure > Structure tree > "H3" structure elements	-
+Logical Structure > Structure tree > "H4" structure elements	-
+Logical Structure > Structure tree > "H5" structure elements	-
+Logical Structure > Structure tree > "H6" structure elements	-
+Logical Structure > Structure tree > "P" structure elements	-	structure nesting
+Logical Structure > Structure tree > "L" structure elements	ua1-7.2-19	structure nesting
+Logical Structure > Structure tree > "LI" structure elements	ua1-7.2-17,ua1-7.2-20	structure nesting
+Logical Structure > Structure tree > "Lbl" structure elements	-	structure nesting
+Logical Structure > Structure tree > "LBody" structure elements	ua1-7.2-18	structure nesting
+Logical Structure > Structure tree > "Table" structure elements	ua1-7.2-3	structure nesting
+Logical Structure > Structure tree > "TR" structure elements	ua1-7.2-4,ua1-7.2-10	structure nesting
+Logical Structure > Structure tree > "TH" structure elements	ua1-7.2-8	structure nesting
+Logical Structure > Structure tree > "TD" structure elements	ua1-7.2-9	structure nesting
+Logical Structure > Structure tree > "THead" structure elements	ua1-7.2-5,ua1-7.2-11,ua1-7.2-14,ua1-7.2-36	structure nesting
+Logical Structure > Structure tree > "TBody" structure elements	ua1-7.2-6,ua1-7.2-37	structure nesting
+Logical Structure > Structure tree > "TFoot" structure elements	ua1-7.2-7,ua1-7.2-12,ua1-7.2-13,ua1-7.2-38	structure nesting
+Logical Structure > Structure tree > "Span" structure elements	-	structure nesting
+Logical Structure > Structure tree > "Quote" structure elements	-
+Logical Structure > Structure tree > "Note" structure elements	-
+Logical Structure > Structure tree > "Reference" structure elements	-
+Logical Structure > Structure tree > "BibEntry" structure elements	-
+Logical Structure > Structure tree > "Code" structure elements	-
+Logical Structure > Structure tree > "Link" structure elements	-
+Logical Structure > Structure tree > "Annot" structure elements	-
+Logical Structure > Structure tree > "Ruby" structure elements	-
+Logical Structure > Structure tree > "RB" structure elements	-
+Logical Structure > Structure tree > "RT" structure elements	-
+Logical Structure > Structure tree > "RP" structure elements	-
+Logical Structure > Structure tree > "Warichu" structure elements	-
+Logical Structure > Structure tree > "WP" structure elements	-
+Logical Structure > Structure tree > "WT" structure elements	-
+Logical Structure > Structure tree > "Figure" structure elements	-
+Logical Structure > Structure tree > "Formula" structure elements	-
+Logical Structure > Structure tree > "Form" structure elements	ua1-7.18.4-2
+Logical Structure > Structure tree > Content is present in admissible locations	ua1-7.2-101	structure nesting
+Logical Structure > Role mapping > Role mapping for standard structure types	ua1-7.1-7	role mapping
+Logical Structure > Role mapping > Role mapping of non-standard structure types	ua1-7.1-5	role mapping
+Logical Structure > Role mapping > Circular role mapping	ua1-7.1-6	role mapping
+Logical Structure > Alternative Descriptions > Alternative text for "Figure" structure elements	ua1-7.3-1
+Logical Structure > Alternative Descriptions > Alternative text for "Formula" structure elements	ua1-7.7-1
+Logical Structure > Alternative Descriptions > Alternate names for form fields	ua1-7.18.1-3
+Logical Structure > Alternative Descriptions > Alternative description for annotations	ua1-7.18.1-2,ua1-7.18.5-2
+Metadata and Settings > Metadata > XMP Metadata	ua1-7.1-8
+Metadata and Settings > Metadata > PDF/UA identifier	ua1-5-1,ua1-5-2,ua1-5-3,ua1-5-4,ua1-5-5
+Metadata and Settings > Metadata > Title in XMP metadata	ua1-7.1-9
+Metadata and Settings > Document settings > Display of document title in window title	ua1-7.1-10
+Metadata and Settings > Document settings > Tag suspects	ua1-7.1-4
+Metadata and Settings > Document settings > Mark for tagged documents	ua1-6.2-1
+Metadata and Settings > Document settings > Dynamic XFA form	ua1-7.15-1
+Metadata and Settings > Document settings > Security settings and document access by assistive technologies	ua1-7.16-1
+Metadata and Settings > Document settings > Tab order for pages with annotations	ua1-7.18.3-1
