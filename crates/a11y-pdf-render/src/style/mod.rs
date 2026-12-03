@@ -72,6 +72,20 @@ impl StyledDocument {
     pub fn pseudo_style(&self, id: NodeId, pseudo: PseudoElement) -> Option<&ComputedStyle> {
         self.pseudo.get(&(id, pseudo)).map(|s| &**s)
     }
+
+    /// The computed style of an element, shared.
+    pub fn style_arc(&self, id: NodeId) -> Option<Arc<ComputedStyle>> {
+        self.styles.get(id.0)?.clone()
+    }
+
+    /// The computed style of a pseudo-element, shared.
+    pub fn pseudo_style_arc(
+        &self,
+        id: NodeId,
+        pseudo: PseudoElement,
+    ) -> Option<Arc<ComputedStyle>> {
+        self.pseudo.get(&(id, pseudo)).cloned()
+    }
 }
 
 /// One selector of a rule, flattened for matching.
@@ -707,6 +721,21 @@ fn presentational_hints(e: &crate::dom::Element) -> Vec<Declaration> {
         if matches!(t.as_str(), "disc" | "circle" | "square" | "none") {
             push("list-style-type", t);
         }
+    }
+    // List numbering. `reversed` is handled by the box tree, which counts the items.
+    if local == "ol"
+        && e.attr("reversed").is_none()
+        && let Some(start) = e.attr("start").and_then(|s| s.trim().parse::<i32>().ok())
+    {
+        push(
+            "counter-reset",
+            format!("list-item {}", start.saturating_sub(1)),
+        );
+    }
+    if local == "li"
+        && let Some(v) = e.attr("value").and_then(|s| s.trim().parse::<i32>().ok())
+    {
+        push("counter-set", format!("list-item {v}"));
     }
     out
 }
