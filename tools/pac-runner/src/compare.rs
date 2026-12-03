@@ -35,6 +35,7 @@ pub struct MappedCheck {
 /// The rows `check --checks-only` expands: the "PDF/UA" section and every node above a
 /// mapped check, as full paths. The checks themselves stay collapsed, so the findings
 /// below them are not read.
+#[cfg_attr(not(windows), allow(dead_code))] // used by the Windows driver
 pub fn expansion_paths(mapping: &[MappedCheck]) -> HashSet<Vec<String>> {
     let mut paths = HashSet::new();
     for check in mapping {

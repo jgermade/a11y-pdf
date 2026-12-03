@@ -120,6 +120,7 @@ fn run_compare(
 }
 
 /// Collects PDF files from files and directories, sorted for a stable order.
+#[cfg_attr(not(windows), allow(dead_code))] // used by the Windows driver
 fn collect_pdfs(inputs: &[PathBuf]) -> std::io::Result<Vec<PathBuf>> {
     fn visit(path: &std::path::Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
         if path.is_dir() {

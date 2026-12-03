@@ -8,9 +8,11 @@
 use serde::{Deserialize, Serialize};
 
 /// Format version of [`PacResult`] files.
+#[cfg_attr(not(windows), allow(dead_code))] // used by the Windows driver
 pub const FORMAT_VERSION: u32 = 1;
 
 /// One row of PAC's result tree, as read from the user interface.
+#[cfg_attr(not(windows), allow(dead_code))] // used by the Windows driver
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RawRow {
     /// Nesting depth, 0 for the top-level sections ("PDF/UA", "WCAG", "Quality").
@@ -52,6 +54,7 @@ pub struct PacResult {
 /// Splits a row value into its name and its three counts.
 ///
 /// The name may itself contain `;`, so the counts are taken from the end.
+#[cfg_attr(not(windows), allow(dead_code))] // used by the Windows driver
 pub fn parse_value(value: &str) -> Result<(String, u32, u32, u32), String> {
     let mut parts = value.rsplitn(4, ';');
     let failed = parts.next();
@@ -69,6 +72,7 @@ pub fn parse_value(value: &str) -> Result<(String, u32, u32, u32), String> {
     }
 }
 
+#[cfg_attr(not(windows), allow(dead_code))] // used by the Windows driver
 fn count(text: &str, value: &str) -> Result<u32, String> {
     let text = text.trim();
     if text == "-" || text.is_empty() {
@@ -85,6 +89,7 @@ fn count(text: &str, value: &str) -> Result<u32, String> {
 }
 
 /// Turns rows in display order into nodes with their full paths.
+#[cfg_attr(not(windows), allow(dead_code))] // used by the Windows driver
 pub fn build_nodes(rows: &[RawRow]) -> Result<Vec<PacNode>, String> {
     let mut stack: Vec<String> = Vec::new();
     let mut nodes = Vec::with_capacity(rows.len());
@@ -114,6 +119,7 @@ pub fn build_nodes(rows: &[RawRow]) -> Result<Vec<PacNode>, String> {
 ///
 /// The indentation step depends on the display scaling, so depths are the rank of each
 /// distinct x value instead of a fixed number of pixels.
+#[cfg_attr(not(windows), allow(dead_code))] // used by the Windows driver
 pub fn depths_from_x(xs: &[i32]) -> Vec<usize> {
     let mut distinct: Vec<i32> = xs.to_vec();
     distinct.sort_unstable();
