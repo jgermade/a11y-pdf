@@ -6,11 +6,12 @@
 //! paragraphs break between lines honoring `orphans` and `widows`, margins next to a
 //! break are truncated, and `break-before`/`break-after`/`break-inside` are applied.
 //!
-//! Not yet laid out natively: floats and absolutely positioned boxes (placed in normal
-//! flow so their content is kept), tables, flex and grid containers (laid out as
-//! blocks).
+//! Tables are laid out by the table algorithm ([`table`]). Not yet laid out natively:
+//! floats and absolutely positioned boxes (placed in normal flow so their content is
+//! kept), flex and grid containers (laid out as blocks).
 
 mod page;
+mod table;
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -78,6 +79,9 @@ pub struct Fragment {
     pub continues_before: bool,
     /// Whether the box continues on the next page.
     pub continues_after: bool,
+    /// Whether this is a repeated copy (a table header or footer on another page): it
+    /// is painted as an artifact, since the original carries the content.
+    pub repeated: bool,
 }
 
 impl Fragment {
@@ -129,6 +133,7 @@ pub fn layout_document(
         text,
         options,
         page_rules: &doc.page_rules,
+        forced_width: HashMap::new(),
     };
     let geometry = page_geometry(&doc.page_rules, 0, false);
     let mut flow = Flow::new(geometry, true);
@@ -275,6 +280,7 @@ impl Flow {
                 children,
                 continues_before: open.continues_before,
                 continues_after: true,
+                repeated: false,
             });
             open.consumed += (y - start).max(0.0);
         }
@@ -435,6 +441,8 @@ struct Engine<'a> {
     text: &'a mut TextContext,
     options: &'a LayoutOptions<'a>,
     page_rules: &'a [PageRule],
+    /// Border-box widths imposed on boxes (table cells get their column widths).
+    forced_width: HashMap<BoxId, f32>,
 }
 
 impl Engine<'_> {
@@ -445,6 +453,15 @@ impl Engine<'_> {
         let border = border_widths(&s);
         let padding = paddings(&s, cb_width);
         let extra = border.left + border.right + padding.left + padding.right;
+        if let Some(&w) = self.forced_width.get(&id) {
+            return Horizontal {
+                margin_left: 0.0,
+                margin_right: 0.0,
+                border,
+                padding,
+                content: (w - extra).max(0.0),
+            };
+        }
         let to_content = |w: f32| match s.box_sizing {
             BoxSizing::ContentBox => w,
             BoxSizing::BorderBox => (w - extra).max(0.0),
@@ -535,6 +552,9 @@ impl Engine<'_> {
     /// Min-content and max-content widths of a box's content box.
     fn intrinsic_content(&mut self, id: BoxId) -> (f32, f32) {
         let b = self.tree.get(id);
+        if b.kind == BoxKind::Table {
+            return self.table_intrinsic(id);
+        }
         if matches!(b.kind, BoxKind::Replaced(_)) {
             let w = self.replaced_size(id, 0.0).0;
             return (w, w);
@@ -645,6 +665,7 @@ impl Engine<'_> {
                             children: Vec::new(),
                             continues_before: false,
                             continues_after: false,
+                            repeated: false,
                         });
                     // Place the border box below the top margin.
                     fragment.translate(0.0, margin_top - fragment.rect.y);
@@ -690,6 +711,10 @@ impl Engine<'_> {
         bfc_root: bool,
         next: Option<BoxId>,
     ) {
+        if self.tree.get(id).kind == BoxKind::Table {
+            self.layout_table(flow, id, cb_x, cb_width, next);
+            return;
+        }
         let b = self.tree.get(id);
         let s = b.style.clone();
         // Atomic inlines, floats and positioned boxes shrink to fit.
@@ -746,6 +771,7 @@ impl Engine<'_> {
                 children: Vec::new(),
                 continues_before: false,
                 continues_after: false,
+                repeated: false,
             });
             flow.margin
                 .add(lpa(&s.margin_bottom, cb_width).unwrap_or(0.0));
@@ -860,6 +886,7 @@ impl Engine<'_> {
             children: open.children,
             continues_before: open.continues_before,
             continues_after: false,
+            repeated: false,
         });
         flow.margin
             .add(lpa(&s.margin_bottom, cb_width).unwrap_or(0.0));
@@ -1012,6 +1039,7 @@ impl Engine<'_> {
                     children,
                     continues_before: false,
                     continues_after: false,
+                    repeated: false,
                 });
                 flow.placed = true;
             }
@@ -1083,6 +1111,7 @@ impl Engine<'_> {
             children: Vec::new(),
             continues_before: false,
             continues_after: false,
+            repeated: false,
         })
     }
 }

@@ -291,6 +291,9 @@ fn line_height(style: &ComputedStyle) -> LineHeight {
     }
 }
 
+/// How far content may exceed the available width (in px) and still fit on a line.
+const LINE_FIT_TOLERANCE: f32 = 0.01;
+
 fn vertical_align(style: &ComputedStyle) -> VerticalAlign {
     match style.vertical_align {
         properties::VerticalAlign::Keyword(k) => match k {
@@ -368,7 +371,9 @@ pub fn layout_paragraph(
         TextAlign::Justify => Alignment::Start,
     };
     layout.set_alignment(alignment, AlignmentOptions::default());
-    layout.break_all_lines(Some(width));
+    // Widths computed from intrinsic sizes can land a rounding error below the
+    // content width; that must not wrap the last word.
+    layout.break_all_lines(Some(width + LINE_FIT_TOLERANCE));
     let content_widths = layout.calculate_content_widths();
 
     let mut paragraph = Paragraph {
@@ -430,7 +435,8 @@ fn build(
     let mut builder = layout.ranged_builder(&mut fonts.cx, &collected.text, 1.0, false);
 
     // Defaults from the block container (for the strut and empty ranges).
-    for property in text_properties(&block_box.style, &fallback) {
+    // `vertical-align` applies to inline boxes, not to the block container.
+    for property in text_properties(&block_box.style, &fallback, false) {
         builder.push_default(property);
     }
     builder.push_default(StyleProperty::Brush(Brush(block.0)));
@@ -445,7 +451,15 @@ fn build(
     for span in &collected.spans {
         let b = tree.get(span.id);
         let range = span.range.clone();
-        for property in text_properties(&b.style, &fallback) {
+        // Text boxes carry their parent's style: its `vertical-align` only counts when
+        // the parent is an inline box.
+        let aligned = match b.kind {
+            BoxKind::Text(_) => b
+                .parent
+                .is_some_and(|p| tree.get(p).kind == BoxKind::Inline),
+            _ => true,
+        };
+        for property in text_properties(&b.style, &fallback, aligned) {
             builder.push(property, range.clone());
         }
         builder.push(StyleProperty::Brush(Brush(span.id.0)), range.clone());
@@ -479,6 +493,7 @@ fn build(
 fn text_properties(
     style: &ComputedStyle,
     fallback: &[String],
+    vertical_align_applies: bool,
 ) -> Vec<StyleProperty<'static, Brush>> {
     vec![
         StyleProperty::FontFamily(font_stack(style, fallback)),
@@ -488,7 +503,11 @@ fn text_properties(
         StyleProperty::LineHeight(line_height(style)),
         StyleProperty::LetterSpacing(style.letter_spacing),
         StyleProperty::WordSpacing(style.word_spacing),
-        StyleProperty::VerticalAlign(vertical_align(style)),
+        StyleProperty::VerticalAlign(if vertical_align_applies {
+            vertical_align(style)
+        } else {
+            VerticalAlign::BASELINE
+        }),
         StyleProperty::OverflowWrap(match style.overflow_wrap {
             properties::OverflowWrap::Normal => OverflowWrap::Normal,
             properties::OverflowWrap::Anywhere => OverflowWrap::Anywhere,
