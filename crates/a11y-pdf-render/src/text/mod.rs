@@ -1,0 +1,523 @@
+//! Text: fonts, shaping and line breaking of inline formatting contexts.
+//!
+//! [`FontDb`] holds the fonts (bundled and `@font-face`). [`layout_paragraph`] takes a
+//! block container of the box tree whose children are inline-level, shapes its text
+//! with `parley` (HarfRust) and breaks it into lines at a width. Atomic inlines
+//! (inline blocks, images) take part as boxes whose size the caller measures.
+
+mod fonts;
+
+use std::ops::Range;
+
+use parley::fontique::Blob;
+use parley::{
+    Alignment, AlignmentOptions, FontFamily, FontFamilyName, FontStyle, FontWeight, GenericFamily,
+    IndentOptions, InlineBox, Language, Layout, LayoutContext, LineHeight, OverflowWrap,
+    PositionedLayoutItem, StyleProperty, TextWrapMode, VerticalAlign, WhiteSpaceCollapse,
+};
+
+pub use fonts::{FontDb, FontFaceDiagnostics, FontLoadFn};
+
+use crate::boxes::{BoxId, BoxKind, BoxTree};
+use crate::dom::{Document, NodeData, NodeId};
+use crate::style::properties::{self, ComputedStyle, TextAlign};
+
+/// The object replacement character that stands for an atomic inline in the text.
+const OBJECT: char = '\u{fffc}';
+
+/// The size of an atomic inline, in pixels, as measured by block layout.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct AtomicSize {
+    /// Width of the margin box.
+    pub width: f32,
+    /// Height of the margin box.
+    pub height: f32,
+    /// Distance from the top of the margin box to its baseline; `None` for the bottom
+    /// edge (replaced elements).
+    pub baseline: Option<f32>,
+}
+
+/// A laid-out inline formatting context.
+#[derive(Debug, Clone, Default)]
+pub struct Paragraph {
+    /// The text that was shaped: text boxes, `\n` for line breaks and U+FFFC for atomic
+    /// inlines.
+    pub text: String,
+    /// The lines, top to bottom.
+    pub lines: Vec<Line>,
+    /// Total height of the lines.
+    pub height: f32,
+    /// Widest line, without trailing white space.
+    pub width: f32,
+    /// Narrowest width the content fits in without overflowing (the longest word).
+    pub min_content_width: f32,
+    /// Width of the content without any soft wrap.
+    pub max_content_width: f32,
+    /// Glyphs no font had (shaped as `.notdef`), with the characters they stand for.
+    pub missing_glyphs: Vec<char>,
+}
+
+/// One line box.
+#[derive(Debug, Clone, Default)]
+pub struct Line {
+    /// Top of the line box, from the top of the paragraph.
+    pub top: f32,
+    /// Height of the line box.
+    pub height: f32,
+    /// Baseline, from the top of the paragraph.
+    pub baseline: f32,
+    /// Horizontal offset of the content (alignment and indent).
+    pub offset: f32,
+    /// Advance of the content.
+    pub width: f32,
+    /// Range of [`Paragraph::text`] on this line.
+    pub text_range: Range<usize>,
+    /// Glyph runs and atomic inlines, in visual order.
+    pub items: Vec<LineItem>,
+}
+
+/// Something placed on a line.
+#[derive(Debug, Clone)]
+pub enum LineItem {
+    /// Glyphs of one font and style.
+    Glyphs(GlyphRun),
+    /// An atomic inline.
+    Atomic {
+        /// The box.
+        id: BoxId,
+        /// Left edge, from the paragraph's left edge.
+        x: f32,
+        /// Top edge, from the paragraph's top edge.
+        y: f32,
+        /// Width.
+        width: f32,
+        /// Height.
+        height: f32,
+    },
+}
+
+/// A run of glyphs in one font, size and style.
+#[derive(Debug, Clone)]
+pub struct GlyphRun {
+    /// The text box (or marker) the text comes from.
+    pub id: BoxId,
+    /// The font file data.
+    pub font: Blob<u8>,
+    /// Index of the font in a collection file.
+    pub font_index: u32,
+    /// Font size in pixels.
+    pub font_size: f32,
+    /// Whether bold must be synthesized (the font is lighter than asked for).
+    pub synthetic_bold: bool,
+    /// Skew angle in degrees when italic must be synthesized.
+    pub synthetic_skew: Option<f32>,
+    /// Baseline, from the top of the paragraph.
+    pub baseline: f32,
+    /// The glyphs, positioned from the paragraph's left edge and the baseline.
+    pub glyphs: Vec<Glyph>,
+    /// Range of [`Paragraph::text`] the run covers.
+    pub text_range: Range<usize>,
+    /// Whether the run is right to left.
+    pub rtl: bool,
+}
+
+/// A positioned glyph.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Glyph {
+    /// Glyph id in the font; 0 is `.notdef`.
+    pub id: u32,
+    /// Left edge, from the paragraph's left edge.
+    pub x: f32,
+    /// Offset from the baseline (positive is down).
+    pub y: f32,
+    /// Advance width.
+    pub advance: f32,
+}
+
+/// The parley brush: the box a range of text belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+struct Brush(usize);
+
+/// Reusable state for laying out paragraphs.
+pub struct TextContext {
+    /// The fonts.
+    pub fonts: FontDb,
+    layout: LayoutContext<Brush>,
+}
+
+impl std::fmt::Debug for TextContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TextContext")
+            .field("fonts", &self.fonts)
+            .finish_non_exhaustive()
+    }
+}
+
+impl TextContext {
+    /// A context over a font database.
+    pub fn new(fonts: FontDb) -> Self {
+        Self {
+            fonts,
+            layout: LayoutContext::new(),
+        }
+    }
+}
+
+/// A styled range of the paragraph text.
+struct Span {
+    range: Range<usize>,
+    id: BoxId,
+    decoration: properties::TextDecorationLine,
+}
+
+struct Collected {
+    text: String,
+    spans: Vec<Span>,
+    atomics: Vec<(usize, BoxId)>,
+}
+
+/// Collects the inline content of a block container.
+fn collect(tree: &BoxTree, block: BoxId) -> Collected {
+    let mut out = Collected {
+        text: String::new(),
+        spans: Vec::new(),
+        atomics: Vec::new(),
+    };
+    let decoration = properties::TextDecorationLine::default();
+    for &child in &tree.get(block).children {
+        collect_box(tree, child, decoration, &mut out);
+    }
+    out
+}
+
+fn collect_box(
+    tree: &BoxTree,
+    id: BoxId,
+    inherited: properties::TextDecorationLine,
+    out: &mut Collected,
+) {
+    let b = tree.get(id);
+    if b.is_out_of_flow() {
+        // Floats and positioned boxes are placed by block layout.
+        return;
+    }
+    let start = out.text.len();
+    match &b.kind {
+        BoxKind::Text(text) => {
+            out.text.push_str(text);
+            out.spans.push(Span {
+                range: start..out.text.len(),
+                id,
+                decoration: inherited,
+            });
+        }
+        BoxKind::LineBreak => {
+            out.text.push('\n');
+            out.spans.push(Span {
+                range: start..out.text.len(),
+                id,
+                decoration: inherited,
+            });
+        }
+        // An outside marker is placed next to the first line by block layout.
+        BoxKind::Marker { outside: true } => {}
+        BoxKind::Inline | BoxKind::Marker { outside: false } => {
+            // Decorations propagate to the text of descendants.
+            let own = b.style.text_decoration_line;
+            let decoration = properties::TextDecorationLine {
+                underline: inherited.underline || own.underline,
+                overline: inherited.overline || own.overline,
+                line_through: inherited.line_through || own.line_through,
+            };
+            for &child in &b.children {
+                collect_box(tree, child, decoration, out);
+            }
+        }
+        _ => {
+            out.text.push(OBJECT);
+            out.atomics.push((start, id));
+            out.spans.push(Span {
+                range: start..out.text.len(),
+                id,
+                decoration: inherited,
+            });
+        }
+    }
+}
+
+/// The font stack of a style: its families, then every bundled family as fallback.
+fn font_stack(style: &ComputedStyle, fallback: &[String]) -> FontFamily<'static> {
+    let mut stack: Vec<FontFamilyName<'static>> = style
+        .font_family
+        .iter()
+        .map(|name| match GenericFamily::parse(name) {
+            // Generic families are stored lowercased; quoted names keep their case.
+            Some(g) if !name.bytes().any(|b| b.is_ascii_uppercase()) => FontFamilyName::Generic(g),
+            _ => FontFamilyName::Named(name.clone().into()),
+        })
+        .collect();
+    stack.extend(
+        fallback
+            .iter()
+            .map(|f| FontFamilyName::Named(f.clone().into())),
+    );
+    FontFamily::List(stack.into())
+}
+
+fn font_style(style: &ComputedStyle) -> FontStyle {
+    match style.font_style {
+        properties::FontStyle::Normal => FontStyle::Normal,
+        properties::FontStyle::Italic => FontStyle::Italic,
+        properties::FontStyle::Oblique => FontStyle::Oblique(None),
+    }
+}
+
+fn line_height(style: &ComputedStyle) -> LineHeight {
+    match style.line_height {
+        properties::LineHeight::Normal => LineHeight::MetricsRelative(1.0),
+        properties::LineHeight::Number(n) => LineHeight::FontSizeRelative(n),
+        properties::LineHeight::Length(l) => LineHeight::Absolute(l),
+    }
+}
+
+fn vertical_align(style: &ComputedStyle) -> VerticalAlign {
+    match style.vertical_align {
+        properties::VerticalAlign::Keyword(k) => match k {
+            "sub" => VerticalAlign::SUB,
+            "super" => VerticalAlign::SUPER,
+            "text-top" => VerticalAlign::TEXT_TOP,
+            "text-bottom" => VerticalAlign::TEXT_BOTTOM,
+            "middle" => VerticalAlign::MIDDLE,
+            "top" => VerticalAlign::TOP,
+            "bottom" => VerticalAlign::BOTTOM,
+            _ => VerticalAlign::BASELINE,
+        },
+        properties::VerticalAlign::Length(lp) => VerticalAlign::new(
+            parley::AlignmentBaseline::Baseline,
+            parley::BaselineShift::Length(lp.resolve(style.line_height_px())),
+        ),
+    }
+}
+
+/// The language of a node: the nearest `lang` (or `xml:lang`) attribute.
+fn language(doc: &Document, node: Option<NodeId>) -> Option<Language> {
+    let mut cur = node;
+    while let Some(id) = cur {
+        let n = doc.node(id);
+        if let NodeData::Element(e) = &n.data
+            && let Some(lang) = e.attr("lang").or_else(|| {
+                e.attrs
+                    .iter()
+                    .find(|a| {
+                        &*a.name.local == "lang"
+                            && &*a.name.ns == "http://www.w3.org/XML/1998/namespace"
+                    })
+                    .map(|a| &*a.value)
+            })
+        {
+            return Language::parse(lang).ok();
+        }
+        cur = n.parent;
+    }
+    None
+}
+
+/// Lays out the inline content of `block` (a block container whose children are
+/// inline-level) at `width` pixels. `measure` gives the size of each atomic inline.
+pub fn layout_paragraph(
+    cx: &mut TextContext,
+    doc: &Document,
+    tree: &BoxTree,
+    block: BoxId,
+    width: f32,
+    measure: &mut dyn FnMut(BoxId) -> AtomicSize,
+) -> Paragraph {
+    let collected = collect(tree, block);
+    let block_style = &tree.get(block).style;
+    let mut layout = build(cx, doc, tree, block, &collected, measure);
+
+    let wraps = block_style.white_space.wraps();
+    layout.set_text_indent(
+        block_style.text_indent.resolve(width),
+        IndentOptions::default(),
+    );
+    let alignment = match block_style.text_align {
+        TextAlign::Start | TextAlign::MatchParent => Alignment::Start,
+        TextAlign::End => Alignment::End,
+        TextAlign::Left => Alignment::Left,
+        TextAlign::Right => Alignment::Right,
+        TextAlign::Center => Alignment::Center,
+        TextAlign::Justify if wraps => Alignment::Justify,
+        TextAlign::Justify => Alignment::Start,
+    };
+    layout.set_alignment(alignment, AlignmentOptions::default());
+    layout.break_all_lines(Some(width));
+    let content_widths = layout.calculate_content_widths();
+
+    let mut paragraph = Paragraph {
+        lines: Vec::with_capacity(layout.len()),
+        height: layout.height(),
+        width: layout.width(),
+        min_content_width: content_widths.min,
+        max_content_width: content_widths.max,
+        ..Paragraph::default()
+    };
+    for line in layout.lines() {
+        let m = line.metrics();
+        let mut out = Line {
+            top: m.block_min_coord,
+            height: m.block_max_coord - m.block_min_coord,
+            baseline: m.baseline,
+            offset: m.offset,
+            width: m.advance - m.hanging_advance,
+            text_range: line.text_range(),
+            items: Vec::new(),
+        };
+        for item in line.items() {
+            match item {
+                PositionedLayoutItem::GlyphRun(run) => {
+                    let glyph_run = glyph_run(&run, &collected.text, &mut paragraph.missing_glyphs);
+                    out.items.push(LineItem::Glyphs(glyph_run));
+                }
+                PositionedLayoutItem::InlineBox(b) => out.items.push(LineItem::Atomic {
+                    id: BoxId(b.id as usize),
+                    x: b.x,
+                    y: b.y,
+                    width: b.width,
+                    height: b.height,
+                }),
+            }
+        }
+        paragraph.lines.push(out);
+    }
+    paragraph.text = collected.text;
+    paragraph
+}
+
+fn build(
+    cx: &mut TextContext,
+    doc: &Document,
+    tree: &BoxTree,
+    block: BoxId,
+    collected: &Collected,
+    measure: &mut dyn FnMut(BoxId) -> AtomicSize,
+) -> Layout<Brush> {
+    let fallback = cx.fonts.fallback_families().to_vec();
+    let block_box = tree.get(block);
+    let TextContext { fonts, layout } = cx;
+    let mut builder = layout.ranged_builder(&mut fonts.cx, &collected.text, 1.0, false);
+
+    // Defaults from the block container (for the strut and empty ranges).
+    for property in text_properties(&block_box.style, &fallback) {
+        builder.push_default(property);
+    }
+    builder.push_default(StyleProperty::Brush(Brush(block.0)));
+    // The text was already collapsed by the box tree.
+    builder.push_default(StyleProperty::WhiteSpaceCollapse(
+        WhiteSpaceCollapse::Preserve,
+    ));
+    if let Some(lang) = language(doc, block_box.node) {
+        builder.push_default(StyleProperty::Locale(Some(lang)));
+    }
+
+    for span in &collected.spans {
+        let b = tree.get(span.id);
+        let range = span.range.clone();
+        for property in text_properties(&b.style, &fallback) {
+            builder.push(property, range.clone());
+        }
+        builder.push(StyleProperty::Brush(Brush(span.id.0)), range.clone());
+        builder.push(
+            StyleProperty::Underline(span.decoration.underline),
+            range.clone(),
+        );
+        builder.push(
+            StyleProperty::Strikethrough(span.decoration.line_through),
+            range.clone(),
+        );
+        if let Some(lang) = language(doc, b.node) {
+            builder.push(StyleProperty::Locale(Some(lang)), range.clone());
+        }
+    }
+    for &(index, id) in &collected.atomics {
+        let size = measure(id);
+        builder.push_inline_box(InlineBox {
+            id: id.0 as u64,
+            index,
+            width: size.width,
+            height: size.height,
+            baseline: size.baseline,
+            vertical_align: vertical_align(&tree.get(id).style),
+        });
+    }
+    builder.build(&collected.text)
+}
+
+/// The parley properties of a computed style.
+fn text_properties(
+    style: &ComputedStyle,
+    fallback: &[String],
+) -> Vec<StyleProperty<'static, Brush>> {
+    vec![
+        StyleProperty::FontFamily(font_stack(style, fallback)),
+        StyleProperty::FontSize(style.font_size),
+        StyleProperty::FontWeight(FontWeight::new(f32::from(style.font_weight))),
+        StyleProperty::FontStyle(font_style(style)),
+        StyleProperty::LineHeight(line_height(style)),
+        StyleProperty::LetterSpacing(style.letter_spacing),
+        StyleProperty::WordSpacing(style.word_spacing),
+        StyleProperty::VerticalAlign(vertical_align(style)),
+        StyleProperty::OverflowWrap(match style.overflow_wrap {
+            properties::OverflowWrap::Normal => OverflowWrap::Normal,
+            properties::OverflowWrap::Anywhere => OverflowWrap::Anywhere,
+            properties::OverflowWrap::BreakWord => OverflowWrap::BreakWord,
+        }),
+        StyleProperty::TextWrapMode(if style.white_space.wraps() {
+            TextWrapMode::Wrap
+        } else {
+            TextWrapMode::NoWrap
+        }),
+    ]
+}
+
+fn glyph_run(run: &parley::GlyphRun<'_, Brush>, text: &str, missing: &mut Vec<char>) -> GlyphRun {
+    let r = run.run();
+    let font = r.font();
+    let synthesis = r.synthesis();
+    let text_range = r.text_range();
+    let glyphs: Vec<Glyph> = run
+        .positioned_glyphs()
+        .map(|g| Glyph {
+            id: g.id,
+            x: g.x,
+            y: g.y - run.baseline(),
+            advance: g.advance,
+        })
+        .collect();
+    if glyphs.iter().any(|g| g.id == 0) {
+        // Report the characters of clusters shaped as `.notdef`.
+        for cluster in r.clusters() {
+            if cluster.glyphs().any(|g| g.id == 0) {
+                let range = cluster.text_range();
+                missing.extend(
+                    text.get(range)
+                        .unwrap_or_default()
+                        .chars()
+                        .filter(|c| !c.is_whitespace() && !c.is_control() && *c != OBJECT),
+                );
+            }
+        }
+    }
+    GlyphRun {
+        id: BoxId(run.style().brush.0),
+        font: font.data.clone(),
+        font_index: font.index,
+        font_size: r.font_size(),
+        synthetic_bold: synthesis.embolden(),
+        synthetic_skew: synthesis.skew(),
+        baseline: run.baseline(),
+        glyphs,
+        text_range,
+        rtl: r.is_rtl(),
+    }
+}

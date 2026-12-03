@@ -5,7 +5,7 @@ members = ["crates/*", "tools/*"]
 [workspace.package]
 version = "0.0.0"
 edition = "2024"
-rust-version = "1.92"
+rust-version = "1.96"
 repository = "https://github.com/jgermade/a11y-pdf"
 license = "MIT"
 # Not published to crates.io before the first release.

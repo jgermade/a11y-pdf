@@ -30,3 +30,18 @@ failure conditions (`crates/a11y-pdf-check/src/matterhorn.rs`) is our own.
 (`glyphlist.txt` from https://github.com/adobe-type-tools/agl-aglfn), Copyright 2002-2019
 Adobe, used under the BSD 3-Clause license. The full license notice is kept at the top of
 that file.
+
+## Bundled fonts
+
+The `a11y-pdf-fonts` crate embeds fonts in the renderer, chosen with Cargo features:
+
+- `noto` (default): Noto Serif, Noto Sans and Noto Sans Mono, Copyright 2022 The Noto
+  Project Authors (https://github.com/notofonts/latin-greek-cyrillic), licensed under the
+  SIL Open Font License 1.1 (`crates/a11y-pdf-fonts/fonts/noto/OFL.txt`).
+- `dejavu` (optional): DejaVu Serif, DejaVu Sans and DejaVu Sans Mono 2.37
+  (https://github.com/dejavu-fonts/dejavu-fonts). Bitstream Vera fonts © Bitstream, Arev
+  glyphs © Tavmjong Bah; DejaVu changes are in the public domain. The license is kept in
+  `crates/a11y-pdf-fonts/fonts/dejavu/LICENSE`.
+
+The font files are unmodified. PDFs made by the renderer embed subsets of them, which both
+licenses allow.
