@@ -1,0 +1,125 @@
+/* User-agent style sheet for print, after the HTML Standard's rendering section
+   (https://html.spec.whatwg.org/multipage/rendering.html). Interactive and screen-only
+   rules are left out. */
+
+@namespace url(http://www.w3.org/1999/xhtml);
+
+/* Hidden elements */
+area, base, basefont, datalist, head, link, meta, noembed, noframes, param, rp,
+script, style, template, title, dialog:not([open]) { display: none; }
+[hidden]:not([hidden="until-found"]) { display: none; }
+embed[hidden] { display: inline; height: 0; width: 0; }
+input[type="hidden" i] { display: none !important; }
+
+/* Flow content */
+html, body { display: block; }
+address, blockquote, center, dialog, div, figure, figcaption, footer, form, header,
+hr, legend, listing, main, p, plaintext, pre, search, xmp { display: block; }
+blockquote, figure, listing, p, plaintext, pre, xmp { margin-block: 1em; }
+blockquote, figure { margin-inline: 40px; }
+address { font-style: italic; }
+center { text-align: center; }
+listing, plaintext, pre, xmp { font-family: monospace; white-space: pre; }
+body { margin: 8px; }
+
+/* Phrasing content */
+cite, dfn, em, i, var { font-style: italic; }
+b, strong { font-weight: bolder; }
+code, kbd, samp, tt { font-family: monospace; }
+big { font-size: larger; }
+small { font-size: smaller; }
+sub { vertical-align: sub; font-size: smaller; }
+sup { vertical-align: super; font-size: smaller; }
+sub, sup { line-height: normal; }
+ruby { display: ruby; }
+rt { display: ruby-text; }
+u, ins { text-decoration: underline; }
+s, strike, del { text-decoration: line-through; }
+mark { background-color: yellow; color: black; }
+abbr[title], acronym[title] { text-decoration: dotted underline; }
+q::before { content: open-quote; }
+q::after { content: close-quote; }
+nobr { white-space: nowrap; }
+:link { color: #0000ee; text-decoration: underline; }
+bdi, output { unicode-bidi: isolate; }
+bdo { unicode-bidi: isolate-override; }
+[dir] { unicode-bidi: isolate; }
+[dir=ltr i] { direction: ltr; }
+[dir=rtl i] { direction: rtl; }
+address, blockquote, center, div, figure, figcaption, footer, form, header, hr,
+legend, listing, main, p, plaintext, pre, search, summary, xmp, article, aside, h1,
+h2, h3, h4, h5, h6, hgroup, nav, section, table, caption, colgroup, col, thead,
+tbody, tfoot, tr, td, th, dir, dd, dl, dt, menu, ol, ul, li, bdi, output { unicode-bidi: isolate; }
+
+/* Sections and headings */
+article, aside, h1, h2, h3, h4, h5, h6, hgroup, nav, section { display: block; }
+h1 { margin-block: 0.67em; font-size: 2em; }
+h2 { margin-block: 0.83em; font-size: 1.5em; }
+h3 { margin-block: 1em; font-size: 1.17em; }
+h4 { margin-block: 1.33em; font-size: 1em; }
+h5 { margin-block: 1.67em; font-size: 0.83em; }
+h6 { margin-block: 2.33em; font-size: 0.67em; }
+h1, h2, h3, h4, h5, h6 { font-weight: bold; break-after: avoid; }
+hgroup > p { margin-block: 0; }
+
+/* Lists */
+dir, dd, dl, dt, menu, ol, ul { display: block; }
+li { display: list-item; text-align: match-parent; }
+dir, dl, menu, ol, ul { margin-block: 1em; }
+:is(dir, dl, menu, ol, ul) :is(dir, dl, menu, ol, ul) { margin-block: 0; }
+dd { margin-inline-start: 40px; }
+dir, menu, ol, ul { padding-inline-start: 40px; }
+ol, ul, menu { counter-reset: list-item; }
+ol { list-style-type: decimal; }
+dir, menu, ul { list-style-type: disc; }
+:is(dir, menu, ol, ul) :is(dir, menu, ul) { list-style-type: circle; }
+:is(dir, menu, ol, ul) :is(dir, menu, ol, ul) :is(dir, menu, ul) { list-style-type: square; }
+ol[type="1"], li[type="1"] { list-style-type: decimal; }
+ol[type=a s], li[type=a s] { list-style-type: lower-alpha; }
+ol[type=A s], li[type=A s] { list-style-type: upper-alpha; }
+ol[type=i s], li[type=i s] { list-style-type: lower-roman; }
+ol[type=I s], li[type=I s] { list-style-type: upper-roman; }
+ul[type=none i], li[type=none i] { list-style-type: none; }
+ul[type=disc i], li[type=disc i] { list-style-type: disc; }
+ul[type=circle i], li[type=circle i] { list-style-type: circle; }
+ul[type=square i], li[type=square i] { list-style-type: square; }
+
+/* Tables */
+table { display: table; box-sizing: border-box; border-spacing: 2px;
+        border-collapse: separate; text-indent: initial; }
+caption { display: table-caption; text-align: center; }
+colgroup, colgroup[hidden] { display: table-column-group; }
+col, col[hidden] { display: table-column; }
+thead { display: table-header-group; }
+tbody { display: table-row-group; }
+tfoot { display: table-footer-group; }
+tr { display: table-row; }
+td, th { display: table-cell; padding: 1px; }
+th { font-weight: bold; text-align: -webkit-match-parent; }
+thead, tbody, tfoot, table > tr { vertical-align: middle; }
+tr, td, th { vertical-align: inherit; }
+td, th { text-align: inherit; }
+th { text-align: center; }
+table, td, th { border-color: gray; }
+thead, tbody, tfoot, tr { border-color: inherit; }
+table:not([rules]):not([frame]), table[frame=void i], table[rules] { border-style: hidden; }
+
+/* Embedded content and forms */
+iframe { border: 2px inset; }
+video { object-fit: contain; }
+img, svg, video, canvas, audio, iframe, embed, object { display: inline; }
+input, select, button, textarea { display: inline-block; }
+fieldset { display: block; margin-inline: 2px; border: groove 2px gray;
+           padding-block: 0.35em 0.625em; padding-inline: 0.75em; }
+legend { padding-inline: 2px; }
+details, summary { display: block; }
+details > summary:first-of-type { display: list-item; counter-increment: list-item 0;
+                                  list-style: disclosure-closed inside; }
+details[open] > summary:first-of-type { list-style-type: disclosure-open; }
+
+/* Rules */
+hr { color: gray; border-style: inset; border-width: 1px; margin-block: 0.5em;
+     margin-inline: auto; overflow: hidden; }
+
+/* The marker of list items */
+::marker { unicode-bidi: isolate; font-variant-numeric: tabular-nums; white-space: pre; }

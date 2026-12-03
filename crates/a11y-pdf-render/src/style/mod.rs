@@ -1,0 +1,812 @@
+//! The style system: collects style sheets, runs the cascade and computes values.
+
+pub mod properties;
+pub mod shorthands;
+pub mod values;
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+
+use selectors::context::SelectorCaches;
+use selectors::parser::Selector;
+
+use crate::css::selector::{ElementRef, Impl, PseudoElement};
+use crate::css::{Declaration, MediaContext, Origin, PageRule, Stylesheet, parse_declaration_list};
+use crate::dom::{Document, NodeId};
+pub use properties::ComputedStyle;
+use properties::{BorderStyle, ComputeContext, Content, Display, Float, Position};
+use values::{LengthContext, substitute_vars};
+
+/// The user-agent style sheet for print.
+pub const USER_AGENT_CSS: &str = include_str!("ua.css");
+
+/// Loads a style sheet by URL; `None` if it cannot be loaded.
+pub type LoadFn = dyn Fn(&str) -> Option<String>;
+
+/// Inputs to styling besides the document.
+#[derive(Default)]
+pub struct StyleOptions<'a> {
+    /// The medium (page area size) media queries are evaluated against.
+    pub media: MediaContext,
+    /// Extra author style sheets, applied after the document's own.
+    pub stylesheets: Vec<String>,
+    /// Loads a linked or imported style sheet by URL (as written in the document).
+    pub load: Option<&'a LoadFn>,
+}
+
+/// What styling could not apply, for coverage reports.
+#[derive(Debug, Clone, Default)]
+pub struct StyleDiagnostics {
+    /// Author properties the engine does not support, with their number of uses.
+    pub unsupported_properties: BTreeMap<String, usize>,
+    /// Author declarations whose value is invalid or not supported (`name: value`).
+    pub invalid_declarations: BTreeMap<String, usize>,
+    /// Author rules the parser dropped.
+    pub dropped_rules: Vec<String>,
+    /// Linked or imported style sheets that could not be loaded.
+    pub unloaded_stylesheets: Vec<String>,
+}
+
+/// A document with computed styles.
+pub struct StyledDocument {
+    /// The document.
+    pub document: Document,
+    styles: Vec<Option<Arc<ComputedStyle>>>,
+    pseudo: HashMap<(NodeId, PseudoElement), Arc<ComputedStyle>>,
+    /// `@page` rules of the author style sheets, in cascade order.
+    pub page_rules: Vec<PageRule>,
+    /// `@font-face` rules of the author style sheets.
+    pub font_faces: Vec<Vec<Declaration>>,
+    /// What could not be applied.
+    pub diagnostics: StyleDiagnostics,
+}
+
+impl StyledDocument {
+    /// The computed style of an element.
+    pub fn style(&self, id: NodeId) -> Option<&ComputedStyle> {
+        self.styles.get(id.0)?.as_deref()
+    }
+
+    /// The computed style of an element's pseudo-element, if any rule created one.
+    /// `::before` and `::after` are only present when their `content` generates boxes.
+    pub fn pseudo_style(&self, id: NodeId, pseudo: PseudoElement) -> Option<&ComputedStyle> {
+        self.pseudo.get(&(id, pseudo)).map(|s| &**s)
+    }
+}
+
+/// One selector of a rule, flattened for matching.
+struct IndexedRule<'s> {
+    selector: &'s Selector<Impl>,
+    specificity: u32,
+    origin: Origin,
+    order: usize,
+    declarations: &'s [Declaration],
+}
+
+/// Cascade priority of a declaration: origin and importance, then specificity, then
+/// order of appearance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Priority {
+    rank: u8,
+    specificity: u32,
+    order: usize,
+}
+
+fn rank(origin: Origin, important: bool) -> u8 {
+    match (origin, important) {
+        (Origin::UserAgent, false) => 0,
+        (Origin::Author, false) => 1,
+        (Origin::Author, true) => 2,
+        (Origin::UserAgent, true) => 3,
+    }
+}
+
+/// Collects the document's style sheets and computes the style of every element.
+pub fn style_document(document: Document, options: &StyleOptions) -> StyledDocument {
+    let mut diagnostics = StyleDiagnostics::default();
+    let ua = Stylesheet::parse(USER_AGENT_CSS, &options.media);
+    let author = collect_author_sheets(&document, options, &mut diagnostics);
+
+    let mut rules = Vec::new();
+    let mut order = 0;
+    for (origin, sheet) in
+        std::iter::once((Origin::UserAgent, &ua)).chain(author.iter().map(|s| (Origin::Author, s)))
+    {
+        for rule in &sheet.rules {
+            for selector in rule.selectors.slice() {
+                rules.push(IndexedRule {
+                    selector,
+                    specificity: selector.specificity(),
+                    origin,
+                    order,
+                    declarations: &rule.declarations,
+                });
+                order += 1;
+            }
+        }
+    }
+    for sheet in &author {
+        diagnostics
+            .dropped_rules
+            .extend(sheet.errors.iter().cloned());
+    }
+
+    let index = RuleIndex::new(&rules);
+    let mut styler = Styler {
+        doc: &document,
+        rules: &rules,
+        index: &index,
+        media: options.media,
+        caches: SelectorCaches::default(),
+        styles: vec![None; document.len()],
+        customs: vec![None; document.len()],
+        pseudo: HashMap::new(),
+        root_font_size: 16.0,
+        diagnostics: &mut diagnostics,
+    };
+    styler.run();
+    let Styler { styles, pseudo, .. } = styler;
+
+    let page_rules = author
+        .iter()
+        .flat_map(|s| s.page_rules.iter().cloned())
+        .collect();
+    let font_faces = author
+        .iter()
+        .flat_map(|s| s.font_faces.iter().cloned())
+        .collect();
+    StyledDocument {
+        document,
+        styles,
+        pseudo,
+        page_rules,
+        font_faces,
+        diagnostics,
+    }
+}
+
+/// The document's style sheets in order: `<style>` elements and stylesheet links, then
+/// the extra sheets of the options. `@import` rules are loaded before their sheet.
+fn collect_author_sheets(
+    doc: &Document,
+    options: &StyleOptions,
+    diagnostics: &mut StyleDiagnostics,
+) -> Vec<Stylesheet> {
+    let mut sheets = Vec::new();
+    for id in doc.descendants(Document::ROOT) {
+        let Some(e) = doc.element(id) else { continue };
+        let media_ok = |e: &crate::dom::Element| {
+            options
+                .media
+                .matches_query_list(e.attr("media").unwrap_or(""))
+        };
+        if e.is_html("style") {
+            let css_type = e.attr("type").unwrap_or("text/css").trim();
+            if (css_type.is_empty() || css_type.eq_ignore_ascii_case("text/css")) && media_ok(e) {
+                let sheet = Stylesheet::parse(&doc.text_content(id), &options.media);
+                push_with_imports(sheet, options, diagnostics, &mut sheets, 0);
+            }
+        } else if e.is_html("link")
+            && e.attr("rel").is_some_and(|r| {
+                r.split_ascii_whitespace()
+                    .any(|w| w.eq_ignore_ascii_case("stylesheet"))
+                    && !r
+                        .split_ascii_whitespace()
+                        .any(|w| w.eq_ignore_ascii_case("alternate"))
+            })
+            && media_ok(e)
+            && let Some(href) = e.attr("href")
+        {
+            match options.load.and_then(|load| load(href)) {
+                Some(css) => {
+                    let sheet = Stylesheet::parse(&css, &options.media);
+                    push_with_imports(sheet, options, diagnostics, &mut sheets, 0);
+                }
+                None => diagnostics.unloaded_stylesheets.push(href.to_owned()),
+            }
+        }
+    }
+    for css in &options.stylesheets {
+        let sheet = Stylesheet::parse(css, &options.media);
+        push_with_imports(sheet, options, diagnostics, &mut sheets, 0);
+    }
+    sheets
+}
+
+fn push_with_imports(
+    sheet: Stylesheet,
+    options: &StyleOptions,
+    diagnostics: &mut StyleDiagnostics,
+    out: &mut Vec<Stylesheet>,
+    depth: usize,
+) {
+    for url in &sheet.imports {
+        match options.load.and_then(|load| load(url)) {
+            Some(css) if depth < 8 => {
+                let imported = Stylesheet::parse(&css, &options.media);
+                push_with_imports(imported, options, diagnostics, out, depth + 1);
+            }
+            _ => diagnostics.unloaded_stylesheets.push(url.clone()),
+        }
+    }
+    out.push(sheet);
+}
+
+struct Styler<'a, 's> {
+    doc: &'a Document,
+    rules: &'a [IndexedRule<'s>],
+    index: &'a RuleIndex,
+    media: MediaContext,
+    caches: SelectorCaches,
+    styles: Vec<Option<Arc<ComputedStyle>>>,
+    customs: Vec<Option<Arc<HashMap<String, String>>>>,
+    pseudo: HashMap<(NodeId, PseudoElement), Arc<ComputedStyle>>,
+    root_font_size: f32,
+    diagnostics: &'a mut StyleDiagnostics,
+}
+
+/// A declaration that applies to an element, with its priority.
+struct Matched<'d> {
+    priority: Priority,
+    origin: Origin,
+    declaration: &'d Declaration,
+}
+
+impl Styler<'_, '_> {
+    fn run(&mut self) {
+        let ids: Vec<NodeId> = self
+            .doc
+            .descendants(Document::ROOT)
+            .filter(|&id| self.doc.element(id).is_some())
+            .collect();
+        for id in ids {
+            self.style_element(id);
+        }
+    }
+
+    fn style_element(&mut self, id: NodeId) {
+        let doc = self.doc;
+        let element = ElementRef { doc, id };
+        let parent = doc.node(id).parent.filter(|&p| doc.element(p).is_some());
+        let is_root = parent.is_none() && doc.node(id).parent == Some(Document::ROOT);
+
+        let mut normal: Vec<Matched> = Vec::new();
+        let mut pseudo: HashMap<PseudoElement, Vec<Matched>> = HashMap::new();
+        for i in self.index.candidates(doc.element(id).expect("element")) {
+            let rule = &self.rules[i];
+            if !element.matches(rule.selector, &mut self.caches) {
+                continue;
+            }
+            let target = match rule.selector.pseudo_element() {
+                None => &mut normal,
+                Some(pe) => pseudo.entry(*pe).or_default(),
+            };
+            for d in rule.declarations {
+                target.push(Matched {
+                    priority: Priority {
+                        rank: rank(rule.origin, d.important),
+                        specificity: rule.specificity,
+                        order: rule.order,
+                    },
+                    origin: rule.origin,
+                    declaration: d,
+                });
+            }
+        }
+
+        let e = doc.element(id).expect("element");
+        let hints = presentational_hints(e);
+        for d in &hints {
+            normal.push(Matched {
+                priority: Priority {
+                    rank: rank(Origin::Author, false),
+                    specificity: 0,
+                    order: 0,
+                },
+                origin: Origin::Author,
+                declaration: d,
+            });
+        }
+        let inline = e
+            .attr("style")
+            .map(parse_declaration_list)
+            .unwrap_or_default();
+        for d in &inline {
+            normal.push(Matched {
+                priority: Priority {
+                    rank: rank(Origin::Author, d.important),
+                    specificity: u32::MAX,
+                    order: usize::MAX,
+                },
+                origin: Origin::Author,
+                declaration: d,
+            });
+        }
+
+        let parent_style = parent.and_then(|p| self.styles[p.0].clone());
+        let parent_custom = parent.and_then(|p| self.customs[p.0].clone());
+        let (style, custom) = self.compute(
+            parent_style.as_deref(),
+            parent_custom.as_deref(),
+            normal,
+            is_root,
+        );
+        if is_root {
+            self.root_font_size = style.font_size;
+        }
+        let style = Arc::new(style);
+
+        for pe in PseudoElement::ALL {
+            let decls = pseudo.remove(&pe).unwrap_or_default();
+            let wanted = match pe {
+                PseudoElement::Marker => style.display == Display::ListItem,
+                _ => !decls.is_empty(),
+            };
+            if !wanted {
+                continue;
+            }
+            let (ps, _) = self.compute(Some(&style), Some(&custom), decls, false);
+            let generates = match pe {
+                PseudoElement::Marker => true,
+                _ => matches!(ps.content, Content::Items(..)) && ps.display != Display::None,
+            };
+            if generates {
+                self.pseudo.insert((id, pe), Arc::new(ps));
+            }
+        }
+
+        self.styles[id.0] = Some(style);
+        self.customs[id.0] = Some(Arc::new(custom));
+    }
+
+    /// Runs the cascade for one element (or pseudo-element) and computes its values.
+    fn compute(
+        &mut self,
+        parent: Option<&ComputedStyle>,
+        parent_custom: Option<&HashMap<String, String>>,
+        mut matched: Vec<Matched>,
+        is_root: bool,
+    ) -> (ComputedStyle, HashMap<String, String>) {
+        matched.sort_by_key(|m| m.priority);
+        let initial = ComputedStyle::initial();
+        let inherited_from = parent.unwrap_or(&initial);
+
+        // Custom properties: own declarations override inherited values, then var()
+        // references are resolved against the combined raw values.
+        let mut custom: HashMap<String, String> = parent_custom.cloned().unwrap_or_default();
+        let mut own: Vec<String> = Vec::new();
+        for m in &matched {
+            let d = m.declaration;
+            if d.name.starts_with("--") {
+                match d.value.trim().to_ascii_lowercase().as_str() {
+                    "initial" => {
+                        custom.remove(&d.name);
+                    }
+                    "inherit" | "unset" | "revert" | "revert-layer" => {
+                        match parent_custom.and_then(|p| p.get(&d.name)) {
+                            Some(v) => custom.insert(d.name.clone(), v.clone()),
+                            None => custom.remove(&d.name),
+                        };
+                    }
+                    _ => {
+                        custom.insert(d.name.clone(), d.value.clone());
+                        own.push(d.name.clone());
+                    }
+                }
+            }
+        }
+        let raw = custom.clone();
+        for name in own {
+            match raw.get(&name).and_then(|v| substitute_vars(v, &raw)) {
+                Some(v) => custom.insert(name, v),
+                None => custom.remove(&name),
+            };
+        }
+
+        // Longhand candidates in increasing priority. A value that fails to parse is
+        // skipped, so a lower-priority declaration applies, as if the invalid one had
+        // been dropped at parse time; a value with an unresolvable var() is `unset`.
+        let mut candidates: HashMap<String, Vec<(String, Origin)>> = HashMap::new();
+        for m in &matched {
+            let d = m.declaration;
+            if d.name.starts_with("--") {
+                continue;
+            }
+            let value = if d.value.to_ascii_lowercase().contains("var(") {
+                substitute_vars(&d.value, &custom).unwrap_or_else(|| "unset".to_owned())
+            } else {
+                d.value.clone()
+            };
+            match shorthands::expand(&d.name, &value) {
+                None => {
+                    if m.origin == Origin::Author && !d.name.starts_with('-') {
+                        *self
+                            .diagnostics
+                            .unsupported_properties
+                            .entry(d.name.clone())
+                            .or_default() += 1;
+                    }
+                }
+                Some(longhands) if longhands.is_empty() => {
+                    if m.origin == Origin::Author {
+                        self.invalid(&d.name, &value);
+                    }
+                }
+                Some(longhands) => {
+                    for (name, v) in longhands {
+                        candidates.entry(name).or_default().push((v, m.origin));
+                    }
+                }
+            }
+        }
+
+        let mut style = ComputedStyle::inherit_from(inherited_from);
+        let parent_font_size = inherited_from.font_size;
+        let mut ctx = ComputeContext {
+            lengths: LengthContext {
+                em: parent_font_size,
+                rem: if is_root { 16.0 } else { self.root_font_size },
+                vw: self.media.width,
+                vh: self.media.height,
+            },
+            parent_font_size,
+            parent_font_weight: inherited_from.font_weight,
+            color: inherited_from.color,
+        };
+
+        let mut names: Vec<&String> = candidates.keys().collect();
+        names.sort_by_key(|n| match n.as_str() {
+            "font-size" => 0,
+            "color" => 1,
+            _ => 2,
+        });
+        for name in names {
+            for (value, origin) in candidates[name].iter().rev() {
+                let applied = if shorthands::is_global_keyword(value) {
+                    let keyword = value.trim().to_ascii_lowercase();
+                    let inherits = match keyword.as_str() {
+                        "inherit" => true,
+                        "initial" => false,
+                        _ => properties::is_inherited(name).unwrap_or(false),
+                    };
+                    let from = if inherits { inherited_from } else { &initial };
+                    style.copy_property(name, from)
+                } else {
+                    style.set_property(name, value, &ctx) == Some(true)
+                };
+                if applied {
+                    break;
+                }
+                if *origin == Origin::Author {
+                    self.invalid(name, value);
+                }
+            }
+            if name == "font-size" {
+                ctx.lengths.em = style.font_size;
+            } else if name == "color" {
+                ctx.color = style.color;
+            }
+        }
+
+        fixup(&mut style, parent, is_root);
+        (style, custom)
+    }
+
+    fn invalid(&mut self, name: &str, value: &str) {
+        *self
+            .diagnostics
+            .invalid_declarations
+            .entry(format!("{name}: {value}"))
+            .or_default() += 1;
+    }
+}
+
+/// Adjustments that depend on several properties (CSS 2 section 9.7 and the computed
+/// value rules of borders).
+fn fixup(style: &mut ComputedStyle, parent: Option<&ComputedStyle>, is_root: bool) {
+    if matches!(style.position, Position::Absolute | Position::Fixed) {
+        style.float = Float::None;
+    }
+    let parent_is_container = parent.is_some_and(|p| {
+        matches!(
+            p.display,
+            Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid
+        )
+    });
+    if style.display != Display::None
+        && (is_root
+            || style.float != Float::None
+            || matches!(style.position, Position::Absolute | Position::Fixed)
+            || parent_is_container)
+    {
+        style.display = if style.display == Display::Contents && is_root {
+            Display::Block
+        } else {
+            style.display.blockify()
+        };
+    }
+    let color = style.color;
+    for (width, bstyle, bcolor) in [
+        (
+            &mut style.border_top_width,
+            style.border_top_style,
+            &mut style.border_top_color,
+        ),
+        (
+            &mut style.border_right_width,
+            style.border_right_style,
+            &mut style.border_right_color,
+        ),
+        (
+            &mut style.border_bottom_width,
+            style.border_bottom_style,
+            &mut style.border_bottom_color,
+        ),
+        (
+            &mut style.border_left_width,
+            style.border_left_style,
+            &mut style.border_left_color,
+        ),
+    ] {
+        if matches!(bstyle, BorderStyle::None | BorderStyle::Hidden) {
+            *width = 0.0;
+        }
+        if bcolor.is_none() {
+            *bcolor = Some(color);
+        }
+    }
+    if style.text_decoration_color.is_none() {
+        style.text_decoration_color = Some(color);
+    }
+    if matches!(style.content, Content::Normal) && style.display == Display::None {
+        style.content = Content::None;
+    }
+}
+
+/// HTML attributes that map to CSS (the HTML Standard's presentational hints), as
+/// author declarations with zero specificity.
+fn presentational_hints(e: &crate::dom::Element) -> Vec<Declaration> {
+    let mut out = Vec::new();
+    let mut push = |name: &str, value: String| {
+        out.push(Declaration {
+            name: name.to_owned(),
+            value,
+            important: false,
+        })
+    };
+    let local = &*e.name.local;
+    if &*e.name.ns != "http://www.w3.org/1999/xhtml" {
+        return out;
+    }
+    let dimension = |v: &str| -> Option<String> {
+        let v = v.trim();
+        let digits = v.trim_end_matches('%');
+        let n: f32 = digits.trim_end_matches("px").parse().ok()?;
+        if n < 0.0 {
+            return None;
+        }
+        Some(if v.ends_with('%') {
+            format!("{n}%")
+        } else {
+            format!("{n}px")
+        })
+    };
+    if matches!(
+        local,
+        "img"
+            | "video"
+            | "canvas"
+            | "iframe"
+            | "embed"
+            | "object"
+            | "table"
+            | "td"
+            | "th"
+            | "col"
+            | "colgroup"
+            | "hr"
+            | "input"
+    ) {
+        if let Some(w) = e.attr("width").and_then(dimension) {
+            push("width", w);
+        }
+        if let Some(h) = e.attr("height").and_then(dimension)
+            && local != "col"
+            && local != "colgroup"
+        {
+            push("height", h);
+        }
+    }
+    if matches!(
+        local,
+        "td" | "th"
+            | "tr"
+            | "thead"
+            | "tbody"
+            | "tfoot"
+            | "caption"
+            | "p"
+            | "div"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+    ) && let Some(a) = e.attr("align")
+    {
+        let a = a.trim().to_ascii_lowercase();
+        if matches!(a.as_str(), "left" | "right" | "center" | "justify") {
+            push("text-align", a);
+        }
+    }
+    if local == "table"
+        && let Some(a) = e.attr("align")
+    {
+        match a.trim().to_ascii_lowercase().as_str() {
+            "center" => {
+                push("margin-left", "auto".into());
+                push("margin-right", "auto".into());
+            }
+            "left" => push("float", "left".into()),
+            "right" => push("float", "right".into()),
+            _ => {}
+        }
+    }
+    if matches!(local, "td" | "th" | "tr" | "thead" | "tbody" | "tfoot")
+        && let Some(v) = e.attr("valign")
+    {
+        let v = v.trim().to_ascii_lowercase();
+        if matches!(v.as_str(), "top" | "middle" | "bottom" | "baseline") {
+            push("vertical-align", v);
+        }
+    }
+    if matches!(
+        local,
+        "body" | "table" | "tr" | "td" | "th" | "thead" | "tbody" | "tfoot"
+    ) && let Some(c) = e.attr("bgcolor")
+    {
+        push("background-color", legacy_color(c));
+    }
+    if matches!(local, "td" | "th") && e.attr("nowrap").is_some() {
+        push("white-space", "nowrap".into());
+    }
+    if local == "table" {
+        if let Some(b) = e.attr("border") {
+            let w = b.trim().parse::<f32>().unwrap_or(1.0);
+            push("border-width", format!("{w}px"));
+            push(
+                "border-style",
+                if w > 0.0 { "outset" } else { "none" }.into(),
+            );
+        }
+        if let Some(s) = e.attr("cellspacing").and_then(dimension) {
+            push("border-spacing", s);
+        }
+    }
+    if local == "font" {
+        if let Some(c) = e.attr("color") {
+            push("color", legacy_color(c));
+        }
+        if let Some(f) = e.attr("face") {
+            push("font-family", f.to_owned());
+        }
+        if let Some(s) = e.attr("size").and_then(legacy_font_size) {
+            push("font-size", s.into());
+        }
+    }
+    if local == "body"
+        && let Some(c) = e.attr("text")
+    {
+        push("color", legacy_color(c));
+    }
+    if matches!(local, "ul" | "li")
+        && let Some(t) = e.attr("type")
+    {
+        let t = t.trim().to_ascii_lowercase();
+        if matches!(t.as_str(), "disc" | "circle" | "square" | "none") {
+            push("list-style-type", t);
+        }
+    }
+    out
+}
+
+/// A legacy color attribute value: named colors and hex digits with or without `#`.
+fn legacy_color(value: &str) -> String {
+    let v = value.trim();
+    if !v.starts_with('#') && v.len() == 6 && v.chars().all(|c| c.is_ascii_hexdigit()) {
+        format!("#{v}")
+    } else {
+        v.to_owned()
+    }
+}
+
+/// The `size` attribute of `<font>` (1 to 7, optionally relative to 3).
+fn legacy_font_size(value: &str) -> Option<&'static str> {
+    let v = value.trim();
+    let n: i32 = if let Some(r) = v.strip_prefix('+') {
+        3 + r.parse::<i32>().ok()?
+    } else if let Some(r) = v.strip_prefix('-') {
+        3 - r.parse::<i32>().ok()?
+    } else {
+        v.parse().ok()?
+    };
+    Some(match n.clamp(1, 7) {
+        1 => "x-small",
+        2 => "small",
+        3 => "medium",
+        4 => "large",
+        5 => "x-large",
+        6 => "xx-large",
+        _ => "xxx-large",
+    })
+}
+
+/// Rules bucketed by a key of their selector's rightmost compound (an id, else a class,
+/// else a tag name), so an element is only matched against rules that can apply.
+struct RuleIndex {
+    universal: Vec<usize>,
+    by_id: HashMap<String, Vec<usize>>,
+    by_class: HashMap<String, Vec<usize>>,
+    by_tag: HashMap<String, Vec<usize>>,
+}
+
+impl RuleIndex {
+    fn new(rules: &[IndexedRule]) -> RuleIndex {
+        use selectors::parser::Component;
+        let mut index = RuleIndex {
+            universal: Vec::new(),
+            by_id: HashMap::new(),
+            by_class: HashMap::new(),
+            by_tag: HashMap::new(),
+        };
+        for (i, rule) in rules.iter().enumerate() {
+            let (mut id, mut class, mut tag) = (None, None, None);
+            // Selectors with a pseudo-element start with it; they stay unindexed.
+            if rule.selector.pseudo_element().is_none() {
+                for c in rule.selector.iter() {
+                    match c {
+                        Component::ID(s) => id = Some(s.0.clone()),
+                        Component::Class(s) => class = Some(s.0.clone()),
+                        Component::LocalName(l) => tag = Some(l.lower_name.0.clone()),
+                        _ => {}
+                    }
+                }
+            }
+            let bucket = if let Some(k) = id {
+                index.by_id.entry(k).or_default()
+            } else if let Some(k) = class {
+                index.by_class.entry(k).or_default()
+            } else if let Some(k) = tag {
+                index.by_tag.entry(k).or_default()
+            } else {
+                &mut index.universal
+            };
+            bucket.push(i);
+        }
+        index
+    }
+
+    /// Indices of the rules that may match the element, in rule order.
+    fn candidates(&self, e: &crate::dom::Element) -> Vec<usize> {
+        let mut out = self.universal.clone();
+        if let Some(v) = self.by_tag.get(&str::to_ascii_lowercase(&e.name.local)) {
+            out.extend(v);
+        }
+        if let Some(id) = e.attr("id")
+            && let Some(v) = self.by_id.get(id)
+        {
+            out.extend(v);
+        }
+        if let Some(classes) = e.attr("class") {
+            for c in classes.split_ascii_whitespace() {
+                if let Some(v) = self.by_class.get(c) {
+                    out.extend(v);
+                }
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+}
