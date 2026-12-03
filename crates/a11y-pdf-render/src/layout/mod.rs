@@ -6,11 +6,14 @@
 //! paragraphs break between lines honoring `orphans` and `widows`, margins next to a
 //! break are truncated, and `break-before`/`break-after`/`break-inside` are applied.
 //!
-//! Tables are laid out by the table algorithm ([`table`]). Not yet laid out natively:
+//! Tables are laid out by the table algorithm ([`table`]), flex and grid containers with
+//! taffy ([`flex`]); both paginate between rows ([`pieces`]). Not yet laid out natively:
 //! floats and absolutely positioned boxes (placed in normal flow so their content is
-//! kept), flex and grid containers (laid out as blocks).
+//! kept).
 
+mod flex;
 mod page;
+mod pieces;
 mod table;
 
 use std::collections::HashMap;
@@ -555,6 +558,9 @@ impl Engine<'_> {
         if b.kind == BoxKind::Table {
             return self.table_intrinsic(id);
         }
+        if matches!(b.kind, BoxKind::Flex | BoxKind::Grid) {
+            return self.flex_grid_intrinsic(id);
+        }
         if matches!(b.kind, BoxKind::Replaced(_)) {
             let w = self.replaced_size(id, 0.0).0;
             return (w, w);
@@ -713,6 +719,10 @@ impl Engine<'_> {
     ) {
         if self.tree.get(id).kind == BoxKind::Table {
             self.layout_table(flow, id, cb_x, cb_width, next);
+            return;
+        }
+        if matches!(self.tree.get(id).kind, BoxKind::Flex | BoxKind::Grid) {
+            self.layout_flex_grid(flow, id, cb_x, cb_width, next);
             return;
         }
         let b = self.tree.get(id);

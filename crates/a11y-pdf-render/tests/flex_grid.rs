@@ -1,0 +1,301 @@
+//! Flex and grid layout: sizes and positions from taffy, item content, intrinsic sizes,
+//! the grid properties and pagination between rows.
+#![cfg(any(feature = "noto", feature = "dejavu"))]
+
+use a11y_pdf_render::boxes::{BoxTree, build_box_tree};
+use a11y_pdf_render::dom::Document;
+use a11y_pdf_render::layout::{
+    Fragment, FragmentKind, LayoutOptions, PagedLayout, Rect, layout_document,
+};
+use a11y_pdf_render::style::{StyleOptions, StyledDocument, style_document};
+use a11y_pdf_render::text::{FontDb, TextContext};
+
+const PAGE: &str = "<!doctype html><style>@page { size: 400px 300px; margin: 20px }
+    body { margin: 0; font: 10px/20px sans-serif } p { margin: 0 }
+    .blk { height: 20px }</style>";
+
+fn run(html: &str) -> (StyledDocument, BoxTree, PagedLayout) {
+    let s = style_document(
+        Document::parse(&format!("{PAGE}{html}")),
+        &StyleOptions::default(),
+    );
+    let tree = build_box_tree(&s);
+    let mut cx = TextContext::new(FontDb::new());
+    let layout = layout_document(&s, &tree, &mut cx, &LayoutOptions::default());
+    (s, tree, layout)
+}
+
+/// Every box fragment of elements with this class: (page, fragment), in document order
+/// of the fragments.
+fn find<'a>(
+    layout: &'a PagedLayout,
+    s: &StyledDocument,
+    tree: &BoxTree,
+    class: &str,
+) -> Vec<(usize, &'a Fragment)> {
+    fn walk<'a>(
+        f: &'a Fragment,
+        page: usize,
+        pred: &dyn Fn(&Fragment) -> bool,
+        out: &mut Vec<(usize, &'a Fragment)>,
+    ) {
+        if pred(f) {
+            out.push((page, f));
+        }
+        for c in &f.children {
+            walk(c, page, pred, out);
+        }
+    }
+    let pred = |f: &Fragment| {
+        matches!(f.kind, FragmentKind::Box)
+            && tree
+                .get(f.id)
+                .node
+                .and_then(|n| s.document.element(n))
+                .and_then(|e| e.attr("class"))
+                .is_some_and(|c| c.split_whitespace().any(|c| c == class))
+    };
+    let mut out = Vec::new();
+    for (i, p) in layout.pages.iter().enumerate() {
+        for f in &p.fragments {
+            walk(f, i, &pred, &mut out);
+        }
+    }
+    out
+}
+
+fn rects(layout: &PagedLayout, s: &StyledDocument, tree: &BoxTree, class: &str) -> Vec<Rect> {
+    let mut r: Vec<Rect> = find(layout, s, tree, class)
+        .into_iter()
+        .map(|(_, f)| f.rect)
+        .collect();
+    r.sort_by(|a, b| a.y.total_cmp(&b.y).then(a.x.total_cmp(&b.x)));
+    r
+}
+
+fn xywh(r: &Rect) -> (f32, f32, f32, f32) {
+    (r.x, r.y, r.width, r.height)
+}
+
+/// A block of a given width and height, with known intrinsic widths.
+fn w(px: u32, class: &str) -> String {
+    format!("<div class='blk {class}' style='width: {px}px'></div>")
+}
+
+#[test]
+fn flex_rows_grow_shrink_and_align() {
+    let (s, tree, layout) = run(&format!(
+        "<div class=c style='display: flex; gap: 10px; align-items: center; height: 60px'>
+         {}<div class='blk i' style='flex: 1'></div>{}</div>",
+        w(50, "i"),
+        w(30, "i")
+    ));
+    let items: Vec<_> = rects(&layout, &s, &tree, "i").iter().map(xywh).collect();
+    // 360 - 50 - 30 - 2 gaps = 260 for the growing item; centered in 60px.
+    assert_eq!(
+        items,
+        [
+            (20.0, 40.0, 50.0, 20.0),
+            (80.0, 40.0, 260.0, 20.0),
+            (350.0, 40.0, 30.0, 20.0)
+        ]
+    );
+
+    // Too wide: items shrink in proportion to their base sizes.
+    let (s, tree, layout) = run(&format!(
+        "<div style='display: flex; width: 100px'>{}{}</div>",
+        w(100, "i"),
+        w(100, "i")
+    ));
+    let widths: Vec<f32> = rects(&layout, &s, &tree, "i")
+        .iter()
+        .map(|r| r.width)
+        .collect();
+    assert_eq!(widths, [50.0, 50.0]);
+
+    // justify-content and stretch with a percentage and calc() basis.
+    let (s, tree, layout) = run(
+        "<div style='display: flex; justify-content: space-between; height: 40px'>
+         <div class=i style='width: 25%'></div><div class=i style='width: calc(50% - 80px)'>
+         </div></div>",
+    );
+    let items: Vec<_> = rects(&layout, &s, &tree, "i").iter().map(xywh).collect();
+    assert_eq!(
+        items,
+        [(20.0, 20.0, 90.0, 40.0), (280.0, 20.0, 100.0, 40.0)]
+    );
+}
+
+#[test]
+fn flex_columns_order_and_text_items() {
+    let (s, tree, layout) = run(
+        "<div style='display: flex; flex-direction: column; align-items: flex-end'>
+         <p class='i two' style='order: 2'>Second</p><p class='i one'>First</p>
+         Loose text</div>",
+    );
+    let one = rects(&layout, &s, &tree, "one")[0];
+    let two = rects(&layout, &s, &tree, "two")[0];
+    assert_eq!(one.y, 20.0);
+    // The loose text is an anonymous item (order 0), between the two.
+    assert_eq!(two.y, 60.0);
+    assert!((one.x + one.width - 380.0).abs() < 0.01, "{one:?}");
+    assert!(one.width < 60.0, "shrinks to its text: {one:?}");
+}
+
+#[test]
+fn flex_lines_break_between_pages() {
+    let items: String = (0..14)
+        .map(|_| "<div class=i style='width: 100px; height: 50px'></div>")
+        .collect();
+    let (s, tree, layout) = run(&format!(
+        "<p>before</p><div class=c style='display: flex; flex-wrap: wrap;
+         gap: 10px 20px; border: 2px solid; padding: 5px'>{items}</div><p class=after>x</p>"
+    ));
+    assert_eq!(layout.pages.len(), 2);
+    let pages: Vec<usize> = find(&layout, &s, &tree, "i")
+        .iter()
+        .map(|(p, _)| *p)
+        .collect();
+    // Four lines of three on the first page: from y 47, 50px lines and 10px gaps, the
+    // last ending at 277.
+    assert_eq!(pages.iter().filter(|&&p| p == 0).count(), 12);
+    let second: Vec<f32> = find(&layout, &s, &tree, "i")
+        .iter()
+        .filter(|(p, _)| *p == 1)
+        .map(|(_, f)| f.rect.y)
+        .collect();
+    // The gap before the first line of the page is dropped.
+    assert_eq!(second, [20.0, 20.0]);
+    let c = find(&layout, &s, &tree, "c");
+    assert!(c[0].1.continues_after && c[1].1.continues_before);
+    // The line, then the padding and border below it.
+    assert_eq!(c[1].1.rect.height, 57.0);
+    assert_eq!(rects(&layout, &s, &tree, "after")[0].y, 77.0);
+}
+
+#[test]
+fn grid_tracks_areas_and_placement() {
+    let (s, tree, layout) = run(
+        "<div style='display: grid; grid-template-columns: [left] 100px repeat(2, 1fr)
+         [right]; grid-auto-rows: minmax(30px, auto); gap: 10px'>
+         <div class='i a' style='grid-column: span 2'></div><div class='i b'></div>
+         <div class='i c' style='grid-column: left / right'></div>
+         <div class='i d' style='grid-row: 4; grid-column: -2'></div></div>",
+    );
+    // Columns: 100, 120, 120 (360 - 100 - 2 gaps, shared).
+    let get = |c: &str| xywh(&rects(&layout, &s, &tree, c)[0]);
+    assert_eq!(get("a"), (20.0, 20.0, 230.0, 30.0));
+    assert_eq!(get("b"), (260.0, 20.0, 120.0, 30.0));
+    assert_eq!(get("c"), (20.0, 60.0, 360.0, 30.0));
+    // An empty implicit row (row 3) stays at its minimum.
+    assert_eq!(get("d"), (260.0, 140.0, 120.0, 30.0));
+
+    let (s, tree, layout) = run(
+        "<div style='display: grid; grid-template: \"head head\" 40px \"nav main\" 1fr
+         / 80px auto; height: 200px'>
+         <p class=m style='grid-area: main'>Main</p><p class=h style='grid-area: head'>
+         Head</p><p class=n style='grid-area: nav'>Nav</p></div>",
+    );
+    let get = |c: &str| xywh(&rects(&layout, &s, &tree, c)[0]);
+    assert_eq!(get("h"), (20.0, 20.0, 360.0, 40.0));
+    assert_eq!(get("n"), (20.0, 60.0, 80.0, 160.0));
+    assert_eq!(get("m"), (100.0, 60.0, 280.0, 160.0));
+}
+
+#[test]
+fn grid_rows_split_across_pages() {
+    let lines: String = (0..20)
+        .map(|i| format!("<p class=l>line {i}</p>"))
+        .collect();
+    let (s, tree, layout) = run(&format!(
+        "<p>before</p><div style='display: grid; grid-template-columns: 1fr 1fr'>
+         <div>side</div><div>{lines}</div></div>"
+    ));
+    assert_eq!(layout.pages.len(), 2);
+    let per_page: Vec<usize> = (0..2)
+        .map(|p| {
+            find(&layout, &s, &tree, "l")
+                .iter()
+                .filter(|(q, _)| *q == p)
+                .count()
+        })
+        .collect();
+    // 12 lines fit after "before" (240px), the rest go on.
+    assert_eq!(per_page, [12, 8]);
+    for (_, f) in find(&layout, &s, &tree, "l") {
+        assert!(
+            f.rect.y >= 20.0 && f.rect.y + f.rect.height <= 280.01,
+            "{:?}",
+            f.rect
+        );
+    }
+}
+
+#[test]
+fn intrinsic_sizes_of_containers() {
+    // An inline flex container shrinks to its items, and sits on the line.
+    let (s, tree, layout) = run(&format!(
+        "<p>Text <span class=c style='display: inline-flex; gap: 4px'>{}{}</span> end</p>",
+        w(20, "").replace("div", "span"),
+        w(30, "").replace("div", "span")
+    ));
+    let c = rects(&layout, &s, &tree, "c")[0];
+    assert_eq!(c.width, 54.0);
+    assert!(c.x > 20.0);
+
+    // A grid inside an inline block: the block takes the grid's max-content width.
+    let (s, tree, layout) = run(&format!(
+        "<div class=o style='display: inline-block'><div style='display: grid;
+         grid-template-columns: auto auto; column-gap: 5px'>{}{}</div></div>",
+        w(40, ""),
+        w(25, "")
+    ));
+    assert_eq!(rects(&layout, &s, &tree, "o")[0].width, 70.0);
+}
+
+#[test]
+fn grid_style_values() {
+    use a11y_pdf_render::style::grid::{GridLine, TrackBreadth, TrackListItem, TrackSize};
+    use a11y_pdf_render::style::properties::ItemAlign;
+    let s = style_document(
+        Document::parse(
+            "<div id=a style='grid-area: x / 2 / span 3; grid-template-columns: [a] 1fr
+             repeat(auto-fill, minmax(10em, 1fr)) fit-content(50%); place-items: center end;
+             grid-auto-flow: column dense'></div>",
+        ),
+        &StyleOptions::default(),
+    );
+    let tree = build_box_tree(&s);
+    let b = (0..tree.len())
+        .map(|i| tree.get(a11y_pdf_render::boxes::BoxId(i)))
+        .find(|b| {
+            b.node
+                .and_then(|n| s.document.element(n))
+                .is_some_and(|e| e.attr("id") == Some("a"))
+        })
+        .expect("box");
+    let st = &b.style;
+    assert_eq!(st.grid_row_start, GridLine::Named("x".into(), 0));
+    assert_eq!(st.grid_column_start, GridLine::Line(2));
+    assert_eq!(st.grid_row_end, GridLine::Span(3));
+    // An omitted end copies its start only when that is a lone name.
+    assert_eq!(st.grid_column_end, GridLine::Auto);
+    let cols = &st.grid_template_columns;
+    assert_eq!(cols.names[0], ["a"]);
+    assert_eq!(
+        cols.items[0],
+        TrackListItem::Track(TrackSize::Breadth(TrackBreadth::Fr(1.0)))
+    );
+    assert!(
+        matches!(&cols.items[1], TrackListItem::Repeat { tracks, .. }
+        if matches!(tracks[0], TrackSize::MinMax(TrackBreadth::Length(l), TrackBreadth::Fr(_))
+            if l.px == 160.0))
+    );
+    assert!(matches!(
+        cols.items[2],
+        TrackListItem::Track(TrackSize::FitContent(_))
+    ));
+    assert!(st.grid_auto_flow.column && st.grid_auto_flow.dense);
+    assert_eq!(st.align_items, ItemAlign::Center);
+    assert_eq!(st.justify_items, ItemAlign::End);
+}

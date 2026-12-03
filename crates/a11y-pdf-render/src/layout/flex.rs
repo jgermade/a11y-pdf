@@ -1,0 +1,804 @@
+//! Flex and grid containers (CSS Flexible Box Layout 1, CSS Grid Layout 1).
+//!
+//! Sizes and positions come from `taffy`, through a tree of the container, its nested
+//! flex and grid containers, and leaf items; the content of every leaf item is laid out
+//! by this engine (measured for taffy, then laid out at its final size). The container
+//! is paginated like a table: items that share rows (a flex line, grid rows joined by
+//! spanning items) form a piece, pages break between pieces, and a piece taller than a
+//! page is split between lines (see [`super::pieces`]).
+//!
+//! Items follow `order` (stable); absolutely positioned and floated children are laid
+//! out as items for now.
+
+use std::collections::HashMap;
+
+use taffy::style_helpers::TaffyGridLine;
+use taffy::{
+    AvailableSpace, CacheTree, CalcHandle, LayoutFlexboxContainer, LayoutGridContainer,
+    LayoutInput, LayoutOutput, LayoutPartialTree, NodeId, RequestedAxis, RunMode, SizingMode,
+    TraversePartialTree, TraverseTree,
+};
+
+use super::pieces::Piece;
+use super::{
+    BreakBetween, BreakInside, Engine, Flow, Fragment, FragmentKind, Open, Rect, border_widths,
+    lpa, paddings,
+};
+use crate::boxes::{BoxId, BoxKind};
+use crate::style::grid::{GridLine, Repeat, TrackBreadth, TrackList, TrackListItem, TrackSize};
+use crate::style::properties::{BoxSizing, ContentAlign, FlexDirection, FlexWrap, ItemAlign};
+use crate::style::values::{LengthPercentage, LengthPercentageAuto, MaxSize};
+
+type Style = taffy::Style<String>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Flex,
+    Grid,
+    Leaf,
+}
+
+struct Node {
+    id: BoxId,
+    kind: Kind,
+    style: Style,
+    children: Vec<usize>,
+    cache: taffy::Cache,
+    layout: taffy::Layout,
+}
+
+/// The taffy tree of one container.
+struct Tree<'e, 'a> {
+    engine: &'e mut Engine<'a>,
+    nodes: Vec<Node>,
+    /// Mixed lengths (`calc(50% + 1em)`), referenced by calc handles.
+    calcs: Vec<LengthPercentage>,
+    /// Leaf items laid out at a border-box width.
+    laid: HashMap<(BoxId, u32), Fragment>,
+}
+
+fn calc_handle(index: usize) -> CalcHandle {
+    // The low three bits of a handle are taffy's tag; 0 is not a valid handle.
+    CalcHandle::from_bits(((index + 1) as u64) << 3)
+}
+
+fn resolve_calc(calcs: &[LengthPercentage], handle: CalcHandle, basis: f32) -> f32 {
+    let index = (handle.to_bits() >> 3) as usize;
+    calcs
+        .get(index.wrapping_sub(1))
+        .map_or(0.0, |v| v.resolve(basis))
+}
+
+fn item_align(a: ItemAlign) -> Option<taffy::AlignItems> {
+    Some(match a {
+        ItemAlign::Normal => return None,
+        ItemAlign::Stretch => taffy::AlignItems::STRETCH,
+        ItemAlign::Start => taffy::AlignItems::FLEX_START,
+        ItemAlign::End => taffy::AlignItems::FLEX_END,
+        ItemAlign::Center => taffy::AlignItems::CENTER,
+        ItemAlign::Baseline => taffy::AlignItems::BASELINE,
+    })
+}
+
+fn content_align(a: ContentAlign) -> taffy::AlignContent {
+    match a {
+        ContentAlign::Normal => taffy::AlignContent::NORMAL,
+        ContentAlign::Start => taffy::AlignContent::FLEX_START,
+        ContentAlign::End => taffy::AlignContent::FLEX_END,
+        ContentAlign::Center => taffy::AlignContent::CENTER,
+        ContentAlign::SpaceBetween => taffy::AlignContent::SPACE_BETWEEN,
+        ContentAlign::SpaceAround => taffy::AlignContent::SPACE_AROUND,
+        ContentAlign::SpaceEvenly => taffy::AlignContent::SPACE_EVENLY,
+        ContentAlign::Stretch => taffy::AlignContent::STRETCH,
+    }
+}
+
+fn placement(line: &GridLine) -> taffy::GridPlacement<String> {
+    match line {
+        GridLine::Auto => taffy::GridPlacement::Auto,
+        GridLine::Line(n) => taffy::GridPlacement::from_line_index(*n),
+        GridLine::Named(name, n) => taffy::GridPlacement::NamedLine(name.clone(), *n),
+        GridLine::Span(n) => taffy::GridPlacement::Span(*n),
+        GridLine::NamedSpan(name, n) => taffy::GridPlacement::NamedSpan(name.clone(), *n),
+    }
+}
+
+impl<'e, 'a> Tree<'e, 'a> {
+    fn new(engine: &'e mut Engine<'a>) -> Self {
+        Tree {
+            engine,
+            nodes: Vec::new(),
+            calcs: Vec::new(),
+            laid: HashMap::new(),
+        }
+    }
+
+    fn calc(&mut self, v: LengthPercentage) -> CalcHandle {
+        self.calcs.push(v);
+        calc_handle(self.calcs.len() - 1)
+    }
+
+    fn lp(&mut self, v: LengthPercentage) -> taffy::LengthPercentage {
+        if v.fraction == 0.0 {
+            taffy::LengthPercentage::length(v.px)
+        } else if v.px == 0.0 {
+            taffy::LengthPercentage::percent(v.fraction)
+        } else {
+            taffy::LengthPercentage::calc(self.calc(v))
+        }
+    }
+
+    fn lpa(&mut self, v: &LengthPercentageAuto) -> taffy::LengthPercentageAuto {
+        match v {
+            LengthPercentageAuto::Auto => taffy::LengthPercentageAuto::auto(),
+            LengthPercentageAuto::Value(l) if l.fraction == 0.0 => {
+                taffy::LengthPercentageAuto::length(l.px)
+            }
+            LengthPercentageAuto::Value(l) if l.px == 0.0 => {
+                taffy::LengthPercentageAuto::percent(l.fraction)
+            }
+            LengthPercentageAuto::Value(l) => taffy::LengthPercentageAuto::calc(self.calc(*l)),
+        }
+    }
+
+    fn dim(&mut self, v: &LengthPercentageAuto) -> taffy::Dimension {
+        match v {
+            LengthPercentageAuto::Auto => taffy::Dimension::auto(),
+            LengthPercentageAuto::Value(l) if l.fraction == 0.0 => taffy::Dimension::length(l.px),
+            LengthPercentageAuto::Value(l) if l.px == 0.0 => taffy::Dimension::percent(l.fraction),
+            LengthPercentageAuto::Value(l) => taffy::Dimension::calc(self.calc(*l)),
+        }
+    }
+
+    fn min_track(&mut self, b: &TrackBreadth) -> taffy::MinTrackSizingFunction {
+        match b {
+            TrackBreadth::Length(l) if l.fraction == 0.0 => {
+                taffy::MinTrackSizingFunction::length(l.px)
+            }
+            TrackBreadth::Length(l) if l.px == 0.0 => {
+                taffy::MinTrackSizingFunction::percent(l.fraction)
+            }
+            TrackBreadth::Length(l) => taffy::MinTrackSizingFunction::calc(self.calc(*l)),
+            TrackBreadth::Fr(_) | TrackBreadth::Auto => taffy::MinTrackSizingFunction::auto(),
+            TrackBreadth::MinContent => taffy::MinTrackSizingFunction::min_content(),
+            TrackBreadth::MaxContent => taffy::MinTrackSizingFunction::max_content(),
+        }
+    }
+
+    fn max_track(&mut self, b: &TrackBreadth) -> taffy::MaxTrackSizingFunction {
+        match b {
+            TrackBreadth::Length(l) if l.fraction == 0.0 => {
+                taffy::MaxTrackSizingFunction::length(l.px)
+            }
+            TrackBreadth::Length(l) if l.px == 0.0 => {
+                taffy::MaxTrackSizingFunction::percent(l.fraction)
+            }
+            TrackBreadth::Length(l) => taffy::MaxTrackSizingFunction::calc(self.calc(*l)),
+            TrackBreadth::Fr(f) => taffy::MaxTrackSizingFunction::fr(*f),
+            TrackBreadth::Auto => taffy::MaxTrackSizingFunction::auto(),
+            TrackBreadth::MinContent => taffy::MaxTrackSizingFunction::min_content(),
+            TrackBreadth::MaxContent => taffy::MaxTrackSizingFunction::max_content(),
+        }
+    }
+
+    fn track(&mut self, t: &TrackSize) -> taffy::TrackSizingFunction {
+        let (min, max) = match t {
+            TrackSize::Breadth(b) => (self.min_track(b), self.max_track(b)),
+            TrackSize::MinMax(a, b) => (self.min_track(a), self.max_track(b)),
+            TrackSize::FitContent(l) => {
+                let max = if l.fraction == 0.0 {
+                    taffy::MaxTrackSizingFunction::fit_content_px(l.px)
+                } else if l.px == 0.0 {
+                    taffy::MaxTrackSizingFunction::fit_content_percent(l.fraction)
+                } else {
+                    taffy::MaxTrackSizingFunction::fit_content_calc(self.calc(*l))
+                };
+                (taffy::MinTrackSizingFunction::auto(), max)
+            }
+        };
+        taffy::MinMax { min, max }
+    }
+
+    fn template(
+        &mut self,
+        list: &TrackList,
+    ) -> (Vec<taffy::GridTemplateComponent<String>>, Vec<Vec<String>>) {
+        let mut out = Vec::with_capacity(list.items.len());
+        for item in &list.items {
+            out.push(match item {
+                TrackListItem::Track(t) => taffy::GridTemplateComponent::Single(self.track(t)),
+                TrackListItem::Repeat {
+                    count,
+                    tracks,
+                    names,
+                } => taffy::GridTemplateComponent::Repeat(taffy::GridTemplateRepetition {
+                    count: match count {
+                        Repeat::Count(n) => taffy::RepetitionCount::Count(*n),
+                        Repeat::AutoFill => taffy::RepetitionCount::AutoFill,
+                        Repeat::AutoFit => taffy::RepetitionCount::AutoFit,
+                    },
+                    tracks: tracks.iter().map(|t| self.track(t)).collect(),
+                    line_names: if names.iter().all(Vec::is_empty) {
+                        Vec::new()
+                    } else {
+                        names.clone()
+                    },
+                }),
+            });
+        }
+        let names = if list.names.iter().all(Vec::is_empty) {
+            Vec::new()
+        } else {
+            list.names.clone()
+        };
+        (out, names)
+    }
+
+    /// The taffy style of a box.
+    fn style(&mut self, id: BoxId, kind: Kind) -> Style {
+        let b = self.engine.tree.get(id);
+        let s = b.style.clone();
+        let is_table = b.kind == BoxKind::Table;
+        let is_replaced = matches!(b.kind, BoxKind::Replaced(_));
+        let border = border_widths(&s);
+        let mut t = Style {
+            display: match kind {
+                Kind::Flex => taffy::Display::Flex,
+                Kind::Grid => taffy::Display::Grid,
+                Kind::Leaf => taffy::Display::Block,
+            },
+            item_is_table: is_table,
+            item_is_replaced: is_replaced,
+            box_sizing: match s.box_sizing {
+                BoxSizing::ContentBox => taffy::BoxSizing::ContentBox,
+                BoxSizing::BorderBox => taffy::BoxSizing::BorderBox,
+            },
+            ..Style::default()
+        };
+        t.size = taffy::Size {
+            width: self.dim(&s.width),
+            height: self.dim(&s.height),
+        };
+        t.min_size = taffy::Size {
+            width: self.lpa(&s.min_width),
+            height: self.lpa(&s.min_height),
+        };
+        let max = |tree: &mut Self, v: &MaxSize| match v {
+            MaxSize::None => taffy::LengthPercentageAuto::auto(),
+            MaxSize::Value(l) => tree.lpa(&LengthPercentageAuto::Value(*l)),
+        };
+        t.max_size = taffy::Size {
+            width: max(self, &s.max_width),
+            height: max(self, &s.max_height),
+        };
+        t.margin = taffy::Rect {
+            left: self.lpa(&s.margin_left),
+            right: self.lpa(&s.margin_right),
+            top: self.lpa(&s.margin_top),
+            bottom: self.lpa(&s.margin_bottom),
+        };
+        t.padding = taffy::Rect {
+            left: self.lp(s.padding_left),
+            right: self.lp(s.padding_right),
+            top: self.lp(s.padding_top),
+            bottom: self.lp(s.padding_bottom),
+        };
+        t.border = taffy::Rect {
+            left: taffy::LengthPercentage::length(border.left),
+            right: taffy::LengthPercentage::length(border.right),
+            top: taffy::LengthPercentage::length(border.top),
+            bottom: taffy::LengthPercentage::length(border.bottom),
+        };
+        t.align_self = item_align(s.align_self);
+        t.justify_self = item_align(s.justify_self);
+        t.flex_basis = self.dim(&s.flex_basis);
+        t.flex_grow = s.flex_grow;
+        t.flex_shrink = s.flex_shrink;
+        t.grid_row = taffy::Line {
+            start: placement(&s.grid_row_start),
+            end: placement(&s.grid_row_end),
+        };
+        t.grid_column = taffy::Line {
+            start: placement(&s.grid_column_start),
+            end: placement(&s.grid_column_end),
+        };
+        if kind != Kind::Leaf {
+            t.align_items = item_align(s.align_items).unwrap_or(taffy::AlignItems::NORMAL);
+            t.justify_items = item_align(s.justify_items).unwrap_or(taffy::AlignItems::NORMAL);
+            t.align_content = content_align(s.align_content);
+            t.justify_content = content_align(s.justify_content);
+            t.gap = taffy::Size {
+                width: self.lp(s.column_gap),
+                height: self.lp(s.row_gap),
+            };
+            t.flex_direction = match s.flex_direction {
+                FlexDirection::Row => taffy::FlexDirection::Row,
+                FlexDirection::RowReverse => taffy::FlexDirection::RowReverse,
+                FlexDirection::Column => taffy::FlexDirection::Column,
+                FlexDirection::ColumnReverse => taffy::FlexDirection::ColumnReverse,
+            };
+            t.flex_wrap = match s.flex_wrap {
+                FlexWrap::Nowrap => taffy::FlexWrap::NoWrap,
+                FlexWrap::Wrap => taffy::FlexWrap::Wrap,
+                FlexWrap::WrapReverse => taffy::FlexWrap::WrapReverse,
+            };
+        }
+        if kind == Kind::Grid {
+            let (columns, column_names) = self.template(&s.grid_template_columns);
+            let (rows, row_names) = self.template(&s.grid_template_rows);
+            t.grid_template_columns = columns;
+            t.grid_template_column_names = column_names;
+            t.grid_template_rows = rows;
+            t.grid_template_row_names = row_names;
+            t.grid_auto_columns = s.grid_auto_columns.iter().map(|x| self.track(x)).collect();
+            t.grid_auto_rows = s.grid_auto_rows.iter().map(|x| self.track(x)).collect();
+            t.grid_auto_flow = match (s.grid_auto_flow.column, s.grid_auto_flow.dense) {
+                (false, false) => taffy::GridAutoFlow::Row,
+                (false, true) => taffy::GridAutoFlow::RowDense,
+                (true, false) => taffy::GridAutoFlow::Column,
+                (true, true) => taffy::GridAutoFlow::ColumnDense,
+            };
+            t.grid_template_areas =
+                s.grid_template_areas
+                    .as_ref()
+                    .map(|a| taffy::GridTemplateAreas {
+                        areas: a
+                            .areas
+                            .iter()
+                            .map(|x| taffy::GridTemplateArea {
+                                name: x.name.clone(),
+                                row_start: x.row_start,
+                                row_end: x.row_end,
+                                column_start: x.column_start,
+                                column_end: x.column_end,
+                            })
+                            .collect(),
+                        row_count: a.rows,
+                        column_count: a.columns,
+                    });
+        }
+        t
+    }
+
+    /// Adds a box and, for a container, its items (in `order`); returns its node.
+    fn build(&mut self, id: BoxId) -> usize {
+        let kind = match self.engine.tree.get(id).kind {
+            BoxKind::Flex => Kind::Flex,
+            BoxKind::Grid => Kind::Grid,
+            _ => Kind::Leaf,
+        };
+        let style = self.style(id, kind);
+        let index = self.nodes.len();
+        self.nodes.push(Node {
+            id,
+            kind,
+            style,
+            children: Vec::new(),
+            cache: taffy::Cache::new(),
+            layout: taffy::Layout::new(),
+        });
+        if kind != Kind::Leaf {
+            let mut items = self.engine.tree.get(id).children.clone();
+            items.sort_by_key(|&c| self.engine.tree.get(c).style.order);
+            let children = items.into_iter().map(|c| self.build(c)).collect();
+            self.nodes[index].children = children;
+        }
+        index
+    }
+
+    /// A leaf item laid out at a border-box width.
+    fn laid(&mut self, id: BoxId, width: f32) -> &Fragment {
+        self.laid
+            .entry((id, width.to_bits()))
+            .or_insert_with(|| self.engine.layout_cell(id, width))
+    }
+
+    fn leaf(&mut self, index: usize, inputs: LayoutInput) -> LayoutOutput {
+        let id = self.nodes[index].id;
+        let style = self.nodes[index].style.clone();
+        let replaced = style.item_is_replaced;
+        let edges = {
+            let s = &self.engine.tree.get(id).style;
+            let b = border_widths(s);
+            let p = paddings(s, inputs.parent_size.width.unwrap_or(0.0));
+            (
+                b.left + b.right + p.left + p.right,
+                b.top + b.bottom + p.top + p.bottom,
+            )
+        };
+        let calcs = self.calcs.clone();
+        let mut output = taffy::compute_leaf_layout(
+            inputs,
+            &style,
+            |h, basis| resolve_calc(&calcs, h, basis),
+            |known, available| self.measure(id, replaced, known, available, edges),
+        );
+        if inputs.run_mode == RunMode::PerformLayout && !replaced {
+            let width = output.size.width;
+            output.baselines = taffy::Baselines::from_first(self.laid(id, width).first_baseline());
+        }
+        output
+    }
+
+    /// The content-box size of a leaf item.
+    fn measure(
+        &mut self,
+        id: BoxId,
+        replaced: bool,
+        known: taffy::Size<Option<f32>>,
+        available: taffy::Size<AvailableSpace>,
+        (edges_x, edges_y): (f32, f32),
+    ) -> taffy::Size<f32> {
+        if replaced {
+            let (nw, nh) = self.engine.replaced_size(id, 0.0);
+            let (width, height) = match (known.width, known.height) {
+                (Some(w), Some(h)) => (w, h),
+                (Some(w), None) if nw > 0.0 => (w, w * nh / nw),
+                (None, Some(h)) if nh > 0.0 => (h * nw / nh, h),
+                (Some(w), None) => (w, nh),
+                (None, Some(h)) => (nw, h),
+                (None, None) => (nw, nh),
+            };
+            return taffy::Size { width, height };
+        }
+        let width = match known.width {
+            Some(w) => w,
+            None => {
+                let (min, max) = self.engine.intrinsic_content(id);
+                match available.width {
+                    AvailableSpace::Definite(a) => a.min(max).max(min),
+                    AvailableSpace::MinContent => min,
+                    AvailableSpace::MaxContent => max,
+                }
+            }
+        };
+        let height = match known.height {
+            Some(h) => h,
+            None => (self.laid(id, width + edges_x).rect.height - edges_y).max(0.0),
+        };
+        taffy::Size { width, height }
+    }
+
+    /// Runs layout from the root container.
+    fn run(
+        &mut self,
+        width: Option<f32>,
+        available: AvailableSpace,
+        parent_width: Option<f32>,
+        mode: RunMode,
+    ) -> LayoutOutput {
+        let inputs = LayoutInput {
+            run_mode: mode,
+            sizing_mode: SizingMode::InherentSize,
+            axis: RequestedAxis::Both,
+            known_dimensions: taffy::Size {
+                width,
+                height: None,
+            },
+            known_dimensions_are_definite: taffy::Size {
+                width: width.is_some(),
+                height: false,
+            },
+            parent_size: taffy::Size {
+                width: parent_width,
+                height: None,
+            },
+            available_space: taffy::Size {
+                width: available,
+                height: AvailableSpace::MaxContent,
+            },
+            vertical_margins_are_collapsible: taffy::Line::FALSE,
+        };
+        self.compute_child_layout(NodeId::from(0usize), inputs)
+    }
+
+    /// The fragment of a node with its border box at (x, y).
+    fn fragment(&mut self, index: usize, x: f32, y: f32) -> Fragment {
+        let layout = self.nodes[index].layout;
+        let (w, h) = (layout.size.width, layout.size.height);
+        let id = self.nodes[index].id;
+        if self.nodes[index].kind == Kind::Leaf {
+            let mut f = self.laid(id, w).clone();
+            f.translate(x, y);
+            f.rect.width = w;
+            f.rect.height = h;
+            return f;
+        }
+        let children = self.items(index, x, y);
+        Fragment {
+            id,
+            rect: Rect {
+                x,
+                y,
+                width: w,
+                height: h,
+            },
+            kind: FragmentKind::Box,
+            children,
+            continues_before: false,
+            continues_after: false,
+            repeated: false,
+        }
+    }
+
+    /// The fragments of a container's items, for its border box at (x, y).
+    fn items(&mut self, index: usize, x: f32, y: f32) -> Vec<Fragment> {
+        let children = self.nodes[index].children.clone();
+        children
+            .into_iter()
+            .map(|c| {
+                let l = self.nodes[c].layout;
+                self.fragment(c, x + l.location.x, y + l.location.y)
+            })
+            .collect()
+    }
+}
+
+struct ChildIter<'t>(std::slice::Iter<'t, usize>);
+
+impl Iterator for ChildIter<'_> {
+    type Item = NodeId;
+    fn next(&mut self) -> Option<NodeId> {
+        self.0.next().map(|&c| NodeId::from(c))
+    }
+}
+
+impl TraversePartialTree for Tree<'_, '_> {
+    type ChildIter<'t>
+        = ChildIter<'t>
+    where
+        Self: 't;
+
+    fn child_ids(&self, node: NodeId) -> Self::ChildIter<'_> {
+        ChildIter(self.nodes[usize::from(node)].children.iter())
+    }
+
+    fn child_count(&self, node: NodeId) -> usize {
+        self.nodes[usize::from(node)].children.len()
+    }
+
+    fn get_child_id(&self, node: NodeId, index: usize) -> NodeId {
+        NodeId::from(self.nodes[usize::from(node)].children[index])
+    }
+}
+
+impl TraverseTree for Tree<'_, '_> {}
+
+impl LayoutPartialTree for Tree<'_, '_> {
+    type CoreContainerStyle<'t>
+        = &'t Style
+    where
+        Self: 't;
+    type CustomIdent = String;
+
+    fn get_core_container_style(&self, node: NodeId) -> Self::CoreContainerStyle<'_> {
+        &self.nodes[usize::from(node)].style
+    }
+
+    fn resolve_calc_value(&self, handle: CalcHandle, basis: f32) -> f32 {
+        resolve_calc(&self.calcs, handle, basis)
+    }
+
+    fn set_unrounded_layout(&mut self, node: NodeId, layout: &taffy::Layout) {
+        self.nodes[usize::from(node)].layout = *layout;
+    }
+
+    fn compute_child_layout(&mut self, node: NodeId, inputs: LayoutInput) -> LayoutOutput {
+        taffy::compute_cached_layout(self, node, inputs, |tree, node, inputs| {
+            let index = usize::from(node);
+            match tree.nodes[index].kind {
+                Kind::Flex => taffy::compute_flexbox_layout(tree, node, inputs),
+                Kind::Grid => taffy::compute_grid_layout(tree, node, inputs),
+                Kind::Leaf => tree.leaf(index, inputs),
+            }
+        })
+    }
+}
+
+impl CacheTree for Tree<'_, '_> {
+    fn cache_get(&self, node: NodeId, inputs: &LayoutInput) -> Option<LayoutOutput> {
+        self.nodes[usize::from(node)].cache.get(inputs)
+    }
+
+    fn cache_store(&mut self, node: NodeId, inputs: &LayoutInput, output: LayoutOutput) {
+        self.nodes[usize::from(node)].cache.store(inputs, output);
+    }
+
+    fn cache_clear(&mut self, node: NodeId) {
+        self.nodes[usize::from(node)].cache.clear();
+    }
+}
+
+impl LayoutFlexboxContainer for Tree<'_, '_> {
+    type FlexboxContainerStyle<'t>
+        = &'t Style
+    where
+        Self: 't;
+    type FlexboxItemStyle<'t>
+        = &'t Style
+    where
+        Self: 't;
+
+    fn get_flexbox_container_style(&self, node: NodeId) -> Self::FlexboxContainerStyle<'_> {
+        &self.nodes[usize::from(node)].style
+    }
+
+    fn get_flexbox_child_style(&self, node: NodeId) -> Self::FlexboxItemStyle<'_> {
+        &self.nodes[usize::from(node)].style
+    }
+}
+
+impl LayoutGridContainer for Tree<'_, '_> {
+    type GridContainerStyle<'t>
+        = &'t Style
+    where
+        Self: 't;
+    type GridItemStyle<'t>
+        = &'t Style
+    where
+        Self: 't;
+
+    fn get_grid_container_style(&self, node: NodeId) -> Self::GridContainerStyle<'_> {
+        &self.nodes[usize::from(node)].style
+    }
+
+    fn get_grid_child_style(&self, node: NodeId) -> Self::GridItemStyle<'_> {
+        &self.nodes[usize::from(node)].style
+    }
+}
+
+/// Groups items into pieces: items whose vertical extents overlap share a piece.
+/// `head` is the container's top border and padding.
+fn pieces(mut items: Vec<Fragment>, head: f32) -> (Vec<Piece>, f32) {
+    items.sort_by(|a, b| a.rect.y.total_cmp(&b.rect.y));
+    let mut out: Vec<(f32, f32, Vec<Fragment>)> = Vec::new();
+    for f in items {
+        let (top, bottom) = (f.rect.y, f.rect.y + f.rect.height);
+        match out.last_mut() {
+            Some((_, b, group)) if top < *b - 0.01 => {
+                *b = b.max(bottom);
+                group.push(f);
+            }
+            _ => out.push((top, bottom, vec![f])),
+        }
+    }
+    let mut previous = head;
+    let mut result = Vec::with_capacity(out.len());
+    for (top, bottom, mut group) in out {
+        for f in &mut group {
+            f.translate(0.0, -top);
+        }
+        result.push(Piece {
+            gap_before: (top - previous).max(0.0),
+            height: bottom - top,
+            fragments: group,
+        });
+        previous = previous.max(bottom);
+    }
+    (result, previous)
+}
+
+impl Engine<'_> {
+    /// Min-content and max-content widths of a flex or grid container's content box.
+    pub(super) fn flex_grid_intrinsic(&mut self, id: BoxId) -> (f32, f32) {
+        let s = self.tree.get(id).style.clone();
+        let b = border_widths(&s);
+        let p = paddings(&s, 0.0);
+        let edges = b.left + b.right + p.left + p.right;
+        let mut size = |available| {
+            let mut tree = Tree::new(self);
+            tree.build(id);
+            let out = tree.run(None, available, None, RunMode::ComputeSize);
+            (out.size.width - edges).max(0.0)
+        };
+        let min = size(AvailableSpace::MinContent);
+        let max = size(AvailableSpace::MaxContent);
+        (min, max.max(min))
+    }
+
+    /// Lays out a flex or grid container into the flow.
+    pub(super) fn layout_flex_grid(
+        &mut self,
+        flow: &mut Flow,
+        id: BoxId,
+        cb_x: f32,
+        cb_width: f32,
+        next: Option<BoxId>,
+    ) {
+        let b = self.tree.get(id);
+        let s = b.style.clone();
+        let shrink = b.is_inline_level() || b.is_out_of_flow();
+        let h = self.horizontal(id, cb_width, shrink);
+        let x = cb_x + h.margin_left;
+        let width = h.border_box();
+        let head = h.border.top + h.padding.top;
+
+        let (items, height) = {
+            let mut tree = Tree::new(self);
+            tree.build(id);
+            let out = tree.run(
+                Some(width),
+                AvailableSpace::Definite(width),
+                Some(cb_width),
+                RunMode::PerformLayout,
+            );
+            (tree.items(0, x, 0.0), out.size.height)
+        };
+
+        if matches!(
+            s.break_before,
+            BreakBetween::Page
+                | BreakBetween::Left
+                | BreakBetween::Right
+                | BreakBetween::Recto
+                | BreakBetween::Verso
+        ) {
+            flow.pending_break = Some(s.break_before);
+        }
+        flow.apply_pending_break(self.page_rules);
+        flow.margin.add(lpa(&s.margin_top, cb_width).unwrap_or(0.0));
+
+        let (pieces, bottom) = pieces(items, head);
+        if flow.fragmentable && flow.placed {
+            let avoid_inside = !matches!(s.break_inside, BreakInside::Auto);
+            let avoid_after =
+                matches!(s.break_after, BreakBetween::Avoid | BreakBetween::AvoidPage);
+            let mut needed = if avoid_inside {
+                height
+            } else {
+                pieces
+                    .first()
+                    .map_or(height, |p| head + p.gap_before + p.height)
+            };
+            if avoid_after && let Some(n) = next {
+                needed = height + self.tree.get(n).style.line_height_px();
+            }
+            let page = flow.geometry.content_height();
+            if needed + flow.margin.collapsed() > flow.remaining() && needed <= page {
+                flow.page_break(self.page_rules);
+            }
+        }
+        flow.stack.push(Open {
+            id,
+            x,
+            width,
+            start: None,
+            consumed: 0.0,
+            continues_before: false,
+            children: Vec::new(),
+        });
+        flow.resolve_margin();
+        flow.y += head;
+        flow.placed = true;
+        self.place_pieces(flow, pieces, &[], &[], head);
+
+        // The rest of the container: free space at the end, padding and border.
+        let mut tail = (height - bottom).max(0.0);
+        while flow.fragmentable && tail > 0.0 && flow.y + tail > flow.limit {
+            tail -= flow.remaining();
+            flow.y = flow.limit;
+            flow.page_break(self.page_rules);
+        }
+        flow.y += tail;
+
+        let open = flow.stack.pop().expect("open container");
+        let start = open.start.unwrap_or(flow.y);
+        flow.push_fragment(Fragment {
+            id,
+            rect: Rect {
+                x: open.x,
+                y: start,
+                width: open.width,
+                height: (flow.y - start).max(0.0),
+            },
+            kind: FragmentKind::Box,
+            children: open.children,
+            continues_before: open.continues_before,
+            continues_after: false,
+            repeated: false,
+        });
+        flow.margin
+            .add(lpa(&s.margin_bottom, cb_width).unwrap_or(0.0));
+        self.after_break(flow, &s);
+    }
+}

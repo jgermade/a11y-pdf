@@ -387,3 +387,37 @@ fn repeated_table_headers_are_artifacts() {
         "{dump}"
     );
 }
+
+#[test]
+fn flex_and_grid_follow_source_order() {
+    let out = render(
+        "<div style='display: flex; gap: 1em'><p>One</p><p>Two</p></div>
+         <div style='display: grid; grid-template-columns: 1fr 1fr'><h1>Head</h1>
+         <p>Body</p></div>",
+    );
+    assert_pdf_ua(&out);
+    assert_eq!(
+        dump(&out),
+        "Document Lang=\"en\"
+  P #1
+  P #1
+  H1 T=\"Head\" #1
+  P #1
+"
+    );
+    // Items shown in another order are reported; the PDF keeps the source order.
+    let out = render(
+        "<h1>Title</h1><div style='display: flex; flex-direction: row-reverse'><p>First</p>
+         <p>Second</p></div><div style='display: grid'><p style='order: 1'>Late</p>
+         <p>Early</p></div>",
+    );
+    assert!(out.pdf_ua);
+    let issues: Vec<(&str, Severity)> = out
+        .accessibility
+        .iter()
+        .map(|i| (i.rule, i.severity))
+        .collect();
+    assert_eq!(issues, [("wcag-1.3.2", Severity::Warning)]);
+    assert!(out.accessibility[0].message.starts_with("2 flex"));
+    assert_eq!(check(&out), Vec::<&str>::new());
+}

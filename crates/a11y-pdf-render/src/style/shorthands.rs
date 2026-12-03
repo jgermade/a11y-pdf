@@ -104,6 +104,23 @@ pub fn expand(name: &str, value: &str) -> Option<Vec<(String, String)>> {
         }
         "page-break-inside" => vec![("break-inside".into(), value.into())],
         "word-wrap" => vec![("overflow-wrap".into(), value.into())],
+        "grid-row" => grid_line_pair("grid-row", value, global),
+        "grid-column" => grid_line_pair("grid-column", value, global),
+        "grid-area" => grid_area(value, global),
+        "grid-template" => grid_template(value, global),
+        "grid" => {
+            let mut out = grid_template(value, global);
+            if !out.is_empty() {
+                let reset = if global { value } else { "initial" };
+                for n in ["grid-auto-rows", "grid-auto-columns", "grid-auto-flow"] {
+                    out.push((n.into(), reset.into()));
+                }
+            }
+            out
+        }
+        "place-items" => pair("align-items", "justify-items", &parts, value, global),
+        "place-self" => pair("align-self", "justify-self", &parts, value, global),
+        "place-content" => pair("align-content", "justify-content", &parts, value, global),
         "grid-row-gap" => vec![("row-gap".into(), value.into())],
         "grid-column-gap" => vec![("column-gap".into(), value.into())],
         _ if super::properties::is_inherited(name).is_some() => one(name),
@@ -394,4 +411,156 @@ fn flex_flow(parts: &[String], global: bool, value: &str) -> Vec<(String, String
         }
     }
     vec![("flex-direction".into(), dir), ("flex-wrap".into(), wrap)]
+}
+
+/// `place-*`: the first value for the first longhand, the second (or the first) for
+/// the other.
+fn pair(a: &str, b: &str, parts: &[String], value: &str, global: bool) -> Vec<(String, String)> {
+    match parts {
+        _ if global => vec![(a.into(), value.into()), (b.into(), value.into())],
+        [x] => vec![(a.into(), x.clone()), (b.into(), x.clone())],
+        [x, y] => vec![(a.into(), x.clone()), (b.into(), y.clone())],
+        _ => Vec::new(),
+    }
+}
+
+/// Whether a grid line value is a lone custom identifier, which an omitted end copies.
+fn lone_ident(v: &str) -> bool {
+    let v = v.trim();
+    !v.is_empty()
+        && !v.contains(char::is_whitespace)
+        && v.starts_with(|c: char| c.is_alphabetic() || c == '_' || c == '-')
+        && v.parse::<i32>().is_err()
+        && !v.eq_ignore_ascii_case("auto")
+        && !v.eq_ignore_ascii_case("span")
+}
+
+/// Splits at the top-level slashes (outside quotes and parentheses).
+fn slash_parts(value: &str) -> Vec<String> {
+    let mut out = vec![String::new()];
+    let mut depth = 0i32;
+    let mut quote: Option<char> = None;
+    for c in value.chars() {
+        match (quote, c) {
+            (Some(q), _) if c == q => quote = None,
+            (Some(_), _) => {}
+            (None, '"' | '\'') => quote = Some(c),
+            (None, '(' | '[') => depth += 1,
+            (None, ')' | ']') => depth -= 1,
+            (None, '/') if depth == 0 => {
+                out.push(String::new());
+                continue;
+            }
+            _ => {}
+        }
+        if let Some(last) = out.last_mut() {
+            last.push(c);
+        }
+    }
+    out.into_iter().map(|s| s.trim().to_owned()).collect()
+}
+
+/// `grid-row` and `grid-column`.
+fn grid_line_pair(name: &str, value: &str, global: bool) -> Vec<(String, String)> {
+    let (start, end) = (format!("{name}-start"), format!("{name}-end"));
+    if global {
+        return vec![(start, value.into()), (end, value.into())];
+    }
+    match slash_parts(value).as_slice() {
+        [a] => {
+            let e = if lone_ident(a) {
+                a.clone()
+            } else {
+                "auto".into()
+            };
+            vec![(start, a.clone()), (end, e)]
+        }
+        [a, b] => vec![(start, a.clone()), (end, b.clone())],
+        _ => Vec::new(),
+    }
+}
+
+/// `grid-area`: row start, column start, row end, column end; omitted identifiers are
+/// copied from the start lines.
+fn grid_area(value: &str, global: bool) -> Vec<(String, String)> {
+    let names = [
+        "grid-row-start",
+        "grid-column-start",
+        "grid-row-end",
+        "grid-column-end",
+    ];
+    if global {
+        return names.iter().map(|n| ((*n).into(), value.into())).collect();
+    }
+    let parts = slash_parts(value);
+    if parts.is_empty() || parts.len() > 4 || parts.iter().any(String::is_empty) {
+        return Vec::new();
+    }
+    let copy = |v: &String| {
+        if lone_ident(v) {
+            v.clone()
+        } else {
+            "auto".to_owned()
+        }
+    };
+    let rs = parts[0].clone();
+    let cs = parts.get(1).cloned().unwrap_or_else(|| copy(&rs));
+    let re = parts.get(2).cloned().unwrap_or_else(|| copy(&rs));
+    let ce = parts.get(3).cloned().unwrap_or_else(|| copy(&cs));
+    names
+        .iter()
+        .map(|n| (*n).to_owned())
+        .zip([rs, cs, re, ce])
+        .collect()
+}
+
+/// `grid-template` (and the template part of `grid`): `none`, `<rows> / <columns>`, or
+/// area strings each followed by an optional row size, then `/ <columns>`. Line names
+/// around area strings are not supported and make the declaration invalid.
+fn grid_template(value: &str, global: bool) -> Vec<(String, String)> {
+    let names = [
+        "grid-template-rows",
+        "grid-template-columns",
+        "grid-template-areas",
+    ];
+    let all = |v: &str| names.iter().map(|n| ((*n).into(), v.into())).collect();
+    if global {
+        return all(value);
+    }
+    if value.trim().eq_ignore_ascii_case("none") {
+        return all("none");
+    }
+    let parts = slash_parts(value);
+    let (rows, columns) = match parts.as_slice() {
+        [r] => (r.clone(), None),
+        [r, c] => (r.clone(), Some(c.clone())),
+        _ => return Vec::new(),
+    };
+    if !rows.contains(['"', '\'']) {
+        let Some(columns) = columns else {
+            return Vec::new();
+        };
+        return vec![
+            (names[0].into(), rows),
+            (names[1].into(), columns),
+            (names[2].into(), "none".into()),
+        ];
+    }
+    let mut strings: Vec<String> = Vec::new();
+    let mut sizes: Vec<String> = Vec::new();
+    for token in components(&rows) {
+        if token.starts_with(['"', '\'']) {
+            strings.push(token);
+            sizes.push("auto".into());
+        } else if token.starts_with('[') || token.ends_with(']') || strings.is_empty() {
+            return Vec::new();
+        } else if let Some(last) = sizes.last_mut() {
+            *last = token;
+        }
+    }
+    vec![
+        (names[0].into(), sizes.join(" ")),
+        (names[1].into(), columns.unwrap_or_else(|| "none".into())),
+        (names[2].into(), strings.join(" ")),
+    ]
 }

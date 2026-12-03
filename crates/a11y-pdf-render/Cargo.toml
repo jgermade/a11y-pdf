@@ -25,6 +25,7 @@ krilla = { version = "0.8.2", default-features = false, features = ["raster-imag
 parley = { version = "0.14", default-features = false, features = ["std"] }
 precomputed-hash = "0.1"
 selectors = "0.43.0"
+taffy = { version = "0.16.1", default-features = false, features = ["std", "flexbox", "grid", "block_layout", "calc", "content_size"] }
 
 [dev-dependencies]
 a11y-pdf-check = { path = "../a11y-pdf-check" }
