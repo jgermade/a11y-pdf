@@ -1,13 +1,18 @@
-//! PDF output with `krilla`: pages, text, backgrounds, borders and images.
+//! PDF output with `krilla`: pages, text, backgrounds, borders, images, the structure
+//! tree, link annotations and the outline.
 //!
-//! The output is not tagged yet (the structure tree is the next step), so it is not
-//! PDF/UA yet. Text is written with real fonts (subset and embedded by `krilla`) and
-//! with the source text of every glyph cluster, so it can be extracted and searched.
+//! The output is tagged PDF built from the semantics of the HTML (see [`crate::tagging`]).
+//! When the document has no accessibility errors it is written as PDF/UA-1 and checked
+//! by `krilla`'s PDF/UA-1 validator as well. Text is written with real fonts (subset and
+//! embedded by `krilla`) and with the source text of every glyph cluster, so it can be
+//! extracted and searched.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use krilla::color::rgb;
+use krilla::configure::{Accessibility, ConfigurationBuilder, ValidationError};
+use krilla::error::KrillaError;
 use krilla::geom::{PathBuilder, Point, Rect as KRect, Size, Transform};
 use krilla::image::Image;
 use krilla::metadata::Metadata;
@@ -16,16 +21,16 @@ use krilla::page::PageSettings;
 use krilla::paint::{Fill, FillRule, Stroke, StrokeDash};
 use krilla::surface::Surface;
 use krilla::text::{Font, GlyphId, KrillaGlyph};
-use krilla::{Data, Document};
+use krilla::{Data, Document, SerializeSettings};
 
 use crate::boxes::{BoxKind, BoxTree, Replaced};
-use crate::dom::NodeData;
 use crate::layout::{
     Fragment, FragmentKind, LayoutOptions, PagedLayout, border_widths, layout_document, paddings,
 };
 use crate::style::properties::{BorderStyle, Visibility};
 use crate::style::values::Rgba;
 use crate::style::{StyleOptions, StyledDocument, style_document};
+use crate::tagging::{AccessibilityIssue, Severity, Tagger};
 use crate::text::{FontDb, FontFaceDiagnostics, GlyphRun, LineItem, TextContext};
 
 /// CSS pixels to PDF points.
@@ -39,45 +44,154 @@ pub type ResourceLoadFn<'a> = dyn Fn(&str) -> Option<Vec<u8>> + 'a;
 pub struct PdfOptions<'a> {
     /// Decoded images by `src`; images not in the map are left empty.
     pub images: Option<&'a HashMap<String, Image>>,
+    /// Write PDF/UA-1 when the document has no accessibility errors.
+    pub pdf_ua: bool,
 }
 
-/// Writes a laid-out document as PDF.
+/// A written PDF.
+#[derive(Debug, Clone, Default)]
+pub struct PdfOutput {
+    /// The PDF file.
+    pub pdf: Vec<u8>,
+    /// Whether it was written (and validated) as PDF/UA-1.
+    pub pdf_ua: bool,
+    /// Accessibility problems of the document.
+    pub issues: Vec<AccessibilityIssue>,
+}
+
+/// Writes a laid-out document as tagged PDF.
+///
+/// With [`PdfOptions::pdf_ua`], a document without accessibility errors is written as
+/// PDF/UA-1; when `krilla`'s validator still rejects it, the PDF is written again without
+/// PDF/UA-1 and the reasons are added to the issues.
 pub fn write_pdf(
     doc: &StyledDocument,
     tree: &BoxTree,
     layout: &PagedLayout,
     options: &PdfOptions,
-) -> Result<Vec<u8>, String> {
-    let mut document = Document::new();
+) -> Result<PdfOutput, String> {
+    match write(doc, tree, layout, options, options.pdf_ua) {
+        Ok(out) => Ok(out),
+        Err(KrillaError::Validation(errors)) => {
+            let mut out = write(doc, tree, layout, options, false).map_err(describe_error)?;
+            for issue in errors.iter().map(|(e, _)| validation_issue(e)) {
+                if !out.issues.contains(&issue) {
+                    out.issues.push(issue);
+                }
+            }
+            Ok(out)
+        }
+        Err(e) => Err(describe_error(e)),
+    }
+}
+
+fn describe_error(e: KrillaError) -> String {
+    match e {
+        KrillaError::Font(_, message) => format!("font error: {message}"),
+        KrillaError::Validation(errors) => {
+            let reasons: Vec<String> = errors
+                .iter()
+                .map(|(e, _)| validation_issue(e).message)
+                .collect();
+            format!("validation failed: {}", reasons.join("; "))
+        }
+        other => format!("{other:?}"),
+    }
+}
+
+/// An error of `krilla`'s PDF/UA-1 validator as an accessibility issue.
+fn validation_issue(e: &ValidationError) -> AccessibilityIssue {
+    let (rule, message) = match e {
+        ValidationError::RestrictedLicense(_) => (
+            "ua1-7.21.4.1",
+            "a font's license does not allow embedding it".to_owned(),
+        ),
+        ValidationError::NoDocumentTitle => ("ua1-7.1-9", "the document has no title".to_owned()),
+        ValidationError::MissingHeadingTitle => ("ua1-7.4.2-1", "a heading has no text".to_owned()),
+        ValidationError::MissingAltText(_) => {
+            ("ua1-7.3-1", "a figure has no alternative text".to_owned())
+        }
+        ValidationError::MissingAnnotationAltText(_) => {
+            ("ua1-7.18.1-2", "a link has no text or label".to_owned())
+        }
+        other => {
+            let debug = format!("{other:?}");
+            let kind = debug.split('(').next().unwrap_or(&debug).to_owned();
+            ("ua1", format!("rejected by the PDF/UA-1 validator: {kind}"))
+        }
+    };
+    AccessibilityIssue {
+        rule,
+        severity: Severity::Error,
+        message,
+    }
+}
+
+fn write(
+    doc: &StyledDocument,
+    tree: &BoxTree,
+    layout: &PagedLayout,
+    options: &PdfOptions,
+    pdf_ua: bool,
+) -> Result<PdfOutput, KrillaError> {
+    let mut tagger = Tagger::new(doc, tree, layout);
+    let pdf_ua = pdf_ua && !tagger.issues.iter().any(|i| i.severity == Severity::Error);
+    let mut settings = SerializeSettings {
+        enable_tagging: true,
+        ..SerializeSettings::default()
+    };
+    if pdf_ua {
+        settings.configuration = ConfigurationBuilder::new()
+            .with_accessibility_validator(Accessibility::UA1)
+            .finish()
+            .expect("PDF/UA-1 alone is a valid configuration");
+    }
+    let mut document = Document::new_with(settings);
     let mut painter = Painter {
         tree,
         fonts: HashMap::new(),
         images: options.images,
+        tagger: &mut tagger,
     };
     let canvas = canvas_background(doc, tree);
-    for page in &layout.pages {
+    for (index, page) in layout.pages.iter().enumerate() {
         let g = &page.geometry;
+        // Sizes are checked by the caller of `start_page_with`; fall back to A4.
         let settings = PageSettings::from_wh(g.width * PT_PER_PX, g.height * PT_PER_PX)
-            .ok_or_else(|| format!("invalid page size {}x{}", g.width, g.height))?;
+            .unwrap_or_else(|| PageSettings::from_wh(595.0, 842.0).unwrap());
+        painter.tagger.set_page(index);
         let mut pdf_page = document.start_page_with(settings);
         let mut surface = pdf_page.surface();
         surface.push_transform(&Transform::from_scale(PT_PER_PX, PT_PER_PX));
         if let Some(color) = canvas {
+            Tagger::start_artifact(&mut surface);
             fill_rect(&mut surface, 0.0, 0.0, g.width, g.height, color);
+            surface.end_tagged();
         }
         for f in &page.fragments {
             painter.paint(&mut surface, f, g.width);
         }
         surface.pop();
         surface.finish();
+        for (node, order, annotation) in painter.tagger.take_link_annotations() {
+            let id = pdf_page.add_tagged_annotation(annotation);
+            painter.tagger.add_annotation(node, order, id);
+        }
         pdf_page.finish();
     }
-    document.set_metadata(metadata(doc));
-    document.finish().map_err(|e| format!("{e:?}"))
+    document.set_metadata(metadata(doc, tagger.lang()));
+    document.set_outline(tagger.outline());
+    document.set_tag_tree(tagger.tag_tree());
+    let pdf = document.finish()?;
+    Ok(PdfOutput {
+        pdf,
+        pdf_ua,
+        issues: tagger.issues,
+    })
 }
 
 /// The document title (`<title>`) and language (`lang` of the root element).
-fn metadata(doc: &StyledDocument) -> Metadata {
+fn metadata(doc: &StyledDocument, lang: Option<&str>) -> Metadata {
     let d = &doc.document;
     let mut m = Metadata::new().producer("a11y-pdf".to_owned());
     if let Some(title) = d.find_html("title") {
@@ -87,15 +201,11 @@ fn metadata(doc: &StyledDocument) -> Metadata {
             m = m.title(title);
         }
     }
-    if let Some(root) = d.document_element()
-        && let NodeData::Element(e) = &d.node(root).data
-        && let Some(lang) = e.attr("lang").filter(|l| !l.trim().is_empty())
-    {
-        m = m.language(lang.trim().to_owned());
+    if let Some(lang) = lang {
+        m = m.language(lang.to_owned());
     }
     m
 }
-
 /// The root's background (or the body's, when the root has none) covers the page.
 fn canvas_background(doc: &StyledDocument, tree: &BoxTree) -> Option<Rgba> {
     let root = tree.root?;
@@ -113,10 +223,11 @@ fn canvas_background(doc: &StyledDocument, tree: &BoxTree) -> Option<Rgba> {
     (bg.a > 0.0).then_some(bg)
 }
 
-struct Painter<'a> {
+struct Painter<'a, 't> {
     tree: &'a BoxTree,
     fonts: HashMap<(u64, u32), Option<Font>>,
     images: Option<&'a HashMap<String, Image>>,
+    tagger: &'t mut Tagger<'a>,
 }
 
 fn fill(color: Rgba) -> Fill {
@@ -178,7 +289,7 @@ fn stroke_line(
     surface.set_stroke(None);
 }
 
-impl Painter<'_> {
+impl Painter<'_, '_> {
     fn font(&mut self, run: &GlyphRun) -> Option<Font> {
         self.fonts
             .entry((run.font.id(), run.font_index))
@@ -203,18 +314,20 @@ impl Painter<'_> {
             FragmentKind::Line { line, .. } => {
                 for item in &line.items {
                     if let LineItem::Glyphs(run) = item {
-                        self.paint_run(surface, f.rect.x, f.rect.y, run);
+                        self.paint_run(surface, f, run);
                     }
                 }
             }
             FragmentKind::Box => {
                 let r = f.rect;
                 let is_root = self.tree.root == Some(f.id);
-                if visible && !is_root {
-                    fill_rect(surface, r.x, r.y, r.width, r.height, s.background_color);
-                }
                 if visible {
+                    Tagger::start_artifact(surface);
+                    if !is_root {
+                        fill_rect(surface, r.x, r.y, r.width, r.height, s.background_color);
+                    }
                     self.paint_borders(surface, f);
+                    surface.end_tagged();
                 }
                 if visible
                     && let BoxKind::Replaced(Replaced::Image { src: Some(src), .. }) = &b.kind
@@ -226,16 +339,25 @@ impl Painter<'_> {
                     let y = r.y + border.top + padding.top;
                     let w = r.width - border.left - border.right - padding.left - padding.right;
                     let h = r.height - border.top - border.bottom - padding.top - padding.bottom;
-                    if let Some(size) = Size::from_wh(w, h) {
+                    if let Some(size) = Size::from_wh(w, h)
+                        && let Some(rect) = KRect::from_xywh(x, y, w, h)
+                    {
+                        self.tagger.start(surface, f.id, rect);
                         surface.push_transform(&Transform::from_translate(x, y));
                         surface.draw_image(image.clone(), size);
                         surface.pop();
+                        surface.end_tagged();
                     }
                 }
             }
         }
         for c in &f.children {
             self.paint(surface, c, f.rect.width);
+        }
+        if matches!(f.kind, FragmentKind::Box)
+            && let Some(rect) = KRect::from_xywh(f.rect.x, f.rect.y, f.rect.width, f.rect.height)
+        {
+            self.tagger.mark_empty_cell(surface, f.id, rect);
         }
         if opacity < 1.0 {
             surface.pop();
@@ -308,7 +430,8 @@ impl Painter<'_> {
         }
     }
 
-    fn paint_run(&mut self, surface: &mut Surface, x: f32, y: f32, run: &GlyphRun) {
+    fn paint_run(&mut self, surface: &mut Surface, line: &Fragment, run: &GlyphRun) {
+        let (x, y) = (line.rect.x, line.rect.y);
         let s = &self.tree.get(run.id).style;
         if s.visibility != Visibility::Visible || run.glyphs.is_empty() {
             return;
@@ -343,6 +466,21 @@ impl Painter<'_> {
             opacity: NormalizedF32::new(s.color.a.clamp(0.0, 1.0)).unwrap_or(NormalizedF32::ONE),
             ..Stroke::default()
         }));
+        let left = start_x;
+        let right = x + run
+            .glyphs
+            .iter()
+            .map(|g| g.x + g.advance)
+            .fold(f32::MIN, f32::max);
+        let area = KRect::from_xywh(
+            left,
+            y,
+            (right - left).max(0.01),
+            line.rect.height.max(0.01),
+        );
+        if let Some(area) = area {
+            self.tagger.start(surface, run.id, area);
+        }
         let skew = run.synthetic_skew.map(|deg| deg.to_radians().tan());
         if let Some(k) = skew {
             surface.push_transform(&Transform::from_row(1.0, 0.0, -k, 1.0, k * baseline, 0.0));
@@ -359,14 +497,15 @@ impl Painter<'_> {
             surface.pop();
         }
         surface.set_stroke(None);
+        if area.is_some() {
+            surface.end_tagged();
+        }
 
-        let left = start_x;
-        let right = x + run
-            .glyphs
-            .iter()
-            .map(|g| g.x + g.advance)
-            .fold(f32::MIN, f32::max);
         let color = s.text_decoration_color.unwrap_or(s.color);
+        let decorations = [run.underline, run.strikethrough];
+        if decorations.iter().any(Option::is_some) {
+            Tagger::start_artifact(surface);
+        }
         for (offset, thickness) in [run.underline, run.strikethrough].into_iter().flatten() {
             fill_rect(
                 surface,
@@ -376,6 +515,9 @@ impl Painter<'_> {
                 thickness,
                 color,
             );
+        }
+        if decorations.iter().any(Option::is_some) {
+            surface.end_tagged();
         }
     }
 }
@@ -406,10 +548,14 @@ pub struct RenderOutput {
     pub unloaded_images: Vec<String>,
     /// Style sheets that could not be loaded.
     pub unloaded_stylesheets: Vec<String>,
+    /// Whether the PDF was written (and validated) as PDF/UA-1.
+    pub pdf_ua: bool,
+    /// Accessibility problems of the document.
+    pub accessibility: Vec<AccessibilityIssue>,
 }
 
 /// Renders an HTML document to PDF: parse, style, build boxes, lay out into pages and
-/// write the PDF.
+/// write tagged PDF, as PDF/UA-1 when the document has no accessibility errors.
 pub fn render_html(html: &str, options: &RenderOptions) -> Result<RenderOutput, String> {
     // `data:` URLs are decoded here; other URLs go to the caller's loader.
     let load = |url: &str| {
@@ -468,16 +614,19 @@ pub fn render_html(html: &str, options: &RenderOptions) -> Result<RenderOutput, 
         },
     );
     let missing_glyphs = missing_glyphs(&layout);
-    let pdf = write_pdf(
+    let out = write_pdf(
         &doc,
         &tree,
         &layout,
         &PdfOptions {
             images: Some(&images),
+            pdf_ua: true,
         },
     )?;
     Ok(RenderOutput {
-        pdf,
+        pdf: out.pdf,
+        pdf_ua: out.pdf_ua,
+        accessibility: out.issues,
         pages: layout.pages.len(),
         missing_glyphs,
         fonts: font_faces,
@@ -506,7 +655,7 @@ pub fn decode_image(data: Vec<u8>) -> Option<Image> {
 }
 
 /// The characters without a glyph in a laid-out document, without repeats.
-fn missing_glyphs(layout: &PagedLayout) -> Vec<char> {
+pub(crate) fn missing_glyphs(layout: &PagedLayout) -> Vec<char> {
     // Glyph id 0 is `.notdef`.
     let mut out = Vec::new();
     fn walk(f: &Fragment, out: &mut Vec<char>) {

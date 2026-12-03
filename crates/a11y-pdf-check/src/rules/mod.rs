@@ -134,6 +134,31 @@ impl<'d> Context<'d> {
             .copied()
     }
 
+    /// Whether an element or its descendants have content: marked content that draws
+    /// something, or objects. Content that cannot be found counts as content.
+    pub(crate) fn has_content(&self, id: ElemId) -> bool {
+        let Some(tree) = self.tree.as_ref() else {
+            return true;
+        };
+        let e = tree.elem(id);
+        e.kids.iter().any(|k| match k {
+            StructKid::Elem(c) => self.has_content(*c),
+            StructKid::Object { .. } => true,
+            StructKid::Mcid { mcid, page, stream } => {
+                let page = page.or(e.page);
+                let stream = stream.map_or(ContentStream::Page, ContentStream::Form);
+                let index = self
+                    .pages
+                    .iter()
+                    .position(|p| p.obj.is_some() && p.obj == page);
+                index
+                    .and_then(|i| self.content.pages.get(i))
+                    .and_then(|p| p.mcid(stream, *mcid))
+                    .is_none_or(|m| !m.stats.is_empty())
+            }
+        })
+    }
+
     /// The language of an element: its own `Lang` or the nearest ancestor's.
     pub(crate) fn elem_lang(&self, id: ElemId) -> Option<&str> {
         let tree = self.tree.as_ref()?;
