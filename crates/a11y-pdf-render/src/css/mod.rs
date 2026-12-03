@@ -198,8 +198,9 @@ impl<'i> AtRuleParser<'i> for TopLevel<'_> {
     fn rule_without_block(&mut self, prelude: AtPrelude, _start: &ParserState) -> Result<Rule, ()> {
         match prelude {
             AtPrelude::Import(url) => Ok(Rule::Import(url)),
-            // `@layer a, b;` only declares layer order.
-            AtPrelude::Group => Ok(Rule::Ignored),
+            // `@layer a, b;` only declares layer order; `@namespace` and `@charset` need
+            // no action for HTML documents.
+            AtPrelude::Group | AtPrelude::Ignored => Ok(Rule::Ignored),
             _ => Err(()),
         }
     }

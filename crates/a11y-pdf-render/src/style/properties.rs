@@ -764,13 +764,13 @@ pub enum Content {
 }
 
 fn content<'i>(input: &mut Parser<'i>, _ctx: &ComputeContext) -> PResult<Content> {
-    if let Ok(k) = input.try_parse(ident) {
-        match k.as_str() {
-            "normal" => return Ok(Content::Normal),
-            "none" => return Ok(Content::None),
-            _ => {}
-        }
-        return err();
+    let keyword = input.try_parse(|i| match ident(i)?.as_str() {
+        "normal" => Ok(Content::Normal),
+        "none" => Ok(Content::None),
+        _ => err(),
+    });
+    if let Ok(k) = keyword {
+        return Ok(k);
     }
     let mut items = Vec::new();
     let mut alt = None;
