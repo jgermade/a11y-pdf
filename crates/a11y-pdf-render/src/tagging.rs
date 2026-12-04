@@ -25,7 +25,7 @@ use crate::boxes::{BoxId, BoxKind, BoxTree, Replaced};
 use crate::dom::{Element, NodeId};
 use crate::layout::{Fragment, PagedLayout};
 use crate::style::StyledDocument;
-use crate::style::properties::ListStyleType;
+use crate::style::properties::{CaptionSide, Display, ListStyleType};
 
 /// CSS pixels to PDF points.
 const PT_PER_PX: f32 = 0.75;
@@ -185,6 +185,46 @@ fn normalized(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// The boxes of a subtree in reading order: document order, except that the parts of a
+/// table come in display order (top captions, header, bodies, footer, bottom captions),
+/// as the table structure requires.
+fn reading_order(tree: &BoxTree, root: BoxId) -> Vec<BoxId> {
+    let mut out = Vec::new();
+    let mut stack = vec![root];
+    while let Some(b) = stack.pop() {
+        out.push(b);
+        let node = tree.get(b);
+        let mut children = node.children.clone();
+        if node.kind == BoxKind::Table {
+            let (mut header, mut footer) = (false, false);
+            let rank: Vec<u8> = children
+                .iter()
+                .map(|&c| {
+                    let s = &tree.get(c).style;
+                    match (&tree.get(c).kind, s.display) {
+                        (BoxKind::TableCaption, _) if s.caption_side == CaptionSide::Bottom => 4,
+                        (BoxKind::TableCaption, _) => 0,
+                        (BoxKind::TableRowGroup, Display::TableHeaderGroup) if !header => {
+                            header = true;
+                            1
+                        }
+                        (BoxKind::TableRowGroup, Display::TableFooterGroup) if !footer => {
+                            footer = true;
+                            3
+                        }
+                        _ => 2,
+                    }
+                })
+                .collect();
+            let mut ranked: Vec<(u8, BoxId)> = rank.into_iter().zip(children).collect();
+            ranked.sort_by_key(|(r, _)| *r);
+            children = ranked.into_iter().map(|(_, c)| c).collect();
+        }
+        stack.extend(children.into_iter().rev());
+    }
+    out
+}
+
 fn non_empty(s: Option<&str>) -> Option<String> {
     s.map(normalized).filter(|s| !s.is_empty())
 }
@@ -193,7 +233,10 @@ impl<'a> Tagger<'a> {
     /// Assigns an owner to every box and collects the document's accessibility issues.
     pub(crate) fn new(doc: &'a StyledDocument, tree: &'a BoxTree, layout: &'a PagedLayout) -> Self {
         let mut preorder = vec![usize::MAX; tree.len()];
-        let order = tree.root.map(|r| tree.descendants(r)).unwrap_or_default();
+        let order = tree
+            .root
+            .map(|r| reading_order(tree, r))
+            .unwrap_or_default();
         let mut first_box = HashMap::new();
         for (i, id) in order.iter().enumerate() {
             preorder[id.0] = i;

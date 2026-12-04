@@ -358,3 +358,32 @@ fn table_spans_and_empty_cells() {
         .collect();
     assert_eq!(spans, [(Some(2), None), (None, Some(2))]);
 }
+
+#[test]
+fn repeated_table_headers_are_artifacts() {
+    let rows: String = (0..40)
+        .map(|i| format!("<tr><td>Row {i}</td></tr>"))
+        .collect();
+    let out = render(&format!(
+        "<style>@page {{ size: 300px 300px }}</style><table><thead><tr><th>Head</th></tr>
+         </thead><tfoot><tr><td>Foot</td></tr></tfoot><tbody>{rows}</tbody></table>"
+    ));
+    assert!(out.pages > 1, "{} pages", out.pages);
+    assert_pdf_ua(&out);
+    // The copies on later pages are not in the structure tree: one header row, one
+    // footer row.
+    let dump = dump(&out);
+    assert_eq!(dump.matches("TH ").count(), 1, "{dump}");
+    assert_eq!(
+        dump.matches("TFoot\n      TR\n        TD #1\n").count(),
+        1,
+        "{dump}"
+    );
+    assert_eq!(dump.matches("TD #1").count(), 41, "{dump}");
+    // Display order, although the source has the footer before the body.
+    let at = |s: &str| dump.find(s).unwrap_or(usize::MAX);
+    assert!(
+        at("THead") < at("TBody") && at("TBody") < at("TFoot"),
+        "{dump}"
+    );
+}
