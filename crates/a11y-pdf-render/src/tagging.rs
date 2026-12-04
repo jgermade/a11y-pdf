@@ -23,7 +23,7 @@ use krilla::tagging::{
 
 use crate::boxes::{BoxId, BoxKind, BoxTree, Replaced};
 use crate::dom::{Element, NodeId};
-use crate::layout::{Fragment, PagedLayout};
+use crate::layout::{Fragment, FragmentKind, PagedLayout};
 use crate::style::StyledDocument;
 use crate::style::properties::{CaptionSide, Display, ListStyleType};
 
@@ -370,6 +370,78 @@ impl<'a> Tagger<'a> {
                 ));
             }
         }
+        // Flex and grid items shown in another order than the source order.
+        let reordered = self.reordered_containers();
+        if reordered > 0 {
+            self.issues.push(AccessibilityIssue::warning(
+                "wcag-1.3.2",
+                format!(
+                    "{reordered} flex or grid container(s) show their items in another order \
+                     than the source (order, reversed directions or grid placement); the \
+                     PDF is read in source order: check that it makes sense"
+                ),
+            ));
+        }
+    }
+
+    /// The number of flex and grid containers (outside artifacts) whose items, read top to
+    /// bottom and left to right on the first page they appear on, are not in source order.
+    fn reordered_containers(&mut self) -> usize {
+        type Item = (BoxId, f32, f32, f32);
+        fn walk(f: &Fragment, out: &mut Vec<(BoxId, Vec<Item>)>) {
+            if matches!(f.kind, FragmentKind::Box) && !f.continues_before {
+                let items = f
+                    .children
+                    .iter()
+                    .filter(|c| matches!(c.kind, FragmentKind::Box))
+                    .map(|c| (c.id, c.rect.y, c.rect.y + c.rect.height, c.rect.x))
+                    .collect();
+                out.push((f.id, items));
+            }
+            for c in &f.children {
+                walk(c, out);
+            }
+        }
+        let mut containers = Vec::new();
+        for page in &self.layout.pages {
+            for f in &page.fragments {
+                walk(f, &mut containers);
+            }
+        }
+        let mut count = 0;
+        for (id, mut items) in containers {
+            if !matches!(self.tree.get(id).kind, BoxKind::Flex | BoxKind::Grid)
+                || self.owner(id) == Owner::Artifact
+            {
+                continue;
+            }
+            let source = &self.tree.get(id).children;
+            let index = |b: BoxId| source.iter().position(|&c| c == b);
+            // Rows: items whose vertical extents overlap, read left to right.
+            items.sort_by(|a, b| a.1.total_cmp(&b.1));
+            let mut rows: Vec<(f32, Vec<Item>)> = Vec::new();
+            for item in items {
+                match rows.last_mut() {
+                    Some((bottom, row)) if item.1 < *bottom - 0.01 => {
+                        *bottom = bottom.max(item.2);
+                        row.push(item);
+                    }
+                    _ => rows.push((item.2, vec![item])),
+                }
+            }
+            let order: Vec<Option<usize>> = rows
+                .into_iter()
+                .flat_map(|(_, mut row)| {
+                    row.sort_by(|a, b| a.3.total_cmp(&b.3));
+                    row
+                })
+                .map(|i| index(i.0))
+                .collect();
+            if order.windows(2).any(|w| w[0] > w[1]) {
+                count += 1;
+            }
+        }
+        count
     }
 
     /// The node and its descendants.

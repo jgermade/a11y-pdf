@@ -1,5 +1,6 @@
 //! The style system: collects style sheets, runs the cascade and computes values.
 
+pub mod grid;
 pub mod properties;
 pub mod shorthands;
 pub mod values;

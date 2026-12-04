@@ -7,6 +7,7 @@
 //! border that meets it and cells overlap on their shared lines; row-group and column
 //! backgrounds are not painted; a row taller than a page is split between lines.
 
+use super::pieces::{Piece, bottom_of};
 use super::{
     BreakBetween, BreakInside, Edges, Engine, Flow, Fragment, FragmentKind, Open, Rect,
     border_widths, definite_height, lpa, paddings,
@@ -56,15 +57,6 @@ struct Column {
     percent: Option<f32>,
 }
 
-/// Rows laid out together (rows joined by row-spanning cells), positioned from the
-/// top of the piece.
-#[derive(Debug, Clone)]
-struct Piece {
-    height: f32,
-    fragments: Vec<Fragment>,
-    section: Section,
-}
-
 fn span_attr(engine: &Engine, id: BoxId, name: &str) -> Option<usize> {
     let b = engine.tree.get(id);
     let e = b.node.and_then(|n| engine.doc.document.element(n))?;
@@ -83,111 +75,6 @@ fn fixed_px(v: &LengthPercentageAuto) -> Option<f32> {
     match v {
         LengthPercentageAuto::Value(l) if !l.has_percentage() => Some(l.px),
         _ => None,
-    }
-}
-
-/// The border box of a fragment list: its height from 0.
-fn bottom_of(fragments: &[Fragment]) -> f32 {
-    fragments
-        .iter()
-        .map(|f| f.rect.y + f.rect.height)
-        .fold(0.0, f32::max)
-}
-
-impl Fragment {
-    /// Baseline of the first line in the fragment, from the page top.
-    fn first_baseline(&self) -> Option<f32> {
-        if let FragmentKind::Line { line, .. } = &self.kind {
-            return Some(self.rect.y + line.baseline);
-        }
-        self.children.iter().find_map(Fragment::first_baseline)
-    }
-
-    fn mark_repeated(mut self) -> Fragment {
-        self.repeated = true;
-        self
-    }
-}
-
-/// Splits fragments (positioned from 0) at `cut`: what ends above the cut, and what
-/// continues below it. Lines and other leaves that straddle the cut move down whole.
-fn split(fragments: Vec<Fragment>, cut: f32) -> (Vec<Fragment>, Vec<Fragment>) {
-    let mut first = Vec::new();
-    let mut rest = Vec::new();
-    for f in fragments {
-        let (a, b) = split_one(f, cut);
-        first.extend(a);
-        rest.extend(b);
-    }
-    (first, rest)
-}
-
-fn split_one(f: Fragment, cut: f32) -> (Option<Fragment>, Option<Fragment>) {
-    let bottom = f.rect.y + f.rect.height;
-    if bottom <= cut + 0.01 {
-        return (Some(f), None);
-    }
-    if f.rect.y >= cut - 0.01 || matches!(f.kind, FragmentKind::Line { .. }) {
-        return (None, Some(f));
-    }
-    let (a, b) = split(f.children.clone(), cut);
-    let upper = Fragment {
-        rect: Rect {
-            height: cut - f.rect.y,
-            ..f.rect
-        },
-        children: a,
-        continues_after: true,
-        ..f.clone()
-    };
-    let lower = Fragment {
-        rect: Rect {
-            y: cut,
-            height: bottom - cut,
-            ..f.rect
-        },
-        children: b,
-        continues_before: true,
-        ..f
-    };
-    (Some(upper), Some(lower))
-}
-
-/// Whether any line or other leaf is among the fragments.
-fn has_leaf(fragments: &[Fragment]) -> bool {
-    fragments
-        .iter()
-        .any(|f| matches!(f.kind, FragmentKind::Line { .. }) || has_leaf(&f.children))
-}
-
-/// Moves the continuation of a split up: content moves up so the first line that did
-/// not fit starts at the top, and boxes that were split start at 0.
-fn normalize_rest(rest: &mut [Fragment], cut: f32) {
-    fn min_leaf(f: &Fragment) -> f32 {
-        if matches!(f.kind, FragmentKind::Line { .. }) || f.children.is_empty() {
-            return f.rect.y;
-        }
-        f.children
-            .iter()
-            .map(min_leaf)
-            .fold(f32::INFINITY, f32::min)
-    }
-    fn fix_tops(f: &mut Fragment, top: f32) {
-        if f.continues_before
-            && matches!(f.kind, FragmentKind::Box)
-            && (f.rect.y - top).abs() < 0.01
-        {
-            f.rect.height += f.rect.y;
-            f.rect.y = 0.0;
-        }
-        for c in &mut f.children {
-            fix_tops(c, top);
-        }
-    }
-    let shift = rest.iter().map(min_leaf).fold(cut, f32::min).max(0.0);
-    for f in rest.iter_mut() {
-        f.translate(0.0, -shift);
-        fix_tops(f, cut - shift);
     }
 }
 
@@ -540,7 +427,7 @@ impl Engine<'_> {
     }
 
     /// Lays out a cell at a border-box width, unfragmented, with its top-left at 0.
-    fn layout_cell(&mut self, cell: BoxId, width: f32) -> Fragment {
+    pub(super) fn layout_cell(&mut self, cell: BoxId, width: f32) -> Fragment {
         self.forced_width.insert(cell, width);
         let mut flow = Flow::unfragmented();
         self.layout_block(&mut flow, cell, 0.0, width, true, None);
@@ -819,7 +706,7 @@ impl Engine<'_> {
         } else {
             col_x.last().copied().unwrap_or(content_x)
         };
-        let mut pieces: Vec<Piece> = Vec::new();
+        let mut pieces: Vec<(Section, Piece)> = Vec::new();
         let mut r = 0;
         while r < rows {
             let mut end = r;
@@ -855,11 +742,14 @@ impl Engine<'_> {
                 f.translate(0.0, -top);
             }
             let height = row_top[end + 1] - top;
-            pieces.push(Piece {
-                height: height.max(bottom_of(&fragments)),
-                fragments,
-                section: grid.sections[r],
-            });
+            pieces.push((
+                grid.sections[r],
+                Piece {
+                    gap_before: 0.0,
+                    height: height.max(bottom_of(&fragments)),
+                    fragments,
+                },
+            ));
             r = end + 1;
         }
         // Rows end with the last spacing (separate) or the last line (collapse).
@@ -893,21 +783,21 @@ impl Engine<'_> {
             self.layout_block(flow, c, x, table_width, true, next);
         }
 
-        let header: Vec<Piece> = pieces
-            .iter()
-            .filter(|p| p.section == Section::Header)
-            .cloned()
-            .collect();
-        let footer: Vec<Piece> = pieces
-            .iter()
-            .filter(|p| p.section == Section::Footer)
-            .cloned()
-            .collect();
+        let of = |section: Section| -> Vec<Piece> {
+            pieces
+                .iter()
+                .filter(|(s, _)| *s == section)
+                .map(|(_, p)| p.clone())
+                .collect()
+        };
+        let header = of(Section::Header);
+        let footer = of(Section::Footer);
         let header_h: f32 = header.iter().map(|p| p.height).sum();
         let footer_h: f32 = footer.iter().map(|p| p.height).sum();
         let body: Vec<Piece> = pieces
             .into_iter()
-            .filter(|p| p.section == Section::Body)
+            .filter(|(s, _)| *s == Section::Body)
+            .map(|(_, p)| p)
             .collect();
 
         // Keep the top edge, the header and the first body rows together.
@@ -940,90 +830,7 @@ impl Engine<'_> {
         flow.y += head;
         flow.placed = true;
 
-        let place = |flow: &mut Flow, piece: &Piece, repeated: bool| {
-            let top = flow.y;
-            for f in &piece.fragments {
-                let mut f = f.clone();
-                f.translate(0.0, top);
-                flow.push_fragment(if repeated { f.mark_repeated() } else { f });
-            }
-            flow.y += piece.height;
-            flow.placed = true;
-        };
-        for p in &header {
-            place(flow, p, false);
-        }
-        let mut body_on_page = false;
-        for piece in body {
-            let mut piece = piece;
-            loop {
-                let fits = flow.y + piece.height + footer_h <= flow.limit + 0.01;
-                if !flow.fragmentable || fits {
-                    place(flow, &piece, false);
-                    body_on_page = true;
-                    break;
-                }
-                let page = flow.geometry.content_height();
-                let fits_page = head + header_h + piece.height + footer_h <= page;
-                let fresh =
-                    !body_on_page && flow.y <= flow.geometry.margin_top + head + header_h + 0.01;
-                let next_page = |flow: &mut Flow| {
-                    // Next page, with the footer and header repeated.
-                    for p in &footer {
-                        place(flow, p, true);
-                    }
-                    flow.page_break(self.page_rules);
-                    for p in &header {
-                        place(flow, p, true);
-                    }
-                };
-                if fits_page && !fresh {
-                    next_page(flow);
-                    body_on_page = false;
-                    continue;
-                }
-                // Taller than a page: split it, starting on this page when a line fits.
-                let cut = (flow.limit - flow.y - footer_h).max(0.0);
-                let (first, mut rest) = split(piece.fragments.clone(), cut);
-                if !has_leaf(&first) {
-                    if fresh {
-                        // Not even a line fits on an empty page: place it whole.
-                        place(flow, &piece, false);
-                        body_on_page = true;
-                        break;
-                    }
-                    next_page(flow);
-                    body_on_page = false;
-                    continue;
-                }
-                if !has_leaf(&rest) {
-                    // Only the bottom padding and border do not fit: keep the row whole.
-                    place(flow, &piece, false);
-                    body_on_page = true;
-                    break;
-                }
-                place(
-                    flow,
-                    &Piece {
-                        height: cut,
-                        fragments: first,
-                        section: Section::Body,
-                    },
-                    false,
-                );
-                normalize_rest(&mut rest, cut);
-                piece = Piece {
-                    height: bottom_of(&rest),
-                    fragments: rest,
-                    section: Section::Body,
-                };
-                next_page(flow);
-                body_on_page = false;
-            }
-        }
-        for p in &footer {
-            place(flow, p, false);
-        }
+        self.place_pieces(flow, body, &header, &footer, head);
         flow.y += tail;
 
         let open = flow.stack.pop().expect("open table");
