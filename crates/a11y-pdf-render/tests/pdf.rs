@@ -30,22 +30,9 @@ fn renders_a_readable_pdf() {
     let doc = a11y_pdf_model::Document::load(out.pdf).expect("our model reads it");
     assert_eq!(doc.pages().len(), out.pages);
     let report = a11y_pdf_check::check(&doc);
-    // Untagged output fails exactly the tagging and PDF/UA identification rules; fonts,
-    // Unicode mapping and metadata already pass.
-    let mut failed: Vec<&str> = report.failures().map(|r| r.rule).collect();
-    failed.sort_unstable();
-    assert_eq!(
-        failed,
-        [
-            "ua1-5-1",
-            "ua1-6.2-1",
-            "ua1-7.1-10",
-            "ua1-7.1-11",
-            "ua1-7.1-3"
-        ],
-        "{}",
-        report.to_text()
-    );
+    assert!(out.pdf_ua, "{:?}", out.accessibility);
+    assert!(out.accessibility.is_empty(), "{:?}", out.accessibility);
+    assert!(report.passed(), "{}", report.to_text());
 }
 
 #[test]

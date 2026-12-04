@@ -1,0 +1,360 @@
+//! Tagged PDF output: the structure tree, artifacts, links, the outline and the
+//! accessibility diagnostics.
+#![cfg(any(feature = "noto", feature = "dejavu"))]
+
+use a11y_pdf_model::structure::{ElemId, StructKid, StructTree};
+use a11y_pdf_render::pdf::{RenderOptions, RenderOutput, render_html};
+use a11y_pdf_render::tagging::Severity;
+
+const PNG_1X1: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+
+fn render(body: &str) -> RenderOutput {
+    let html = format!("<!doctype html><html lang=en><title>Test</title>{body}");
+    render_html(&html, &RenderOptions::default()).expect("render")
+}
+
+/// The structure tree as indented lines: type, selected attributes, and the number of
+/// marked-content (`#n`) and annotation (`+n`) kids.
+fn dump(out: &RenderOutput) -> String {
+    let doc = a11y_pdf_model::Document::load(out.pdf.clone()).expect("load");
+    let tree = doc.structure().expect("structure tree");
+    let mut s = String::new();
+    for kid in &tree.top_level {
+        if let StructKid::Elem(id) = kid {
+            dump_elem(&tree, *id, 0, &mut s);
+        }
+    }
+    s
+}
+
+fn dump_elem(tree: &StructTree, id: ElemId, depth: usize, out: &mut String) {
+    let e = tree.elem(id);
+    out.push_str(&"  ".repeat(depth));
+    out.push_str(&e.raw_type);
+    for (name, value) in [
+        ("Alt", &e.alt),
+        ("Lang", &e.lang),
+        ("T", &e.title),
+        ("E", &e.expansion),
+        ("Scope", &e.table.scope),
+    ] {
+        if let Some(v) = value {
+            out.push_str(&format!(" {name}={v:?}"));
+        }
+    }
+    if !e.table.headers.is_empty() {
+        let headers: Vec<String> = e
+            .table
+            .headers
+            .iter()
+            .map(|h| String::from_utf8_lossy(h).into_owned())
+            .collect();
+        out.push_str(&format!(" Headers={headers:?}"));
+    }
+    if e.has_bbox {
+        out.push_str(" BBox");
+    }
+    let mcids = e
+        .kids
+        .iter()
+        .filter(|k| matches!(k, StructKid::Mcid { .. }))
+        .count();
+    let objects = e
+        .kids
+        .iter()
+        .filter(|k| matches!(k, StructKid::Object { .. }))
+        .count();
+    if mcids > 0 {
+        out.push_str(&format!(" #{mcids}"));
+    }
+    if objects > 0 {
+        out.push_str(&format!(" +{objects}"));
+    }
+    out.push('\n');
+    for kid in &e.kids {
+        if let StructKid::Elem(c) = kid {
+            dump_elem(tree, *c, depth + 1, out);
+        }
+    }
+}
+
+fn check(out: &RenderOutput) -> Vec<&'static str> {
+    let doc = a11y_pdf_model::Document::load(out.pdf.clone()).expect("load");
+    let report = a11y_pdf_check::check(&doc);
+    let mut failed: Vec<&str> = report.failures().map(|r| r.rule).collect();
+    failed.sort_unstable();
+    failed
+}
+
+#[track_caller]
+fn assert_pdf_ua(out: &RenderOutput) {
+    assert!(out.pdf_ua, "not PDF/UA: {:?}", out.accessibility);
+    assert!(out.accessibility.is_empty(), "{:?}", out.accessibility);
+    assert_eq!(check(out), Vec::<&str>::new(), "{}", dump(out));
+}
+
+#[test]
+fn headings_paragraphs_and_sections() {
+    let out = render(
+        "<h1>Title</h1><section><h2>Part <em>one</em></h2><p>Text <b>bold</b>.</p>
+         Loose text<p>More</p></section><article><blockquote>Quoted</blockquote>
+         <pre><code>let x;</code></pre></article><div>In a div</div>",
+    );
+    assert_pdf_ua(&out);
+    assert_eq!(
+        dump(&out),
+        "Document Lang=\"en\"
+  H1 T=\"Title\" #1
+  Sect
+    H2 T=\"Part one\" #2
+    P #3
+    P #1
+    P #1
+  Art
+    BlockQuote #1
+    Code #1
+  P #1
+"
+    );
+}
+
+#[test]
+fn lists() {
+    let out = render(
+        "<ul><li>One</li><li>Two<ol type=i style='list-style-type: lower-roman'>
+         <li>Nested</li></ol></li></ul><ul style='list-style: none'><li>Plain</li></ul>
+         <dl><dt>Term</dt><dd>Definition</dd></dl>",
+    );
+    assert_pdf_ua(&out);
+    assert_eq!(
+        dump(&out),
+        "Document Lang=\"en\"
+  L
+    LI
+      Lbl #1
+      LBody #1
+    LI
+      Lbl #1
+      LBody #1
+        L
+          LI
+            Lbl #1
+            LBody #1
+  L
+    LI
+      LBody #1
+  Div
+    P #1
+    Div #1
+"
+    );
+}
+
+#[test]
+fn images_and_figures() {
+    let out = render(&format!(
+        "<p>Icon <img src='{PNG_1X1}' alt='Logo' width=10> text</p>
+         <figure><img src='{PNG_1X1}' alt='A dot' width=20><figcaption>Caption</figcaption>
+         </figure><img src='{PNG_1X1}' alt='' width=10><img src='{PNG_1X1}' role=presentation
+         alt='ignored' width=10><div role=img aria-label='Chart'>Bars</div>"
+    ));
+    assert_pdf_ua(&out);
+    assert_eq!(
+        dump(&out),
+        "Document Lang=\"en\"
+  P #2
+    Figure Alt=\"Logo\" BBox #1
+  Div
+    Figure Alt=\"A dot\" BBox #1
+    Caption #1
+  Figure Alt=\"Chart\" BBox #1
+"
+    );
+}
+
+#[test]
+fn links_have_annotations() {
+    let out = render(
+        "<h1 id=top>Top</h1><p>See <a href='https://example.com/'>the site</a> and
+         <a href='#end' aria-label='The end'>jump</a>.</p><p id=end>End</p>",
+    );
+    assert_pdf_ua(&out);
+    assert_eq!(
+        dump(&out),
+        "Document Lang=\"en\"
+  H1 T=\"Top\" #1
+  P #3
+    Link #1 +1
+    Link #1 +1
+  P #1
+"
+    );
+    let doc = a11y_pdf_model::Document::load(out.pdf.clone()).unwrap();
+    let text = String::from_utf8_lossy(&out.pdf);
+    assert!(text.contains("https://example.com/"), "URI action");
+    assert_eq!(doc.pages().len(), 1);
+}
+
+#[test]
+fn tables() {
+    let out = render(
+        "<table><caption>Prices</caption><thead><tr><th>Item</th><th id=p>Price</th></tr>
+         </thead><tbody><tr><th>Tea</th><td headers='p missing'>2</td></tr></tbody></table>",
+    );
+    assert_pdf_ua(&out);
+    assert_eq!(
+        dump(&out),
+        "Document Lang=\"en\"
+  Table
+    Caption #1
+    THead
+      TR
+        TH Scope=\"Column\" #1
+        TH Scope=\"Column\" #1
+    TBody
+      TR
+        TH Scope=\"Row\" #1
+        TD Headers=[\"Up\"] #1
+"
+    );
+    // A table without header cells is reported; a layout table is not.
+    let out = render(
+        "<table><tr><td>a</td></tr></table>
+         <table role=presentation><tr><td>b</td></tr></table>",
+    );
+    assert!(out.pdf_ua);
+    assert_eq!(
+        out.accessibility
+            .iter()
+            .map(|i| (i.rule, i.severity))
+            .collect::<Vec<_>>(),
+        [("ua1-7.5-1", Severity::Warning)]
+    );
+    assert_eq!(check(&out), Vec::<&str>::new());
+}
+
+#[test]
+fn hidden_and_decorative_content_are_artifacts() {
+    let out = render(
+        "<p style='border: 1px solid; background: #eee; text-decoration: underline'>Real</p>
+         <p aria-hidden=true>Hidden from assistive technology</p>
+         <p style='visibility: hidden'>Invisible</p>
+         <p role=presentation>Presentational</p><hr>",
+    );
+    assert_pdf_ua(&out);
+    assert_eq!(
+        dump(&out),
+        "Document Lang=\"en\"
+  P #1
+  P #1
+"
+    );
+}
+
+#[test]
+fn languages_and_abbreviations() {
+    let out = render(
+        "<p>Hello <span lang=fr>bonjour</span> <abbr title='World Wide Web'>WWW</abbr></p>
+         <div lang=de><p>Hallo</p></div>",
+    );
+    assert_pdf_ua(&out);
+    assert_eq!(
+        dump(&out),
+        "Document Lang=\"en\"
+  P #2
+    Span Lang=\"fr\" #1
+    Span E=\"World Wide Web\" #1
+  Div Lang=\"de\"
+    P #1
+"
+    );
+}
+
+#[test]
+fn aria_roles() {
+    let out = render(
+        "<div role=heading aria-level=1>Big</div><div role=list><div role=listitem>Item
+         </div></div><span role=link>Not a real link</span><nav><p>Menu</p></nav>",
+    );
+    assert_pdf_ua(&out);
+    assert_eq!(
+        dump(&out),
+        "Document Lang=\"en\"
+  H1 T=\"Big\" #1
+  L
+    LI
+      LBody #1
+  P
+    Link #1
+  Sect
+    P #1
+"
+    );
+}
+
+#[test]
+fn accessibility_errors_prevent_pdf_ua() {
+    let out = render_html(
+        &format!("<h2>Skipped</h2><img src='{PNG_1X1}'><h4>Again</h4>"),
+        &RenderOptions::default(),
+    )
+    .unwrap();
+    assert!(!out.pdf_ua);
+    let rules: Vec<&str> = out.accessibility.iter().map(|i| i.rule).collect();
+    assert_eq!(
+        rules,
+        [
+            "ua1-7.3-1",
+            "ua1-7.1-9",
+            "ua1-7.2-34",
+            "ua1-7.4.2-1",
+            "ua1-7.4.2-1"
+        ]
+    );
+    assert!(
+        out.accessibility
+            .iter()
+            .all(|i| i.severity == Severity::Error)
+    );
+    // Still a tagged PDF, without the PDF/UA identification.
+    let failed = check(&out);
+    assert!(failed.contains(&"ua1-5-1"), "{failed:?}");
+    assert!(!failed.contains(&"ua1-7.1-3"), "{failed:?}");
+    assert!(!failed.contains(&"ua1-7.1-11"), "{failed:?}");
+}
+
+#[test]
+fn outline_follows_headings() {
+    let out = render(
+        "<h1>A</h1><h2>A.1</h2><h3>A.1.a</h3><h2>A.2</h2><h1>B</h1>
+         <h2 style='page-break-before: always'>B.1</h2>",
+    );
+    assert_pdf_ua(&out);
+    let text = String::from_utf8_lossy(&out.pdf);
+    assert!(text.contains("/Outlines"), "outline");
+    assert_eq!(out.pages, 2);
+}
+
+#[test]
+fn table_spans_and_empty_cells() {
+    let out = render(
+        "<table><tr><td></td><th scope=col colspan=2>Contact</th></tr>
+         <tr><th scope=row rowspan=2>Ana</th><td>Phone</td><td>555</td></tr>
+         <tr><td>Email</td><td>a@b.c</td></tr></table>",
+    );
+    assert_pdf_ua(&out);
+    let dump = dump(&out);
+    assert!(
+        dump.contains("        TD #1\n        TH Scope=\"Column\" #1\n"),
+        "{dump}"
+    );
+    let doc = a11y_pdf_model::Document::load(out.pdf.clone()).unwrap();
+    let tree = doc.structure().unwrap();
+    let spans: Vec<(Option<i64>, Option<i64>)> = tree
+        .elements
+        .iter()
+        .filter(|e| e.raw_type == "TH")
+        .map(|e| (e.table.col_span, e.table.row_span))
+        .collect();
+    assert_eq!(spans, [(Some(2), None), (None, Some(2))]);
+}

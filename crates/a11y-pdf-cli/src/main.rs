@@ -1,12 +1,15 @@
 //! `a11y-pdf` command-line interface.
 //!
 //! Exit codes of `check`: 0 when no rule fails, 1 when at least one rule fails, 2 when the
-//! file cannot be read. Exit codes of `render`: 0 when the PDF was written, 2 otherwise.
+//! file cannot be read. Exit codes of `render`: 0 when a PDF/UA-1 file was written, 1 when the
+//! document has accessibility errors (no file is written unless `--allow-inaccessible`),
+//! 2 when it cannot be rendered or written.
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use a11y_pdf_render::pdf::{RenderOptions, render_html};
+use a11y_pdf_render::tagging::Severity;
 use clap::{Parser, Subcommand, ValueEnum};
 
 /// Render accessible PDFs from HTML and check PDFs for accessibility (PDF/UA).
@@ -38,16 +41,22 @@ enum Command {
     },
     /// List the rules of the checker.
     Rules,
-    /// Render an HTML document to PDF (untagged for now; PDF/UA-1 is the goal).
+    /// Render an HTML document to a tagged PDF/UA-1 file.
     ///
     /// Style sheets, fonts and images are loaded from paths relative to the HTML file;
-    /// network URLs are not fetched.
+    /// network URLs are not fetched. Accessibility errors of the document (no title, no
+    /// language, images without alternative text, skipped heading levels) are reported,
+    /// and no file is written unless `--allow-inaccessible` is given.
     Render {
         /// HTML file to render.
         input: PathBuf,
         /// Output PDF file.
         #[arg(short, long)]
         output: PathBuf,
+        /// Write a tagged PDF that is not PDF/UA-1 when the document has accessibility
+        /// errors.
+        #[arg(long)]
+        allow_inaccessible: bool,
     },
 }
 
@@ -103,7 +112,7 @@ fn shorten(url: &str) -> String {
     }
 }
 
-fn render(input: &Path, output: &Path) -> ExitCode {
+fn render(input: &Path, output: &Path, allow_inaccessible: bool) -> ExitCode {
     let html = match std::fs::read(input) {
         Ok(d) => String::from_utf8_lossy(&d).into_owned(),
         Err(e) => {
@@ -124,12 +133,31 @@ fn render(input: &Path, output: &Path) -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    for issue in &out.accessibility {
+        let severity = match issue.severity {
+            Severity::Error => "error",
+            Severity::Warning => "warning",
+        };
+        eprintln!("  {severity} [{}] {}", issue.rule, issue.message);
+    }
+    if !out.pdf_ua && !allow_inaccessible {
+        eprintln!(
+            "a11y-pdf: {} cannot be PDF/UA-1 because of the errors above; nothing written \n             (use --allow-inaccessible to write it anyway)",
+            input.display()
+        );
+        return ExitCode::from(1);
+    }
     if let Err(e) = std::fs::write(output, &out.pdf) {
         eprintln!("a11y-pdf: cannot write {}: {e}", output.display());
         return ExitCode::from(2);
     }
+    let conformance = if out.pdf_ua {
+        "PDF/UA-1"
+    } else {
+        "tagged, not PDF/UA-1"
+    };
     eprintln!(
-        "a11y-pdf: wrote {} ({} pages, {} bytes); the PDF is not tagged yet, so it is not PDF/UA",
+        "a11y-pdf: wrote {} ({conformance}, {} pages, {} bytes)",
         output.display(),
         out.pages,
         out.pdf.len()
@@ -143,11 +171,11 @@ fn render(input: &Path, output: &Path) -> ExitCode {
     for (url, reason) in &out.fonts.unloaded {
         eprintln!("  font not loaded: {} ({reason})", shorten(url));
     }
-    if !out.missing_glyphs.is_empty() {
-        let chars: String = out.missing_glyphs.iter().collect();
-        eprintln!("  characters without a glyph in any font: {chars}");
+    if out.pdf_ua {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
     }
-    ExitCode::SUCCESS
 }
 
 fn main() -> ExitCode {
@@ -159,7 +187,11 @@ fn main() -> ExitCode {
             }
             ExitCode::SUCCESS
         }
-        Command::Render { input, output } => render(&input, &output),
+        Command::Render {
+            input,
+            output,
+            allow_inaccessible,
+        } => render(&input, &output, allow_inaccessible),
     }
 }
 
