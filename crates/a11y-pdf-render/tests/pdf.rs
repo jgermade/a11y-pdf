@@ -54,7 +54,7 @@ fn reports_what_it_could_not_use() {
     assert_eq!(out.unloaded_images, ["missing.png"]);
     assert_eq!(
         out.fonts.unloaded,
-        [("font.woff2".to_owned(), "WOFF2 is not supported")]
+        [("font.woff2".to_owned(), "invalid WOFF2 font")]
     );
     assert_eq!(out.missing_glyphs, ['中']);
 }

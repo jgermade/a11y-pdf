@@ -178,6 +178,72 @@ fn text_align_and_indent() {
     assert!((run.glyphs[0].x - 40.0).abs() < 0.5, "{}", run.glyphs[0].x);
 }
 
+const MONO_WOFF: &[u8] = include_bytes!("fixtures/mono-subset.woff");
+const MONO_WOFF2: &[u8] = include_bytes!("fixtures/mono-subset.woff2");
+
+#[test]
+fn woff_and_woff2_fonts_load() {
+    for (name, data) in [("m.woff", MONO_WOFF), ("m.woff2", MONO_WOFF2)] {
+        let html = format!(
+            "<style>@font-face {{ font-family: Packed; src: url({name}) }} \
+             p {{ font-family: Packed, serif }}</style><p>iiiWWW</p>"
+        );
+        let (s, tree) = styled(&html);
+        let mut db = FontDb::new();
+        let diagnostics =
+            db.add_font_faces(&s.font_faces, &|url| (url == name).then(|| data.to_vec()));
+        assert!(
+            diagnostics.unloaded.is_empty(),
+            "{name}: {:?}",
+            diagnostics.unloaded
+        );
+        assert!(db.family_names().iter().any(|n| n == "Packed"), "{name}");
+        let mut cx = TextContext::new(db);
+        let p = layout_paragraph(
+            &mut cx,
+            &s.document,
+            &tree,
+            first_paragraph(&tree),
+            1000.0,
+            &mut |_| AtomicSize::default(),
+        );
+        let glyphs = &runs(&p)[0].glyphs;
+        // The monospace face is used: `i` and `W` have the same advance.
+        assert!(
+            (glyphs[0].advance - glyphs[5].advance).abs() < 0.01,
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn invalid_or_oversized_woff_fonts_are_reported() {
+    // A WOFF2 header declaring a 1 GiB font (`totalSfntSize` at offset 16) is refused before decoding.
+    let mut huge = MONO_WOFF2.to_vec();
+    huge[16..20].copy_from_slice(&(1u32 << 30).to_be_bytes());
+    let mut truncated = MONO_WOFF.to_vec();
+    truncated.truncate(100);
+    let html = "<style>@font-face { font-family: A; src: url(huge.woff2) } \
+                @font-face { font-family: B; src: url(cut.woff) } \
+                @font-face { font-family: C; src: url(junk.woff2) }</style><p>x</p>";
+    let (s, _) = styled(html);
+    let mut db = FontDb::new();
+    let diagnostics = db.add_font_faces(&s.font_faces, &|url| match url {
+        "huge.woff2" => Some(huge.clone()),
+        "cut.woff" => Some(truncated.clone()),
+        "junk.woff2" => Some(b"wOF2 and more".to_vec()),
+        _ => None,
+    });
+    assert_eq!(
+        diagnostics.unloaded,
+        [
+            ("huge.woff2".to_owned(), "invalid WOFF2 font"),
+            ("cut.woff".to_owned(), "invalid WOFF font"),
+            ("junk.woff2".to_owned(), "invalid WOFF2 font"),
+        ]
+    );
+}
+
 #[test]
 fn font_face_rules_load_fonts() {
     let html = "<style>@font-face { font-family: 'Fancy Face'; src: url(missing.woff2), \
@@ -195,7 +261,7 @@ fn font_face_rules_load_fonts() {
     assert_eq!(
         diagnostics.unloaded,
         [("gone.ttf".to_owned(), "not found")],
-        "the WOFF2 failure is not reported once a later source loads"
+        "the failure of the first source is not reported once a later one loads"
     );
     assert!(db.family_names().iter().any(|n| n == "Fancy Face"));
     let mut cx = TextContext::new(db);
