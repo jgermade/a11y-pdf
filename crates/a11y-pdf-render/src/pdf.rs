@@ -27,7 +27,7 @@ use crate::boxes::{BoxKind, BoxTree, Replaced};
 use crate::layout::{
     Fragment, FragmentKind, LayoutOptions, PagedLayout, border_widths, layout_document, paddings,
 };
-use crate::style::properties::{BorderCollapse, BorderStyle, Visibility};
+use crate::style::properties::{BorderCollapse, BorderStyle, Float, Position, Visibility};
 use crate::style::values::Rgba;
 use crate::style::{StyleOptions, StyledDocument, style_document};
 use crate::tagging::{AccessibilityIssue, Severity, Tagger};
@@ -170,9 +170,7 @@ fn write(
             fill_rect(&mut surface, 0.0, 0.0, g.width, g.height, color);
             surface.end_tagged();
         }
-        for f in &page.fragments {
-            painter.paint(&mut surface, f, g.width);
-        }
+        painter.paint_page(&mut surface, &page.fragments, g.width);
         surface.pop();
         surface.finish();
         for (node, order, annotation) in painter.tagger.take_link_annotations() {
@@ -223,6 +221,16 @@ fn canvas_background(doc: &StyledDocument, tree: &BoxTree) -> Option<Rgba> {
     })?;
     let bg = tree.get(body).style.background_color;
     (bg.a > 0.0).then_some(bg)
+}
+
+/// A float or positioned box painted on its own.
+struct Layer<'f> {
+    fragment: &'f Fragment,
+    cb_width: f32,
+    /// The z-index of a positioned box; `None` for a float.
+    z: Option<i32>,
+    /// Whether it is inside a repeated copy.
+    artifact: bool,
 }
 
 struct Painter<'a, 't> {
@@ -307,8 +315,92 @@ impl Painter<'_, '_> {
             .clone()
     }
 
-    /// Paints a fragment and its descendants; `cb_width` is the containing block width
-    /// (for percentage paddings).
+    /// Whether a fragment is painted as a layer of its own (CSS 2.1 appendix E): floats
+    /// and positioned boxes, with their z-index (floats have none).
+    fn layer(&self, f: &Fragment) -> Option<Option<i32>> {
+        if !matches!(f.kind, FragmentKind::Box) || self.tree.root == Some(f.id) {
+            return None;
+        }
+        let b = self.tree.get(f.id);
+        if b.style.position != Position::Static {
+            Some(Some(b.style.z_index.unwrap_or(0)))
+        } else if b.style.float != Float::None && b.is_out_of_flow() {
+            Some(None)
+        } else {
+            None
+        }
+    }
+
+    /// The layers below `f` that are not inside another layer, in tree order;
+    /// `artifact` tells whether `f` is inside a repeated copy.
+    fn collect_layers<'f>(&self, f: &'f Fragment, artifact: bool, out: &mut Vec<Layer<'f>>) {
+        let artifact = artifact || f.repeated;
+        for c in &f.children {
+            match self.layer(c) {
+                Some(z) => out.push(Layer {
+                    fragment: c,
+                    cb_width: f.rect.width,
+                    z,
+                    artifact: artifact || c.repeated,
+                }),
+                None => self.collect_layers(c, artifact, out),
+            }
+        }
+    }
+
+    /// Paints the fragments of a page in painting order: positioned layers with a
+    /// negative z-index, the normal flow, floats, then the other positioned layers by
+    /// z-index (tree order among equals).
+    fn paint_page(&mut self, surface: &mut Surface, fragments: &[Fragment], cb_width: f32) {
+        let mut layers = Vec::new();
+        for f in fragments {
+            match self.layer(f) {
+                Some(z) => layers.push(Layer {
+                    fragment: f,
+                    cb_width,
+                    z,
+                    artifact: f.repeated,
+                }),
+                None => self.collect_layers(f, false, &mut layers),
+            }
+        }
+        self.paint_layers(surface, &layers, true);
+        for f in fragments {
+            if self.layer(f).is_none() {
+                self.paint(surface, f, cb_width);
+            }
+        }
+        self.paint_layers(surface, &layers, false);
+    }
+
+    /// Paints the layers below (`negative`) or above the normal flow.
+    fn paint_layers(&mut self, surface: &mut Surface, layers: &[Layer], negative: bool) {
+        let mut order: Vec<&Layer> = layers
+            .iter()
+            .filter(|l| l.z.is_some_and(|z| z < 0) == negative)
+            .collect();
+        // Floats first, then positioned layers by z-index; the sort is stable.
+        order.sort_by_key(|l| l.z.map_or((0, 0), |z| (1, z)));
+        for l in order {
+            let saved = (self.artifact, self.collapsed);
+            self.artifact = l.artifact;
+            self.collapsed = false;
+            self.paint_layer(surface, l.fragment, l.cb_width);
+            (self.artifact, self.collapsed) = saved;
+        }
+    }
+
+    /// Paints a layer: its own normal flow, then the layers inside it.
+    fn paint_layer(&mut self, surface: &mut Surface, f: &Fragment, cb_width: f32) {
+        let mut layers = Vec::new();
+        self.collect_layers(f, self.artifact, &mut layers);
+        self.paint_layers(surface, &layers, true);
+        self.paint(surface, f, cb_width);
+        self.paint_layers(surface, &layers, false);
+    }
+
+    /// Paints a fragment and its descendants, except layers (painted on their own);
+    /// `cb_width` is the containing block width (for percentage paddings).
     fn paint(&mut self, surface: &mut Surface, f: &Fragment, cb_width: f32) {
         let b = self.tree.get(f.id);
         let s = &b.style;
@@ -333,6 +425,8 @@ impl Painter<'_, '_> {
                     }
                 }
             }
+            // Replaced by the positioned box after layout.
+            FragmentKind::Placeholder => {}
             FragmentKind::Box => {
                 let r = f.rect;
                 let is_root = self.tree.root == Some(f.id);
@@ -375,7 +469,9 @@ impl Painter<'_, '_> {
             }
         }
         for c in &f.children {
-            self.paint(surface, c, f.rect.width);
+            if self.layer(c).is_none() {
+                self.paint(surface, c, f.rect.width);
+            }
         }
         if matches!(f.kind, FragmentKind::Box)
             && !self.artifact

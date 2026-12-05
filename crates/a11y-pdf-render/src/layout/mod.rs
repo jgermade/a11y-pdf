@@ -7,13 +7,18 @@
 //! break are truncated, and `break-before`/`break-after`/`break-inside` are applied.
 //!
 //! Tables are laid out by the table algorithm ([`table`]), flex and grid containers with
-//! taffy ([`flex`]); both paginate between rows ([`pieces`]). Not yet laid out natively:
-//! floats and absolutely positioned boxes (placed in normal flow so their content is
-//! kept).
+//! taffy ([`flex`]); both paginate between rows ([`pieces`]).
+//!
+//! Floats (CSS 2.1 section 9.5) are placed in the flow as monolithic boxes: they go to the
+//! next page when they do not fit, and line boxes beside them get shorter. Positioned
+//! boxes are handled after the flow ([`positioned`]): relative offsets move fragments,
+//! absolutely positioned boxes leave a placeholder at their static position and are laid
+//! out against their containing block, and fixed boxes repeat on every page.
 
 mod flex;
 mod page;
 mod pieces;
+mod positioned;
 mod table;
 
 use std::collections::HashMap;
@@ -23,10 +28,14 @@ pub use page::{PageGeometry, page_geometry};
 
 use crate::boxes::{BoxId, BoxKind, BoxTree, Replaced};
 use crate::css::PageRule;
-use crate::style::properties::{BorderStyle, BoxSizing, BreakBetween, BreakInside};
+use crate::style::properties::{
+    BorderStyle, BoxSizing, BreakBetween, BreakInside, Clear, Display, Float, Position,
+};
 use crate::style::values::{LengthPercentageAuto, MaxSize};
 use crate::style::{ComputedStyle, StyledDocument};
-use crate::text::{AtomicSize, Line, LineItem, TextContext, layout_paragraph};
+use crate::text::{
+    AtomicSize, Line, LineBand, LineItem, TextContext, layout_paragraph, layout_paragraph_in,
+};
 
 /// Gives the natural size of an image by its `src`, in CSS pixels.
 pub type ImageSizeFn<'a> = dyn Fn(&str) -> Option<(f32, f32)> + 'a;
@@ -65,6 +74,9 @@ pub enum FragmentKind {
         /// The text on the line.
         text: String,
     },
+    /// The static position of an absolutely positioned or fixed box, replaced by the
+    /// box's fragments once layout is done (never present in a finished layout).
+    Placeholder,
 }
 
 /// A piece of a box on one page.
@@ -144,9 +156,11 @@ pub fn layout_document(
         let x = geometry.margin_left;
         engine.layout_block(&mut flow, root, x, geometry.content_width(), true, None);
     }
-    PagedLayout {
+    let mut layout = PagedLayout {
         pages: flow.finish(),
-    }
+    };
+    engine.place_positioned(&mut layout);
+    layout
 }
 
 /// Collapsing margins: the largest positive and the most negative.
@@ -168,6 +182,18 @@ impl Margin {
     fn collapsed(&self) -> f32 {
         self.positive + self.negative
     }
+}
+
+/// A float placed in a block formatting context, by its margin box.
+#[derive(Debug, Clone, Copy)]
+struct PlacedFloat {
+    left: bool,
+    x0: f32,
+    x1: f32,
+    top: f32,
+    bottom: f32,
+    /// The block formatting context it belongs to.
+    bfc: u32,
 }
 
 /// A box being laid out.
@@ -201,6 +227,12 @@ struct Flow {
     placed: bool,
     /// A forced break waiting for the next content.
     pending_break: Option<BreakBetween>,
+    /// Floats on the current page.
+    floats: Vec<PlacedFloat>,
+    /// The current block formatting context.
+    bfc: u32,
+    /// The last block formatting context number handed out.
+    bfcs: u32,
 }
 
 impl Flow {
@@ -221,7 +253,97 @@ impl Flow {
             roots: Vec::new(),
             placed: false,
             pending_break: None,
+            floats: Vec::new(),
+            bfc: 0,
+            bfcs: 0,
         }
+    }
+
+    /// Starts a block formatting context; returns the enclosing one.
+    fn enter_bfc(&mut self) -> u32 {
+        let outer = self.bfc;
+        self.bfcs += 1;
+        self.bfc = self.bfcs;
+        outer
+    }
+
+    /// Ends the current block formatting context and its floats.
+    fn exit_bfc(&mut self, outer: u32) {
+        let inner = self.bfc;
+        self.floats.retain(|f| f.bfc != inner);
+        self.bfc = outer;
+    }
+
+    /// The floats of the current block formatting context.
+    fn active_floats(&self) -> impl Iterator<Item = &PlacedFloat> {
+        self.floats.iter().filter(move |f| f.bfc == self.bfc)
+    }
+
+    /// The free space between `x0` and `x1` beside the floats that overlap the band
+    /// from `top` to `top + height`: its left and right edges, and the nearest bottom
+    /// of those floats (where the space changes).
+    fn band(&self, top: f32, height: f32, x0: f32, x1: f32) -> (f32, f32, Option<f32>) {
+        let (mut left, mut right, mut next) = (x0, x1, None::<f32>);
+        let bottom = top + height.max(0.01);
+        for f in self.active_floats() {
+            if f.top >= bottom || f.bottom <= top {
+                continue;
+            }
+            if f.left {
+                left = left.max(f.x1);
+            } else {
+                right = right.min(f.x0);
+            }
+            next = Some(next.map_or(f.bottom, |n| n.min(f.bottom)));
+        }
+        (left, right.max(left), next)
+    }
+
+    /// Whether floats of the current block formatting context reach below `y`.
+    fn floats_below(&self, y: f32) -> bool {
+        self.active_floats().any(|f| f.bottom > y)
+    }
+
+    /// The bottom of the floats `clear` applies to, if any.
+    fn clearance(&self, clear: Clear) -> Option<f32> {
+        self.active_floats()
+            .filter(|f| match clear {
+                Clear::None => false,
+                Clear::Left => f.left,
+                Clear::Right => !f.left,
+                Clear::Both => true,
+            })
+            .map(|f| f.bottom)
+            .reduce(f32::max)
+    }
+
+    /// The left edge and width left to a block formatting context root (a table, a
+    /// flex container) beside the floats at the next block position.
+    fn beside_floats(&self, x: f32, width: f32) -> (f32, f32) {
+        let y = self.y + self.margin.collapsed();
+        if !self.floats_below(y) {
+            return (x, width);
+        }
+        let (left, right, _) = self.band(y, 1.0, x, x + width);
+        (left, right - left)
+    }
+
+    /// Records the static position of an absolutely positioned box.
+    fn push_placeholder(&mut self, id: BoxId, x: f32, y: f32) {
+        self.push_fragment(Fragment {
+            id,
+            rect: Rect {
+                x,
+                y,
+                width: 0.0,
+                height: 0.0,
+            },
+            kind: FragmentKind::Placeholder,
+            children: Vec::new(),
+            continues_before: false,
+            continues_after: false,
+            repeated: false,
+        });
     }
 
     /// A flow for monolithic content (inline blocks, measuring), with its origin at 0.
@@ -301,6 +423,8 @@ impl Flow {
         self.y = self.geometry.margin_top;
         self.margin = Margin::default();
         self.placed = false;
+        // Floats are monolithic: they stay on the page they were placed on.
+        self.floats.clear();
         for open in &mut self.stack {
             if open.start.is_some() {
                 open.start = Some(self.y);
@@ -579,11 +703,23 @@ impl Engine<'_> {
                 f32::INFINITY,
                 &mut |a| atomics.get(&a).map(|(s, _)| *s).unwrap_or_default(),
             );
-            return (p.min_content_width, p.max_content_width);
+            let (mut min, mut max) = (p.min_content_width, p.max_content_width);
+            for c in self.inline_out_of_flow(id) {
+                if self.tree.get(c).style.float != Float::None {
+                    let (cmin, cmax) = self.intrinsic_outer(c);
+                    min = min.max(cmin);
+                    max = max.max(cmax);
+                }
+            }
+            return (min, max);
         }
         let mut min: f32 = 0.0;
         let mut max: f32 = 0.0;
         for c in children {
+            let child = self.tree.get(c);
+            if child.is_out_of_flow() && child.style.float == Float::None {
+                continue;
+            }
             let (cmin, cmax) = self.intrinsic_outer(c);
             min = min.max(cmin);
             max = max.max(cmax);
@@ -621,6 +757,12 @@ impl Engine<'_> {
         (min + extra, max + extra)
     }
 
+    /// Whether the box is absolutely positioned (or fixed).
+    pub(super) fn is_absolute(&self, id: BoxId) -> bool {
+        let b = self.tree.get(id);
+        b.is_out_of_flow() && matches!(b.style.position, Position::Absolute | Position::Fixed)
+    }
+
     /// Whether the box's children take part in an inline formatting context.
     fn has_inline_content(&self, id: BoxId) -> bool {
         let b = self.tree.get(id);
@@ -651,46 +793,111 @@ impl Engine<'_> {
                     stack.extend(b.children.iter().rev().copied());
                 }
                 _ => {
-                    // Measuring: an unbounded width yields the max-content size.
-                    let cb = if cb_width.is_finite() { cb_width } else { 1e6 };
-                    let mut flow = Flow::unfragmented();
-                    self.layout_block(&mut flow, c, 0.0, cb, true, None);
-                    let h = self.horizontal(c, cb, true);
-                    let s = self.tree.get(c).style.clone();
-                    let margin_top = lpa(&s.margin_top, cb).unwrap_or(0.0);
-                    let margin_bottom = lpa(&s.margin_bottom, cb).unwrap_or(0.0);
-                    let mut fragment = flow
-                        .finish()
-                        .into_iter()
-                        .flat_map(|p| p.fragments)
-                        .next()
-                        .unwrap_or_else(|| Fragment {
-                            id: c,
-                            rect: Rect::default(),
-                            kind: FragmentKind::Box,
-                            children: Vec::new(),
-                            continues_before: false,
-                            continues_after: false,
-                            repeated: false,
-                        });
-                    // Place the border box below the top margin.
-                    fragment.translate(0.0, margin_top - fragment.rect.y);
-                    let height = fragment.rect.height + margin_top + margin_bottom;
-                    let baseline = if matches!(b.kind, BoxKind::Replaced(_)) {
-                        None
-                    } else {
-                        fragment.last_baseline()
-                    };
-                    let size = AtomicSize {
-                        width: h.border_box() + h.margin_left + h.margin_right,
-                        height,
-                        baseline: Some(baseline.unwrap_or(height - margin_bottom)),
-                    };
-                    out.insert(c, (size, fragment));
+                    out.insert(c, self.layout_atomic(c, cb_width));
                 }
             }
         }
         out
+    }
+
+    /// Lays out a monolithic box (an atomic inline or a float) without breaks: its
+    /// margin-box size and its fragment, with the margin box's top-left corner at the
+    /// origin.
+    fn layout_atomic(&mut self, id: BoxId, cb_width: f32) -> (AtomicSize, Fragment) {
+        // Measuring: an unbounded width yields the max-content size.
+        let cb = if cb_width.is_finite() { cb_width } else { 1e6 };
+        let mut flow = Flow::unfragmented();
+        self.layout_block(&mut flow, id, 0.0, cb, true, None);
+        let h = self.horizontal(id, cb, true);
+        let b = self.tree.get(id);
+        let s = b.style.clone();
+        let replaced = matches!(b.kind, BoxKind::Replaced(_));
+        let margin_top = lpa(&s.margin_top, cb).unwrap_or(0.0);
+        let margin_bottom = lpa(&s.margin_bottom, cb).unwrap_or(0.0);
+        let mut fragment = flow
+            .finish()
+            .into_iter()
+            .flat_map(|p| p.fragments)
+            .find(|f| f.id == id)
+            .unwrap_or_else(|| Fragment {
+                id,
+                rect: Rect::default(),
+                kind: FragmentKind::Box,
+                children: Vec::new(),
+                continues_before: false,
+                continues_after: false,
+                repeated: false,
+            });
+        // Place the border box below the top margin.
+        fragment.translate(0.0, margin_top - fragment.rect.y);
+        let height = fragment.rect.height + margin_top + margin_bottom;
+        let baseline = if replaced {
+            None
+        } else {
+            fragment.last_baseline()
+        };
+        let size = AtomicSize {
+            width: h.border_box() + h.margin_left + h.margin_right,
+            height,
+            baseline: Some(baseline.unwrap_or(height - margin_bottom)),
+        };
+        (size, fragment)
+    }
+
+    /// Places a float (CSS 2.1 section 9.5.1) in the containing block from `cb_x`,
+    /// `cb_width` wide: as high as possible, then as far left or right as possible,
+    /// below earlier floats it does not fit beside. A float that does not fit on the
+    /// rest of the page moves to the next one.
+    fn layout_float(&mut self, flow: &mut Flow, id: BoxId, cb_x: f32, cb_width: f32) {
+        let (size, mut fragment) = self.layout_atomic(id, cb_width);
+        let (w, h) = (size.width, size.height);
+        let s = self.tree.get(id).style.clone();
+        let left = s.float != Float::Right;
+        let x1 = cb_x + cb_width;
+        let place = |flow: &Flow| {
+            let mut y = flow.y + flow.margin.collapsed();
+            // Not above an earlier float, and below the floats it clears.
+            if let Some(top) = flow.active_floats().map(|f| f.top).reduce(f32::max) {
+                y = y.max(top);
+            }
+            if let Some(c) = flow.clearance(s.clear) {
+                y = y.max(c);
+            }
+            loop {
+                let (l, r, next) = flow.band(y, h, cb_x, x1);
+                match next {
+                    Some(next) if r - l < w - 0.01 => y = next,
+                    _ => return (if left { l } else { r - w }, y),
+                }
+            }
+        };
+        let (mut x, mut y) = place(flow);
+        if flow.fragmentable && flow.placed && y + h > flow.limit {
+            flow.page_break(self.page_rules);
+            (x, y) = place(flow);
+        }
+        fragment.translate(x, y);
+        flow.push_fragment(fragment);
+        flow.floats.push(PlacedFloat {
+            left,
+            x0: x,
+            x1: x + w,
+            top: y,
+            bottom: y + h,
+            bfc: flow.bfc,
+        });
+        flow.placed = true;
+    }
+
+    /// Lays out the out-of-flow children of a block container at the current position:
+    /// floats are placed, absolutely positioned boxes leave a placeholder.
+    fn layout_out_of_flow(&mut self, flow: &mut Flow, id: BoxId, cb_x: f32, cb_width: f32) {
+        if self.tree.get(id).style.float != Float::None {
+            self.layout_float(flow, id, cb_x, cb_width);
+        } else {
+            let y = flow.y + flow.margin.collapsed();
+            flow.push_placeholder(id, cb_x, y);
+        }
     }
 
     /// The border-box height of a block laid out without breaks.
@@ -746,6 +953,7 @@ impl Engine<'_> {
         }
         flow.apply_pending_break(self.page_rules);
         flow.margin.add(lpa(&s.margin_top, cb_width).unwrap_or(0.0));
+        self.clear_floats(flow, &s);
 
         if flow.fragmentable && flow.placed {
             let avoid_inside = !matches!(s.break_inside, BreakInside::Auto);
@@ -799,6 +1007,7 @@ impl Engine<'_> {
             continues_before: false,
             children: Vec::new(),
         });
+        let outer_bfc = bfc_root.then(|| flow.enter_bfc());
         if bfc_root || top_edge > 0.0 {
             if flow.fragmentable
                 && flow.placed
@@ -818,14 +1027,34 @@ impl Engine<'_> {
             for (i, &c) in children.iter().enumerate() {
                 let child = self.tree.get(c);
                 let next = children.get(i + 1).copied();
-                // Floats and positioned boxes are kept in normal flow for now.
-                let root = child.is_out_of_flow()
-                    || matches!(
-                        child.kind,
-                        BoxKind::Table | BoxKind::Flex | BoxKind::Grid | BoxKind::TableCell
-                    );
-                self.layout_block(flow, c, content_x, h.content, root, next);
+                if child.is_out_of_flow() {
+                    self.layout_out_of_flow(flow, c, content_x, h.content);
+                    continue;
+                }
+                let root = matches!(
+                    child.kind,
+                    BoxKind::Table | BoxKind::Flex | BoxKind::Grid | BoxKind::TableCell
+                ) || child.style.display == Display::FlowRoot;
+                // Block formatting context roots do not overlap floats.
+                let (cx, cw) = if root {
+                    flow.beside_floats(content_x, h.content)
+                } else {
+                    (content_x, h.content)
+                };
+                self.layout_block(flow, c, cx, cw, root, next);
             }
+        }
+
+        // A block formatting context root contains its floats.
+        if let Some(outer) = outer_bfc {
+            if let Some(bottom) = flow.active_floats().map(|f| f.bottom).reduce(f32::max) {
+                flow.resolve_margin();
+                if bottom > flow.y {
+                    flow.y = bottom;
+                    flow.placed = true;
+                }
+            }
+            flow.exit_bfc(outer);
         }
 
         // The bottom edge.
@@ -901,12 +1130,22 @@ impl Engine<'_> {
         flow.margin
             .add(lpa(&s.margin_bottom, cb_width).unwrap_or(0.0));
         self.after_break(flow, &s);
+    }
 
-        // Out-of-flow boxes inside the inline content are placed after it for now.
-        if self.has_inline_content(id) {
-            for c in self.inline_out_of_flow(id) {
-                self.layout_block(flow, c, cb_x, cb_width, true, None);
-            }
+    /// Moves the flow below the floats an in-flow box clears (CSS 2.1 section 9.5.2):
+    /// its border edge goes below them when its hypothetical position is above.
+    fn clear_floats(&self, flow: &mut Flow, s: &ComputedStyle) {
+        if s.clear == Clear::None
+            || s.float != Float::None
+            || matches!(s.position, Position::Absolute | Position::Fixed)
+        {
+            return;
+        }
+        if let Some(bottom) = flow.clearance(s.clear)
+            && bottom > flow.y + flow.margin.collapsed()
+        {
+            flow.resolve_margin();
+            flow.y = bottom;
         }
     }
 
@@ -940,31 +1179,87 @@ impl Engine<'_> {
 
     /// Lays out the inline content of a block container as line boxes.
     fn layout_lines(&mut self, flow: &mut Flow, id: BoxId, x: f32, width: f32) {
+        flow.apply_pending_break(self.page_rules);
+        // Floats among the inline content are placed before the lines (at the top of
+        // the paragraph rather than of the line they occur in).
+        let out_of_flow = self.inline_out_of_flow(id);
+        for &c in &out_of_flow {
+            if self.tree.get(c).style.float != Float::None {
+                self.layout_float(flow, c, x, width);
+            }
+        }
         let mut atomics = self.measure_atomics(id, width);
-        let paragraph = layout_paragraph(
-            self.text,
-            &self.doc.document,
-            self.tree,
-            id,
-            width,
-            &mut |a| atomics.get(&a).map(|(s, _)| *s).unwrap_or_default(),
-        );
+        // Lines beside floats get the band left by them, in paragraph coordinates.
+        let origin = flow.y + flow.margin.collapsed();
+        let paragraph = {
+            let flow_ref = &*flow;
+            let mut space = |top: f32, height: f32| {
+                let (left, right, next) = flow_ref.band(origin + top, height, x, x + width);
+                let band = LineBand {
+                    x: left - x,
+                    width: right - left,
+                    top,
+                    next: next.map(|n| n - origin),
+                };
+                // No room at all: go below the floats.
+                match band.next {
+                    Some(next) if band.width < 1.0 => LineBand {
+                        top: next,
+                        ..band
+                    },
+                    _ => band,
+                }
+            };
+            let floats = flow.floats_below(origin);
+            layout_paragraph_in(
+                self.text,
+                &self.doc.document,
+                self.tree,
+                id,
+                width,
+                &mut |a| atomics.get(&a).map(|(s, _)| *s).unwrap_or_default(),
+                if floats { Some(&mut space) } else { None },
+            )
+        };
         let marker = self.outside_marker(id);
         let s = self.tree.get(id).style.clone();
         let orphans = s.orphans.max(1) as usize;
         let widows = s.widows.max(1) as usize;
+        // Absolutely positioned boxes among the inline content: their static position
+        // is the start of the line they occur in.
+        let mut anchors: Vec<(usize, BoxId)> = paragraph
+            .out_of_flow
+            .iter()
+            .copied()
+            .filter(|&(_, c)| self.tree.get(c).style.float == Float::None)
+            .collect();
+        anchors.reverse();
 
         let lines = paragraph.lines;
         let n = lines.len();
+        // The block advance of each line: the gap above it (lines moved below floats)
+        // and its height.
+        let mut gaps = Vec::with_capacity(n);
+        let mut bottom = 0.0;
+        for l in &lines {
+            gaps.push((l.top - bottom).max(0.0));
+            bottom = l.top + l.height;
+        }
         let mut lines = lines.into_iter().peekable();
         let mut i = 0;
         let mut first = true;
+        // Whether the next line starts a page (its gap is dropped).
+        let mut fresh = false;
         while i < n {
             flow.apply_pending_break(self.page_rules);
             if !flow.fragmentable {
                 flow.resolve_margin();
             }
-            let heights: Vec<f32> = lines.clone().map(|l| l.height).collect();
+            let heights: Vec<f32> = lines
+                .clone()
+                .enumerate()
+                .map(|(k, l)| l.height + if k == 0 && fresh { 0.0 } else { gaps[i + k] })
+                .collect();
             let mut count = n - i;
             if flow.fragmentable {
                 let available = flow.remaining() - flow.margin.collapsed();
@@ -994,11 +1289,15 @@ impl Engine<'_> {
             }
             if count == 0 {
                 flow.page_break(self.page_rules);
+                fresh = true;
                 continue;
             }
             flow.resolve_margin();
-            for _ in 0..count {
+            for k in 0..count {
                 let Some(mut line) = lines.next() else { break };
+                if !(k == 0 && fresh) {
+                    flow.y += gaps[i + k];
+                }
                 let y = flow.y;
                 let dy = line.top;
                 line.top = 0.0;
@@ -1041,6 +1340,13 @@ impl Engine<'_> {
                     flow.push_fragment(m);
                 }
                 first = false;
+                let last = i + k + 1 == n;
+                while let Some(&(at, c)) = anchors.last()
+                    && (last || at < line.text_range.end)
+                {
+                    anchors.pop();
+                    flow.push_placeholder(c, x, y);
+                }
                 flow.y += line.height;
                 flow.push_fragment(Fragment {
                     id,
@@ -1054,9 +1360,15 @@ impl Engine<'_> {
                 flow.placed = true;
             }
             i += count;
+            fresh = false;
             if i < n {
                 flow.page_break(self.page_rules);
+                fresh = true;
             }
+        }
+        for (_, c) in anchors.into_iter().rev() {
+            let y = flow.y + flow.margin.collapsed();
+            flow.push_placeholder(c, x, y);
         }
         if n == 0
             && let Some(mut m) = marker
@@ -1161,6 +1473,9 @@ fn dump_fragment(
     match &f.kind {
         FragmentKind::Line { text, .. } => {
             let _ = write!(out, "Line {text:?}");
+        }
+        FragmentKind::Placeholder => {
+            let _ = write!(out, "Placeholder");
         }
         FragmentKind::Box => {
             let b = tree.get(f.id);

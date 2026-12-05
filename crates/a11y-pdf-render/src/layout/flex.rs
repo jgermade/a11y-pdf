@@ -379,6 +379,8 @@ impl<'e, 'a> Tree<'e, 'a> {
         });
         if kind != Kind::Leaf {
             let mut items = self.engine.tree.get(id).children.clone();
+            // Absolutely positioned children are not items.
+            items.retain(|&c| !self.engine.is_absolute(c));
             items.sort_by_key(|&c| self.engine.tree.get(c).style.order);
             let children = items.into_iter().map(|c| self.build(c)).collect();
             self.nodes[index].children = children;
@@ -521,16 +523,41 @@ impl<'e, 'a> Tree<'e, 'a> {
         }
     }
 
-    /// The fragments of a container's items, for its border box at (x, y).
+    /// The fragments of a container's items, for its border box at (x, y), and
+    /// placeholders for its absolutely positioned children at its content box's
+    /// top-left corner.
     fn items(&mut self, index: usize, x: f32, y: f32) -> Vec<Fragment> {
         let children = self.nodes[index].children.clone();
-        children
+        let mut out: Vec<Fragment> = children
             .into_iter()
             .map(|c| {
                 let l = self.nodes[c].layout;
                 self.fragment(c, x + l.location.x, y + l.location.y)
             })
-            .collect()
+            .collect();
+        let id = self.nodes[index].id;
+        let b = self.engine.tree.get(id);
+        let border = border_widths(&b.style);
+        let padding = paddings(&b.style, self.nodes[index].layout.size.width);
+        for &c in &b.children {
+            if self.engine.is_absolute(c) {
+                out.push(Fragment {
+                    id: c,
+                    rect: Rect {
+                        x: x + border.left + padding.left,
+                        y: y + border.top + padding.top,
+                        width: 0.0,
+                        height: 0.0,
+                    },
+                    kind: FragmentKind::Placeholder,
+                    children: Vec::new(),
+                    continues_before: false,
+                    continues_after: false,
+                    repeated: false,
+                });
+            }
+        }
+        out
     }
 }
 
@@ -737,6 +764,7 @@ impl Engine<'_> {
         }
         flow.apply_pending_break(self.page_rules);
         flow.margin.add(lpa(&s.margin_top, cb_width).unwrap_or(0.0));
+        self.clear_floats(flow, &s);
 
         let (pieces, bottom) = pieces(items, head);
         if flow.fragmentable && flow.placed {
