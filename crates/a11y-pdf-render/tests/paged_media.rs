@@ -205,3 +205,84 @@ fn element_policies_pick_the_running_element_of_each_page() {
     assert_eq!(row(1), [s("Two"), s("One"), s("Three"), None]);
     assert_eq!(row(2), [s("Three"), s("Three"), s("Three"), s("Three")]);
 }
+
+#[test]
+fn named_strings_take_their_values_and_policies() {
+    let css = "body { counter-reset: ch }
+        h1 { counter-increment: ch; string-set: chapter 'Ch. ' counter(ch, upper-roman) ': ' content() }
+        h2 { string-set: section content(first-letter) '-' attr(data-k), other 'x' }
+        h2::before { content: '#' }
+        p.b { string-set: before content(before) }
+        p.b::before { content: 'B' attr(class) }
+        @page { @top-left { content: string(chapter) }
+                @top-center { content: string(section, start) }
+                @top-right { content: string(section, last) }
+                @bottom-left { content: '[' string(section, first-except) ']' }
+                @bottom-right { content: string(before) string(never) } }";
+    let body = format!(
+        "<p class=b>p</p><h1>One   intro</h1><h2 data-k=1>Alpha</h2>{}<h2 data-k=2>Beta</h2>\
+         <h2 data-k=3>Gamma</h2>{}<h1>Two</h1>{}",
+        paras("A", 8),
+        paras("B", 12),
+        paras("C", 3)
+    );
+    let (tree, layout) = run(css, &body);
+    assert_eq!(layout.pages.len(), 3);
+    let text = |page, name| margin_text(&tree, &layout, page, name).unwrap_or_default();
+    let row = |page| {
+        [
+            text(page, "top-left"),
+            text(page, "top-center"),
+            text(page, "top-right"),
+            text(page, "bottom-left"),
+            text(page, "bottom-right"),
+        ]
+    };
+    // Page 1 holds 11 lines up to A 7: Beta and Gamma are on page 2, Two on page 3.
+    assert_eq!(row(0), ["Ch. I: One intro", "A-1", "A-1", "[]", "Bb"]);
+    assert_eq!(row(1), ["Ch. I: One intro", "A-1", "G-3", "[]", "Bb"]);
+    assert_eq!(row(2), ["Ch. II: Two", "G-3", "G-3", "[G-3]", "Bb"]);
+}
+
+#[test]
+fn target_counters_resolve_after_layout() {
+    use a11y_pdf_render::pdf::{RenderOptions, render_html};
+    let html = format!(
+        "<!doctype html><html lang=en><title>T</title><style>
+           @page {{ size: 400px 300px; margin: 40px }}
+           body {{ font: 10px/20px sans-serif; margin: 0; counter-reset: fig }}
+           figure {{ counter-increment: fig; margin: 0 }}
+           a::after {{ content: ' p.' target-counter(attr(href), page) }}
+           a.f::after {{ content: ' fig. ' target-counter(attr(href), fig, lower-roman)
+                                 ' \"' target-text(attr(href)) '\"' }}
+           a.u::after {{ content: ' p.' target-counter(url(#late), page) }}
+         </style>
+         <h1>Doc</h1><p><a href='#late'>Late</a> <a class=f href='#f2'>Fig</a>
+         <a class=u href='#none'>U</a></p>{}<figure id=f1>One</figure>
+         <figure id=f2>Two figure</figure><p id=late>Late section</p>",
+        paras("P", 25)
+    );
+    let out = render_html(&html, &RenderOptions::default()).expect("render");
+    assert!(out.pages >= 3, "{} pages", out.pages);
+    let doc = a11y_pdf_model::Document::load(out.pdf.clone()).expect("load");
+    let page_text: Vec<String> = doc
+        .page_contents()
+        .iter()
+        .map(|p| {
+            p.marked
+                .iter()
+                .map(|m| m.stats.text.clone())
+                .collect::<Vec<_>>()
+                .join("|")
+        })
+        .collect();
+    let late = page_text
+        .iter()
+        .position(|t| t.contains("Late section"))
+        .expect("late page")
+        + 1;
+    let first = &page_text[0];
+    assert!(first.contains(&format!(" p.{late}")), "{first}");
+    assert!(first.contains(" fig. ii \"Two figure\""), "{first}");
+    assert!(out.accessibility.is_empty(), "{:?}", out.accessibility);
+}

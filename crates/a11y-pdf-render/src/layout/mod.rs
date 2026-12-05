@@ -29,7 +29,7 @@ mod table;
 use std::collections::HashMap;
 use std::fmt::Write as _;
 
-pub use margin::{MARGIN_BOXES, layout_margin_boxes};
+pub use margin::{MARGIN_BOXES, layout_margin_boxes, targets};
 pub use page::{PageGeometry, page_geometry, page_geometry_named};
 
 use crate::boxes::{BoxId, BoxKind, BoxTree, Replaced};

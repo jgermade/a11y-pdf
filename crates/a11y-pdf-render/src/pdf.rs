@@ -27,7 +27,7 @@ use krilla::{Data, Document, SerializeSettings};
 use crate::boxes::{BoxKind, BoxTree, Replaced};
 use crate::layout::{
     Fragment, FragmentKind, LayoutOptions, PagedLayout, border_widths, layout_document,
-    layout_margin_boxes, paddings,
+    layout_margin_boxes, paddings, targets,
 };
 use crate::style::properties::{BorderCollapse, BorderStyle, Float, Position, Visibility};
 use crate::style::values::Rgba;
@@ -791,6 +791,20 @@ pub fn render_html(html: &str, options: &RenderOptions) -> Result<RenderOutput, 
         image_size: Some(&image_size),
     };
     let mut layout = layout_document(&doc, &tree, &mut text, &layout_options);
+    // `target-counter()` needs the pages of its targets: lay out again with the pages
+    // found, until they no longer change (the numbers can move line and page breaks).
+    if tree.uses_targets {
+        let mut known = crate::boxes::Targets::default();
+        for _ in 0..3 {
+            let found = targets(&doc, &tree, &layout);
+            if found == known {
+                break;
+            }
+            tree = crate::boxes::build_box_tree_with(&doc, &found);
+            layout = layout_document(&doc, &tree, &mut text, &layout_options);
+            known = found;
+        }
+    }
     layout_margin_boxes(&doc, &mut tree, &mut layout, &mut text, &layout_options);
     let missing_glyphs = missing_glyphs(&layout);
     let out = write_pdf(
