@@ -421,3 +421,231 @@ fn flex_and_grid_follow_source_order() {
     assert!(out.accessibility[0].message.starts_with("2 flex"));
     assert_eq!(check(&out), Vec::<&str>::new());
 }
+
+/// The text of the document in reading order: the marked content of the structure tree,
+/// visited depth first.
+fn reading_text(out: &RenderOutput) -> Vec<String> {
+    use a11y_pdf_model::content::ContentStream;
+    let doc = a11y_pdf_model::Document::load(out.pdf.clone()).expect("load");
+    let tree = doc.structure().expect("structure tree");
+    let pages: Vec<_> = doc.pages().into_iter().map(|p| p.obj).collect();
+    let contents = doc.page_contents();
+    let mut texts = Vec::new();
+    fn visit(
+        tree: &StructTree,
+        kid: &StructKid,
+        pages: &[Option<a11y_pdf_model::ObjRef>],
+        contents: &[a11y_pdf_model::content::PageContent],
+        out: &mut Vec<String>,
+    ) {
+        match kid {
+            StructKid::Elem(id) => {
+                for k in &tree.elem(*id).kids {
+                    visit(tree, k, pages, contents, out);
+                }
+            }
+            StructKid::Mcid { mcid, page, stream } => {
+                let index = pages.iter().position(|p| p == page).expect("page");
+                let stream = stream.map_or(ContentStream::Page, ContentStream::Form);
+                let text = contents[index]
+                    .mcid(stream, *mcid)
+                    .expect("mcid")
+                    .stats
+                    .text
+                    .clone();
+                out.push(text);
+            }
+            StructKid::Object { .. } => {}
+        }
+    }
+    for kid in &tree.top_level {
+        visit(&tree, kid, &pages, &contents, &mut texts);
+    }
+    texts
+}
+
+#[test]
+fn floats_and_positioned_boxes_keep_source_order() {
+    // Painted out of order (a right float, an absolute box drawn at the top left, a
+    // relative offset), but the structure tree follows the source.
+    let out = render(
+        "<h1>Title</h1>
+         <div style='position: relative'>
+           <p style='float: right; width: 40%'>Aside</p>
+           <p>Body text beside the float.</p>
+           <p style='position: absolute; top: 0; left: 0'>Badge</p>
+           <p style='position: relative; left: 10px'>Moved</p>
+         </div>",
+    );
+    assert_pdf_ua(&out);
+    assert_eq!(
+        dump(&out),
+        "Document Lang=\"en\"
+  H1 T=\"Title\" #1
+  P #1
+  P #1
+  P #1
+  P #1
+"
+    );
+    let text: Vec<String> = reading_text(&out)
+        .iter()
+        .map(|t| t.trim().to_owned())
+        .collect();
+    assert_eq!(
+        text,
+        [
+            "Title",
+            "Aside",
+            "Body text beside the float.",
+            "Badge",
+            "Moved"
+        ]
+    );
+}
+
+#[test]
+fn fixed_boxes_repeat_as_artifacts() {
+    let paras: String = (0..30).map(|i| format!("<p>Paragraph {i}</p>")).collect();
+    let out = render(&format!(
+        "<style>@page {{ size: 300px 300px }}</style>
+         <p style='position: fixed; top: 0; right: 0'>Fixed note</p>{paras}"
+    ));
+    assert!(out.pages > 1, "{} pages", out.pages);
+    assert_pdf_ua(&out);
+    // Drawn on every page, tagged once: the copies on the other pages are artifacts.
+    let text = reading_text(&out);
+    assert_eq!(
+        text.iter().filter(|t| t.contains("Fixed note")).count(),
+        1,
+        "{text:?}"
+    );
+    assert_eq!(text.len(), 31, "{text:?}");
+    let doc = a11y_pdf_model::Document::load(out.pdf.clone()).expect("load");
+    let contents = doc.page_contents();
+    assert_eq!(contents.len(), out.pages);
+    for (i, page) in contents.iter().enumerate() {
+        let tagged = page
+            .marked
+            .iter()
+            .any(|m| m.stats.text.contains("Fixed note"));
+        let artifact = page.artifacts.text.contains("Fixed note");
+        assert!(
+            tagged ^ artifact,
+            "page {i}: tagged {tagged}, artifact {artifact}"
+        );
+        assert_eq!(tagged, i == 0, "page {i}");
+    }
+}
+
+#[test]
+fn margin_boxes_are_pagination_artifacts() {
+    let paras: String = (0..30).map(|i| format!("<p>Paragraph {i}</p>")).collect();
+    let out = render(&format!(
+        "<style>@page {{ size: 300px 300px; margin: 40px;
+           @top-center {{ content: 'Quarterly report' }}
+           @bottom-right {{ content: 'Page ' counter(page) ' of ' counter(pages) }} }}</style>
+         {paras}"
+    ));
+    assert!(out.pages > 1, "{} pages", out.pages);
+    assert_pdf_ua(&out);
+    // Painted on every page, never in the structure tree.
+    let text = reading_text(&out);
+    assert_eq!(text.len(), 30, "{text:?}");
+    assert!(
+        text.iter()
+            .all(|t| !t.contains("Quarterly") && !t.contains("Page"))
+    );
+    let doc = a11y_pdf_model::Document::load(out.pdf.clone()).expect("load");
+    for (i, page) in doc.page_contents().iter().enumerate() {
+        let artifacts = &page.artifacts.text;
+        assert!(
+            artifacts.contains("Quarterly report"),
+            "page {i}: {artifacts:?}"
+        );
+        let number = format!("Page {} of {}", i + 1, out.pages);
+        assert!(artifacts.contains(&number), "page {i}: {artifacts:?}");
+    }
+}
+
+#[test]
+fn running_elements_are_tagged_once_in_source_order() {
+    let paras: String = (0..30).map(|i| format!("<p>Paragraph {i}</p>")).collect();
+    let out = render(&format!(
+        "<style>@page {{ size: 300px 300px; margin: 40px; @top-left {{ content: element(top) }} }}
+           header {{ position: running(top) }}</style>
+         <p>Before</p><header>Running <b>title</b></header>{paras}"
+    ));
+    assert!(out.pages > 1, "{} pages", out.pages);
+    assert_pdf_ua(&out);
+    // In the structure tree once, where it is in the source.
+    let text = reading_text(&out);
+    assert_eq!(text[0], "Before", "{text:?}");
+    assert!(text[1].starts_with("Running"), "{text:?}");
+    assert_eq!(
+        text.iter()
+            .filter(|t| t.starts_with("Running") || *t == "title")
+            .count(),
+        2,
+        "{text:?}"
+    );
+    // Painted on every page: tagged on the first, a pagination artifact on the others.
+    let doc = a11y_pdf_model::Document::load(out.pdf.clone()).expect("load");
+    for (i, page) in doc.page_contents().iter().enumerate() {
+        let tagged = page.marked.iter().any(|m| m.stats.text.contains("Running"));
+        let artifact = page.artifacts.text.contains("Running");
+        assert_eq!((tagged, artifact), (i == 0, i > 0), "page {i}");
+    }
+}
+
+#[test]
+fn running_elements_never_shown_are_reported() {
+    let out = render(
+        "<style>header { position: running(top) }</style>
+         <header>Lost header</header><p>Text</p>",
+    );
+    assert!(
+        out.accessibility
+            .iter()
+            .any(|i| i.severity == Severity::Warning
+                && i.rule == "wcag-1.3.1"
+                && i.message.contains("Lost header")),
+        "{:?}",
+        out.accessibility
+    );
+}
+
+#[test]
+fn svg_images_and_inline_svg_are_figures() {
+    let svg = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='40' \
+               height='20'%3E%3Crect width='40' height='20' fill='red'/%3E%3C/svg%3E";
+    let out = render(&format!(
+        "<p><img src=\"{svg}\" alt='Red bar'></p>
+         <svg width=30 height=30 aria-label='Square'><rect width=30 height=30 /></svg>
+         <svg viewBox='0 0 10 10'><title>Dot</title><circle cx=5 cy=5 r=5 /></svg>
+         <svg width=10 height=10 aria-hidden=true><rect width=10 height=10 /></svg>"
+    ));
+    assert!(out.unloaded_images.is_empty(), "{:?}", out.unloaded_images);
+    assert_pdf_ua(&out);
+    assert_eq!(
+        dump(&out),
+        "Document Lang=\"en\"
+  P
+    Figure Alt=\"Red bar\" BBox #1
+  P #2
+    Figure Alt=\"Square\" BBox #1
+    Figure Alt=\"Dot\" BBox #1
+"
+    );
+}
+
+#[test]
+fn inline_svg_without_a_name_is_reported() {
+    let out = render("<svg width=10 height=10><rect width=10 height=10 /></svg>");
+    assert!(!out.pdf_ua);
+    assert!(
+        out.accessibility.iter().any(|i| i.rule == "ua1-7.3-1"),
+        "{:?}",
+        out.accessibility
+    );
+}

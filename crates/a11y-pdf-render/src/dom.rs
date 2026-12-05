@@ -161,6 +161,82 @@ impl Document {
         }
         out
     }
+
+    /// The subtree of an element as an XML document, for foreign content such as an
+    /// inline `<svg>`: namespaces are declared on the root, text and attributes escaped.
+    /// `root_style` is appended to the root's `style` attribute.
+    pub fn to_xml(&self, id: NodeId, root_style: &str) -> String {
+        let mut out = String::new();
+        self.write_xml(id, true, root_style, &mut out);
+        out
+    }
+
+    fn write_xml(&self, id: NodeId, root: bool, root_style: &str, out: &mut String) {
+        fn escape(s: &str, out: &mut String) {
+            for c in s.chars() {
+                match c {
+                    '&' => out.push_str("&amp;"),
+                    '<' => out.push_str("&lt;"),
+                    '>' => out.push_str("&gt;"),
+                    '"' => out.push_str("&quot;"),
+                    _ => out.push(c),
+                }
+            }
+        }
+        match &self.nodes[id.0].data {
+            NodeData::Text(t) => escape(t, out),
+            NodeData::Element(e) => {
+                let name = &*e.name.local;
+                out.push('<');
+                out.push_str(name);
+                if root {
+                    out.push_str(" xmlns=\"");
+                    escape(&e.name.ns, out);
+                    out.push_str("\" xmlns:xlink=\"http://www.w3.org/1999/xlink\"");
+                }
+                let mut style = None;
+                for a in &e.attrs {
+                    if root && a.name.ns == ns!() && &*a.name.local == "style" {
+                        style = Some(&*a.value);
+                        continue;
+                    }
+                    if root && a.name.ns == ns!() && &*a.name.local == "xmlns" {
+                        continue;
+                    }
+                    if a.name.ns == ns!(xmlns) {
+                        continue;
+                    }
+                    out.push(' ');
+                    if a.name.ns == ns!(xlink) {
+                        out.push_str("xlink:");
+                    } else if a.name.ns == ns!(xml) {
+                        out.push_str("xml:");
+                    }
+                    out.push_str(&a.name.local);
+                    out.push_str("=\"");
+                    escape(&a.value, out);
+                    out.push('"');
+                }
+                if root && (style.is_some() || !root_style.is_empty()) {
+                    out.push_str(" style=\"");
+                    escape(root_style, out);
+                    if let Some(style) = style {
+                        out.push(';');
+                        escape(style, out);
+                    }
+                    out.push('"');
+                }
+                out.push('>');
+                for c in self.children(id) {
+                    self.write_xml(c, false, root_style, out);
+                }
+                out.push_str("</");
+                out.push_str(name);
+                out.push('>');
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Iterator over a node's children.

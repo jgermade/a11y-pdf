@@ -184,6 +184,9 @@ keywords! {
         Fixed = "fixed",
         /// `sticky` (behaves as relative in paged media).
         Sticky = "sticky",
+        /// `running(name)` (CSS GCPM 3): out of the flow, shown in page-margin boxes by
+        /// `content: element(name)`; the name is [`ComputedStyle::running`].
+        Running = "-a11y-running",
     }
 }
 
@@ -254,6 +257,9 @@ keywords! {
         Justify = "justify",
         /// `match-parent`.
         MatchParent = "match-parent",
+        /// The UA style of `th` (HTML, section 15.3.8): `center`, unless the parent's
+        /// `text-align` is not `start`, which is then inherited. Resolved by the cascade.
+        ThCenter = "-a11y-th-center",
     }
 }
 
@@ -750,6 +756,27 @@ pub enum ContentItem {
     Quote(String),
     /// `url(...)`, an image.
     Url(String),
+    /// `element(name, policy)` (CSS GCPM 3), in page-margin boxes: a running element.
+    Element(String, Option<String>),
+    /// `string(name, policy)` (CSS GCPM 3), in page-margin boxes: a named string.
+    NamedString(String, Option<String>),
+    /// `content(text | before | after | first-letter | marker)`, in `string-set`.
+    ContentOf(String),
+    /// `target-counter(target, name, style)` (CSS GCPM 3).
+    TargetCounter(TargetRef, String, Option<String>),
+    /// `target-counters(target, name, separator, style)`.
+    TargetCounters(TargetRef, String, String, Option<String>),
+    /// `target-text(target, content | before | after | first-letter)`.
+    TargetText(TargetRef, String),
+}
+
+/// The element a `target-counter()` or `target-text()` refers to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TargetRef {
+    /// `attr(name)`: the URL in an attribute of the element (`href`).
+    Attr(String),
+    /// A URL (`url(#id)` or a string).
+    Url(String),
 }
 
 /// `content`.
@@ -785,56 +812,144 @@ fn content<'i>(input: &mut Parser<'i>, _ctx: &ComputeContext) -> PResult<Content
             alt = Some(text);
             break;
         }
-        let token = input.next()?.clone();
-        let item = match token {
-            Token::QuotedString(s) => ContentItem::String(s.as_ref().to_owned()),
-            Token::UnquotedUrl(u) => ContentItem::Url(u.as_ref().to_owned()),
-            Token::Ident(k) => match k.to_ascii_lowercase().as_str() {
-                q @ ("open-quote" | "close-quote" | "no-open-quote" | "no-close-quote") => {
-                    ContentItem::Quote(q.to_owned())
-                }
-                _ => return err(),
-            },
-            Token::Function(f) => {
-                let f = f.to_ascii_lowercase();
-                input.parse_nested_block(|i| -> PResult<ContentItem> {
-                    match f.as_str() {
-                        "attr" => Ok(ContentItem::Attr(i.expect_ident()?.as_ref().to_owned())),
-                        "url" => Ok(ContentItem::Url(i.expect_string()?.as_ref().to_owned())),
-                        "counter" => {
-                            let name = i.expect_ident()?.as_ref().to_owned();
-                            let style = i
-                                .try_parse(|i| -> PResult<String> {
-                                    i.expect_comma()?;
-                                    ident(i)
-                                })
-                                .ok();
-                            Ok(ContentItem::Counter(name, style))
-                        }
-                        "counters" => {
-                            let name = i.expect_ident()?.as_ref().to_owned();
-                            i.expect_comma()?;
-                            let sep = i.expect_string()?.as_ref().to_owned();
-                            let style = i
-                                .try_parse(|i| -> PResult<String> {
-                                    i.expect_comma()?;
-                                    ident(i)
-                                })
-                                .ok();
-                            Ok(ContentItem::Counters(name, sep, style))
-                        }
-                        _ => err(),
-                    }
-                })?
-            }
-            _ => return err(),
-        };
-        items.push(item);
+        items.push(content_item(input)?);
     }
     if items.is_empty() {
         return err();
     }
     Ok(Content::Items(items, alt))
+}
+
+/// An optional `, <ident>` argument.
+fn optional_ident<'i>(input: &mut Parser<'i>) -> Option<String> {
+    input
+        .try_parse(|i| -> PResult<String> {
+            i.expect_comma()?;
+            ident(i)
+        })
+        .ok()
+}
+
+/// The first argument of `target-counter()` and friends: `attr(name)`, `url(...)` or a
+/// string.
+fn target_ref<'i>(input: &mut Parser<'i>) -> PResult<TargetRef> {
+    let token = input.next()?.clone();
+    match token {
+        Token::QuotedString(s) | Token::UnquotedUrl(s) => Ok(TargetRef::Url(s.as_ref().to_owned())),
+        Token::Function(f) if f.eq_ignore_ascii_case("url") => {
+            input.parse_nested_block(|i| Ok(TargetRef::Url(i.expect_string()?.as_ref().to_owned())))
+        }
+        Token::Function(f) if f.eq_ignore_ascii_case("attr") => input.parse_nested_block(|i| {
+            let name = i.expect_ident()?.as_ref().to_owned();
+            // An optional type (`attr(href url)`).
+            let _ = i.try_parse(|i| i.expect_ident().map(|_| ()));
+            Ok(TargetRef::Attr(name))
+        }),
+        _ => err(),
+    }
+}
+
+/// One item of `content` or of a `string-set` value.
+fn content_item<'i>(input: &mut Parser<'i>) -> PResult<ContentItem> {
+    let token = input.next()?.clone();
+    Ok(match token {
+        Token::QuotedString(s) => ContentItem::String(s.as_ref().to_owned()),
+        Token::UnquotedUrl(u) => ContentItem::Url(u.as_ref().to_owned()),
+        Token::Ident(k) => match k.to_ascii_lowercase().as_str() {
+            q @ ("open-quote" | "close-quote" | "no-open-quote" | "no-close-quote") => {
+                ContentItem::Quote(q.to_owned())
+            }
+            _ => return err(),
+        },
+        Token::Function(f) => {
+            let f = f.to_ascii_lowercase();
+            input.parse_nested_block(|i| -> PResult<ContentItem> {
+                match f.as_str() {
+                    "attr" => Ok(ContentItem::Attr(i.expect_ident()?.as_ref().to_owned())),
+                    "url" => Ok(ContentItem::Url(i.expect_string()?.as_ref().to_owned())),
+                    "counter" => {
+                        let name = i.expect_ident()?.as_ref().to_owned();
+                        Ok(ContentItem::Counter(name, optional_ident(i)))
+                    }
+                    "counters" => {
+                        let name = i.expect_ident()?.as_ref().to_owned();
+                        i.expect_comma()?;
+                        let sep = i.expect_string()?.as_ref().to_owned();
+                        Ok(ContentItem::Counters(name, sep, optional_ident(i)))
+                    }
+                    "element" => {
+                        let name = i.expect_ident()?.as_ref().to_owned();
+                        Ok(ContentItem::Element(name, optional_ident(i)))
+                    }
+                    "string" => {
+                        let name = i.expect_ident()?.as_ref().to_owned();
+                        Ok(ContentItem::NamedString(name, optional_ident(i)))
+                    }
+                    "content" => {
+                        let what = i.try_parse(ident).unwrap_or_else(|_| "text".to_owned());
+                        match what.as_str() {
+                            "text" | "before" | "after" | "first-letter" | "marker" => {
+                                Ok(ContentItem::ContentOf(what))
+                            }
+                            _ => err(),
+                        }
+                    }
+                    "target-counter" => {
+                        let target = target_ref(i)?;
+                        i.expect_comma()?;
+                        let name = i.expect_ident()?.as_ref().to_owned();
+                        Ok(ContentItem::TargetCounter(target, name, optional_ident(i)))
+                    }
+                    "target-counters" => {
+                        let target = target_ref(i)?;
+                        i.expect_comma()?;
+                        let name = i.expect_ident()?.as_ref().to_owned();
+                        i.expect_comma()?;
+                        let sep = i.expect_string()?.as_ref().to_owned();
+                        Ok(ContentItem::TargetCounters(
+                            target,
+                            name,
+                            sep,
+                            optional_ident(i),
+                        ))
+                    }
+                    "target-text" => {
+                        let target = target_ref(i)?;
+                        let what = optional_ident(i).unwrap_or_else(|| "content".to_owned());
+                        match what.as_str() {
+                            "content" | "before" | "after" | "first-letter" => {
+                                Ok(ContentItem::TargetText(target, what))
+                            }
+                            _ => err(),
+                        }
+                    }
+                    _ => err(),
+                }
+            })?
+        }
+        _ => return err(),
+    })
+}
+
+/// `string-set` (CSS GCPM 3): named strings and their values; `none` is empty.
+fn string_set<'i>(
+    input: &mut Parser<'i>,
+    _ctx: &ComputeContext,
+) -> PResult<Vec<(String, Vec<ContentItem>)>> {
+    if input.try_parse(|i| i.expect_ident_matching("none")).is_ok() {
+        return Ok(Vec::new());
+    }
+    input.parse_comma_separated(|i| {
+        let name = i.expect_ident()?.as_ref().to_owned();
+        let mut items = Vec::new();
+        while !i.is_exhausted() {
+            items.push(content_item(i)?);
+        }
+        if items.is_empty() {
+            return err();
+        }
+        Ok((name, items))
+    })
 }
 
 /// `counter-reset`, `counter-increment` and `counter-set`: names with values.
@@ -973,6 +1088,11 @@ fn non_negative_number<'i>(input: &mut Parser<'i>, ctx: &ComputeContext) -> PRes
 fn page_name<'i>(input: &mut Parser<'i>, _ctx: &ComputeContext) -> PResult<Option<String>> {
     let name = input.expect_ident()?.as_ref().to_owned();
     Ok((!name.eq_ignore_ascii_case("auto")).then_some(name))
+}
+
+fn running_name<'i>(input: &mut Parser<'i>, _ctx: &ComputeContext) -> PResult<Option<String>> {
+    let name = input.expect_ident()?.as_ref().to_owned();
+    Ok((!name.eq_ignore_ascii_case("none")).then_some(name))
 }
 
 fn border_spacing<'i>(input: &mut Parser<'i>, ctx: &ComputeContext) -> PResult<(f32, f32)> {
@@ -1158,6 +1278,7 @@ longhands! {
     "list-style-type" => list_style_type: ListStyleType = ListStyleType::Named("disc".to_owned()), true, list_style_type;
     "list-style-position" => list_style_position: ListStylePosition = ListStylePosition::Outside, true, ListStylePosition::parse;
     "content" => content: Content = Content::Normal, false, content;
+    "string-set" => string_set: Vec<(String, Vec<ContentItem>)> = Vec::new(), false, string_set;
     "counter-reset" => counter_reset: Vec<(String, i32)> = Vec::new(), false, counter_reset;
     "counter-increment" => counter_increment: Vec<(String, i32)> = Vec::new(), false, counter_increment;
     "counter-set" => counter_set: Vec<(String, i32)> = Vec::new(), false, counter_reset;
@@ -1167,6 +1288,7 @@ longhands! {
     "orphans" => orphans: u32 = 2, true, positive_integer;
     "widows" => widows: u32 = 2, true, positive_integer;
     "page" => page: Option<String> = None, false, page_name;
+    "-a11y-running-name" => running: Option<String> = None, false, running_name;
     "border-collapse" => border_collapse: BorderCollapse = BorderCollapse::Separate, true, BorderCollapse::parse;
     "border-spacing" => border_spacing: (f32, f32) = (0.0, 0.0), true, border_spacing;
     "caption-side" => caption_side: CaptionSide = CaptionSide::Top, true, CaptionSide::parse;

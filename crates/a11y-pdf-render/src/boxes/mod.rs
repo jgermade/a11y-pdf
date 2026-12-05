@@ -20,7 +20,7 @@ use crate::dom::{NodeData, NodeId};
 use crate::style::StyledDocument;
 use crate::style::properties::{
     ComputedStyle, Content, ContentItem, Display, Float, ListStylePosition, ListStyleType,
-    Position, TextTransform, WhiteSpace,
+    Position, TargetRef, TextTransform, WhiteSpace,
 };
 
 /// Index of a box in a [`BoxTree`].
@@ -41,6 +41,11 @@ pub enum Replaced {
     Svg,
     /// Another embedded element (`video`, `canvas`, `iframe`, `object`, ...).
     Other(String),
+}
+
+/// The key of an inline `<svg>` element in the images given to layout and PDF output.
+pub fn inline_svg_key(node: NodeId) -> String {
+    format!("#a11y-pdf-inline-svg-{}", node.0)
 }
 
 /// What a box is.
@@ -157,7 +162,10 @@ impl LayoutBox {
     pub fn is_out_of_flow(&self) -> bool {
         !matches!(self.kind, BoxKind::Text(_) | BoxKind::LineBreak)
             && (self.style.float != Float::None
-                || matches!(self.style.position, Position::Absolute | Position::Fixed))
+                || matches!(
+                    self.style.position,
+                    Position::Absolute | Position::Fixed | Position::Running
+                ))
     }
 
     /// Whether the box is block-level and in normal flow.
@@ -172,12 +180,103 @@ pub struct BoxTree {
     boxes: Vec<LayoutBox>,
     /// The root box (the root element's principal box), if the document renders.
     pub root: Option<BoxId>,
+    /// Page-margin boxes (detached), by the name of their margin box (`top-center`, ...).
+    margin_boxes: HashMap<BoxId, &'static str>,
+    /// Copies of running elements shown in page-margin boxes: the box each copies.
+    originals: HashMap<BoxId, BoxId>,
+    /// `string-set` assignments, in document order.
+    pub strings: Vec<StringAssignment>,
+    /// The counters at each element with an `id`, for `target-counter()`.
+    pub counters_at: HashMap<String, HashMap<String, Vec<i32>>>,
+    /// Whether generated content uses `target-counter()` or `target-counters()`: their
+    /// values depend on layout.
+    pub uses_targets: bool,
+}
+
+/// A named string set by `string-set` (CSS GCPM 3).
+#[derive(Debug, Clone, PartialEq)]
+pub struct StringAssignment {
+    /// The first box of the element that sets it, if it has one.
+    pub box_id: Option<BoxId>,
+    /// The element.
+    pub node: NodeId,
+    /// The string's name.
+    pub name: String,
+    /// Its value.
+    pub value: String,
+}
+
+/// What `target-counter()` and `target-counters()` refer to, from an earlier layout:
+/// the page number (1-based) and the counters of each element with an `id`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Targets {
+    /// Page numbers by element `id`.
+    pub pages: HashMap<String, usize>,
+    /// Counters (every nesting level) by element `id`.
+    pub counters: HashMap<String, HashMap<String, Vec<i32>>>,
 }
 
 impl BoxTree {
     /// A box by id.
     pub fn get(&self, id: BoxId) -> &LayoutBox {
         &self.boxes[id.0]
+    }
+
+    /// Adds a box outside the tree (no parent links are set); returns its id.
+    pub fn push_detached(&mut self, b: LayoutBox) -> BoxId {
+        self.boxes.push(b);
+        BoxId(self.boxes.len() - 1)
+    }
+
+    /// Appends `child` to the children of `parent`.
+    pub fn add_child(&mut self, parent: BoxId, child: BoxId) {
+        self.boxes[parent.0].children.push(child);
+        self.boxes[child.0].parent = Some(parent);
+    }
+
+    /// Marks a detached block box as the page-margin box `name` (`top-center`, ...).
+    pub fn set_margin_box(&mut self, id: BoxId, name: &'static str) {
+        self.margin_boxes.insert(id, name);
+    }
+
+    /// The name of the page-margin box `id` is, if it is one.
+    pub fn margin_box(&self, id: BoxId) -> Option<&'static str> {
+        self.margin_boxes.get(&id).copied()
+    }
+
+    /// Copies the subtree of a running element for a page-margin box, as an in-flow
+    /// block (`position: static`); returns the copy of `id`, detached.
+    pub fn copy_running(&mut self, id: BoxId) -> BoxId {
+        let copy = self.copy_subtree(id, None);
+        let b = &mut self.boxes[copy.0];
+        let mut style = (*b.style).clone();
+        style.position = Position::Static;
+        style.running = None;
+        b.style = Arc::new(style);
+        copy
+    }
+
+    fn copy_subtree(&mut self, id: BoxId, parent: Option<BoxId>) -> BoxId {
+        let mut b = self.boxes[id.0].clone();
+        let children = std::mem::take(&mut b.children);
+        b.parent = parent;
+        let copy = self.push_detached(b);
+        self.originals.insert(copy, self.original(id));
+        for c in children {
+            let c = self.copy_subtree(c, Some(copy));
+            self.boxes[copy.0].children.push(c);
+        }
+        copy
+    }
+
+    /// Whether a box (a running element) was copied into a page-margin box.
+    pub fn is_copied(&self, id: BoxId) -> bool {
+        self.originals.values().any(|&o| o == id)
+    }
+
+    /// The box a running element copy copies; the box itself otherwise.
+    pub fn original(&self, id: BoxId) -> BoxId {
+        self.originals.get(&id).copied().unwrap_or(id)
     }
 
     /// The number of boxes, including detached ones.
@@ -271,14 +370,29 @@ impl BoxTree {
     }
 }
 
-/// Builds the box tree of a styled document.
+/// Builds the box tree of a styled document. `target-counter()` values are 0: see
+/// [`build_box_tree_with`].
 pub fn build_box_tree(doc: &StyledDocument) -> BoxTree {
+    build_box_tree_with(doc, &Targets::default())
+}
+
+/// Builds the box tree of a styled document, with the targets of `target-counter()` and
+/// `target-counters()` from an earlier layout.
+pub fn build_box_tree_with(doc: &StyledDocument, targets: &Targets) -> BoxTree {
+    let mut ids = HashMap::new();
+    for n in doc.document.descendants(crate::dom::Document::ROOT) {
+        if let Some(id) = doc.document.element(n).and_then(|e| e.attr("id")) {
+            ids.entry(id.to_owned()).or_insert(n);
+        }
+    }
     let mut b = Builder {
         doc,
         tree: BoxTree::default(),
         counters: Counters::default(),
         quote_depth: 0,
         reversed_lists: Vec::new(),
+        targets,
+        ids,
     };
     if let Some(root) = doc.document.document_element() {
         b.counters.enter();
@@ -292,6 +406,35 @@ pub fn build_box_tree(doc: &StyledDocument) -> BoxTree {
         }
     }
     b.tree
+}
+
+/// Counter values joined by a separator, in a counter style.
+fn format_all(values: &[i32], sep: &str, style: Option<&str>) -> String {
+    let style = style.unwrap_or("decimal");
+    let parts: Vec<String> = values
+        .iter()
+        .map(|v| counter_style::format(*v, style))
+        .collect();
+    parts.join(sep)
+}
+
+/// The element id a same-document URL (`#id`) points to.
+fn fragment_id(url: Option<&str>) -> Option<&str> {
+    url?.trim().strip_prefix('#').filter(|s| !s.is_empty())
+}
+
+trait TargetAttr {
+    fn attr_of(&self, target: &TargetRef) -> Option<String>;
+}
+
+impl TargetAttr for crate::dom::Element {
+    /// The URL a target reference names on this element.
+    fn attr_of(&self, target: &TargetRef) -> Option<String> {
+        match target {
+            TargetRef::Attr(name) => self.attr(name).map(str::to_owned),
+            TargetRef::Url(u) => Some(u.clone()),
+        }
+    }
 }
 
 /// Counter scopes (CSS Lists 3, section 4.5): a counter created by `counter-reset` on
@@ -371,6 +514,14 @@ struct Builder<'a> {
     quote_depth: i32,
     /// For each list element being built (`ol`, `ul`, `menu`), whether it is reversed.
     reversed_lists: Vec<bool>,
+    targets: &'a Targets,
+    /// Elements by `id` (the first one).
+    ids: HashMap<String, NodeId>,
+}
+
+/// Collapses white space runs to one space and trims.
+fn normalized(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 const HTML_NS: &str = "http://www.w3.org/1999/xhtml";
@@ -454,6 +605,18 @@ impl Builder<'_> {
     }
 
     fn build_element(&mut self, id: NodeId) -> Vec<BoxId> {
+        let start = self.tree.strings.len();
+        let boxes = self.build_element_inner(id);
+        let first = boxes.first().copied();
+        for s in &mut self.tree.strings[start..] {
+            if s.node == id {
+                s.box_id = first;
+            }
+        }
+        boxes
+    }
+
+    fn build_element_inner(&mut self, id: NodeId) -> Vec<BoxId> {
         let doc = self.doc;
         let Some(style) = doc.style_arc(id) else {
             return Vec::new();
@@ -489,6 +652,21 @@ impl Builder<'_> {
         self.apply_counters(&style, list_item);
         if let Some(start) = reversed_start {
             self.counters.reset("list-item", start);
+        }
+        if let Some(name) = e.attr("id") {
+            self.tree
+                .counters_at
+                .entry(name.to_owned())
+                .or_insert_with(|| self.counters.values.clone());
+        }
+        for (name, items) in &style.string_set {
+            let value = self.plain_text(id, items);
+            self.tree.strings.push(StringAssignment {
+                box_id: None,
+                node: id,
+                name: name.clone(),
+                value,
+            });
         }
 
         // Replaced elements and form controls do not render their children.
@@ -611,6 +789,115 @@ impl Builder<'_> {
         vec![self.new_box(kind, style, Some(id), children)]
     }
 
+    /// The text of `content` or `string-set` items for element `id`, without quotes or
+    /// images: strings, attributes, counters, `content()` and the `target-*()` functions.
+    fn plain_text(&mut self, id: NodeId, items: &[ContentItem]) -> String {
+        let doc = self.doc;
+        let e = doc.document.element(id).expect("element");
+        let mut text = String::new();
+        for item in items {
+            match item {
+                ContentItem::String(s) => text.push_str(s),
+                ContentItem::Attr(name) => text.push_str(e.attr(name).unwrap_or("")),
+                ContentItem::Counter(name, s) => text.push_str(&counter_style::format(
+                    self.counters.value(name),
+                    s.as_deref().unwrap_or("decimal"),
+                )),
+                ContentItem::Counters(name, sep, s) => {
+                    text.push_str(&format_all(&self.counters.all(name), sep, s.as_deref()));
+                }
+                ContentItem::ContentOf(what) => text.push_str(&self.content_of(id, what)),
+                ContentItem::TargetCounter(target, name, s) => {
+                    self.tree.uses_targets = true;
+                    let value = self
+                        .target_counters(e.attr_of(target), name)
+                        .last()
+                        .copied()
+                        .unwrap_or(0);
+                    let value = i32::try_from(value).unwrap_or(0);
+                    text.push_str(&counter_style::format(
+                        value,
+                        s.as_deref().unwrap_or("decimal"),
+                    ));
+                }
+                ContentItem::TargetCounters(target, name, sep, s) => {
+                    self.tree.uses_targets = true;
+                    let values: Vec<i32> = self
+                        .target_counters(e.attr_of(target), name)
+                        .into_iter()
+                        .map(|v| i32::try_from(v).unwrap_or(0))
+                        .collect();
+                    let values = if values.is_empty() { vec![0] } else { values };
+                    text.push_str(&format_all(&values, sep, s.as_deref()));
+                }
+                ContentItem::TargetText(target, what) => {
+                    if let Some(n) = fragment_id(e.attr_of(target).as_deref())
+                        .and_then(|i| self.ids.get(i).copied())
+                    {
+                        let what = if what == "content" { "text" } else { what };
+                        text.push_str(&self.content_of(n, what));
+                    }
+                }
+                _ => {}
+            }
+        }
+        text
+    }
+
+    /// `content(text | before | after | first-letter | marker)` of an element.
+    fn content_of(&mut self, id: NodeId, what: &str) -> String {
+        let doc = self.doc;
+        match what {
+            "text" => normalized(&doc.document.text_content(id)),
+            "first-letter" => normalized(&doc.document.text_content(id))
+                .chars()
+                .next()
+                .map(String::from)
+                .unwrap_or_default(),
+            "before" | "after" => {
+                let pe = if what == "before" {
+                    PseudoElement::Before
+                } else {
+                    PseudoElement::After
+                };
+                match doc.pseudo_style(id, pe).map(|s| s.content.clone()) {
+                    Some(Content::Items(items, _)) => {
+                        // No nested `content()` (it would refer to the element's text).
+                        let items: Vec<ContentItem> = items
+                            .into_iter()
+                            .filter(|i| !matches!(i, ContentItem::ContentOf(_)))
+                            .collect();
+                        self.plain_text(id, &items)
+                    }
+                    _ => String::new(),
+                }
+            }
+            _ => String::new(),
+        }
+    }
+
+    /// The counter `name` at the element a target URL points to, every nesting level,
+    /// from the earlier layout (`page` is its page number); empty when unknown.
+    fn target_counters(&self, url: Option<String>, name: &str) -> Vec<i64> {
+        let Some(id) = fragment_id(url.as_deref()) else {
+            return Vec::new();
+        };
+        if name == "page" {
+            return self
+                .targets
+                .pages
+                .get(id)
+                .map(|&p| vec![p as i64])
+                .unwrap_or_default();
+        }
+        self.targets
+            .counters
+            .get(id)
+            .and_then(|c| c.get(name))
+            .map(|v| v.iter().map(|&x| i64::from(x)).collect())
+            .unwrap_or_default()
+    }
+
     /// The boxes for `content` items.
     fn content_boxes(
         &mut self,
@@ -658,6 +945,15 @@ impl Builder<'_> {
                         _ => self.quote_depth = (self.quote_depth - 1).max(0),
                     }
                 }
+                ContentItem::TargetCounter(..)
+                | ContentItem::TargetCounters(..)
+                | ContentItem::TargetText(..) => {
+                    text.push_str(&self.plain_text(id, std::slice::from_ref(item)));
+                }
+                // Only in page-margin boxes and `string-set`.
+                ContentItem::Element(..)
+                | ContentItem::NamedString(..)
+                | ContentItem::ContentOf(..) => {}
                 ContentItem::Url(u) => {
                     if !text.is_empty() {
                         out.push(self.new_box(

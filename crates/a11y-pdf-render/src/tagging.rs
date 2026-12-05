@@ -370,6 +370,32 @@ impl<'a> Tagger<'a> {
                 ));
             }
         }
+        // Running elements no page-margin box shows: their content is not in the PDF.
+        let hidden: Vec<String> = self
+            .layout
+            .running
+            .iter()
+            .filter(|&&(_, id)| !self.tree.is_copied(id))
+            .map(|&(_, id)| {
+                let b = self.tree.get(id);
+                let text = b
+                    .node
+                    .map(|n| normalized(&d.text_content(n)))
+                    .unwrap_or_default();
+                let name = b.style.running.clone().unwrap_or_default();
+                format!("{name}: \"{text}\"")
+            })
+            .collect();
+        if !hidden.is_empty() {
+            self.issues.push(AccessibilityIssue::warning(
+                "wcag-1.3.1",
+                format!(
+                    "running element(s) not shown in any page-margin box, so missing from the \
+                     PDF: {} (show them with content: element(name), or keep them in the flow)",
+                    hidden.join(", ")
+                ),
+            ));
+        }
         // Flex and grid items shown in another order than the source order.
         let reordered = self.reordered_containers();
         if reordered > 0 {
@@ -535,6 +561,8 @@ impl<'a> Tagger<'a> {
 
     /// The owner of the content directly inside a box.
     pub(crate) fn owner(&mut self, id: BoxId) -> Owner {
+        // Copies of running elements belong to the element.
+        let id = self.tree.original(id);
         if let Some(o) = self.owners[id.0] {
             return o;
         }
@@ -594,6 +622,40 @@ impl<'a> Tagger<'a> {
                              (alt=\"\" if it is decorative)",
                             shorten(src)
                         ),
+                    ));
+                }
+                let key = b.node.map_or(Key::Anonymous(id), Key::Element);
+                let n = self.node(key, Role::Figure, parent, b.node);
+                self.nodes[n].alt = alt;
+                return Owner::Struct(n);
+            }
+            BoxKind::Replaced(Replaced::Svg) => {
+                // An inline `<svg>` is a figure named by `aria-label` or its `<title>`.
+                let presentational = element.is_some_and(|e| {
+                    e.attr("role")
+                        .is_some_and(|r| matches!(r.trim(), "presentation" | "none"))
+                });
+                if presentational {
+                    return Owner::Artifact;
+                }
+                let alt = element
+                    .and_then(|e| non_empty(e.attr("aria-label")))
+                    .or_else(|| {
+                        let node = b.node?;
+                        let title = self.doc.document.element_children(node).find(|&c| {
+                            self.doc
+                                .document
+                                .element(c)
+                                .is_some_and(|e| &*e.name.local == "title")
+                        })?;
+                        non_empty(Some(&self.doc.document.text_content(title)))
+                    });
+                if alt.is_none() {
+                    self.issues.push(AccessibilityIssue::error(
+                        "ua1-7.3-1",
+                        "inline <svg> without alternative text: add aria-label or a <title> \
+                         (aria-hidden=\"true\" if it is decorative)"
+                            .to_owned(),
                     ));
                 }
                 let key = b.node.map_or(Key::Anonymous(id), Key::Element);
@@ -827,6 +889,7 @@ impl<'a> Tagger<'a> {
     /// Starts marking content of box `id`; end it with [`Surface::end_tagged`].
     /// `rect` is the area of the content in pixels, for links and figures.
     pub(crate) fn start(&mut self, surface: &mut Surface, id: BoxId, rect: KRect) {
+        let id = self.tree.original(id);
         match self.owner(id) {
             Owner::Artifact => {
                 surface.start_tagged(ContentTag::Artifact(Artifact::new(
@@ -874,10 +937,12 @@ impl<'a> Tagger<'a> {
     /// Starts an artifact (backgrounds, borders, decorations); end it with
     /// [`Surface::end_tagged`].
     pub(crate) fn start_artifact(surface: &mut Surface) {
-        surface.start_tagged(ContentTag::Artifact(Artifact::new(
-            ArtifactType::Layout,
-            None,
-        )));
+        Self::start_artifact_as(surface, ArtifactType::Layout);
+    }
+
+    /// Starts an artifact of a given type.
+    pub(crate) fn start_artifact_as(surface: &mut Surface, kind: ArtifactType) {
+        surface.start_tagged(ContentTag::Artifact(Artifact::new(kind, None)));
     }
 
     fn link_ancestor(&self, mut n: usize) -> Option<usize> {

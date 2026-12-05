@@ -65,3 +65,19 @@ fn empty_documents_still_have_a_page() {
     assert_eq!(out.pages, 1);
     a11y_pdf_model::Document::load(out.pdf).expect("valid");
 }
+
+#[test]
+fn text_of_zero_size_is_not_drawn() {
+    // MJML hides whitespace with `font-size: 0`: it must not produce invalid operators.
+    let out = render(
+        "<!doctype html><html lang=en><title>T</title><div style='font-size: 0'>  \
+         <span style='font-size: 12px'>Visible</span>  </div>",
+    );
+    let doc = a11y_pdf_model::Document::load(out.pdf.clone()).expect("load");
+    let text: String = doc.page_contents()[0]
+        .marked
+        .iter()
+        .map(|m| m.stats.text.clone())
+        .collect();
+    assert_eq!(text.trim(), "Visible");
+}

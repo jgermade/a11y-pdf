@@ -9,6 +9,8 @@
 //! - `fixed` boxes are laid out against the page area of every page. The copy on the
 //!   page of their static position carries the content; the others are repeated copies,
 //!   painted as artifacts.
+//! - Running elements (`position: running(name)`) leave a placeholder too; here they are
+//!   only recorded with their page, for the page-margin boxes ([`super::margin`]).
 
 use std::collections::VecDeque;
 
@@ -90,6 +92,13 @@ impl Engine<'_> {
         }
         let mut queue: VecDeque<Pending> = pending.into();
         while let Some(p) = queue.pop_front() {
+            // Running elements are only shown in page-margin boxes ([`super::margin`]).
+            if self.tree.get(p.id).style.position == Position::Running {
+                if !p.repeated {
+                    layout.running.push((p.page, p.id));
+                }
+                continue;
+            }
             let fixed = self.tree.get(p.id).style.position == Position::Fixed;
             let placed: Vec<(usize, Fragment)> = if fixed {
                 (0..layout.pages.len())

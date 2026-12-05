@@ -15,7 +15,7 @@ use crate::css::selector::{ElementRef, Impl, PseudoElement};
 use crate::css::{Declaration, MediaContext, Origin, PageRule, Stylesheet, parse_declaration_list};
 use crate::dom::{Document, NodeId};
 pub use properties::ComputedStyle;
-use properties::{BorderStyle, ComputeContext, Content, Display, Float, Position};
+use properties::{BorderStyle, ComputeContext, Content, Display, Float, Position, TextAlign};
 use values::{LengthContext, substitute_vars};
 
 /// The user-agent style sheet for print.
@@ -519,7 +519,13 @@ impl Styler<'_, '_> {
 /// Adjustments that depend on several properties (CSS 2 section 9.7 and the computed
 /// value rules of borders).
 fn fixup(style: &mut ComputedStyle, parent: Option<&ComputedStyle>, is_root: bool) {
-    if matches!(style.position, Position::Absolute | Position::Fixed) {
+    if style.position == Position::Running && style.running.is_none() {
+        style.position = Position::Static;
+    }
+    if matches!(
+        style.position,
+        Position::Absolute | Position::Fixed | Position::Running
+    ) {
         style.float = Float::None;
     }
     let parent_is_container = parent.is_some_and(|p| {
@@ -531,7 +537,10 @@ fn fixup(style: &mut ComputedStyle, parent: Option<&ComputedStyle>, is_root: boo
     if style.display != Display::None
         && (is_root
             || style.float != Float::None
-            || matches!(style.position, Position::Absolute | Position::Fixed)
+            || matches!(
+                style.position,
+                Position::Absolute | Position::Fixed | Position::Running
+            )
             || parent_is_container)
     {
         style.display = if style.display == Display::Contents && is_root {
@@ -572,6 +581,12 @@ fn fixup(style: &mut ComputedStyle, parent: Option<&ComputedStyle>, is_root: boo
     }
     if style.text_decoration_color.is_none() {
         style.text_decoration_color = Some(color);
+    }
+    if style.text_align == TextAlign::ThCenter {
+        style.text_align = match parent.map(|p| p.text_align) {
+            None | Some(TextAlign::Start | TextAlign::ThCenter) => TextAlign::Center,
+            Some(inherited) => inherited,
+        };
     }
     if matches!(style.content, Content::Normal) && style.display == Display::None {
         style.content = Content::None;

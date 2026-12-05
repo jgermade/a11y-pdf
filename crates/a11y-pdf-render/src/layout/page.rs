@@ -66,14 +66,20 @@ fn pseudo_matches(pseudo: &str, index: usize, blank: bool) -> bool {
 /// Page selector specificity per CSS Paged Media 3: (name, :first/:blank, :left/:right).
 type Specificity = (u32, u32, u32);
 
-/// The specificity of the most specific selector of a rule that matches the page.
-fn rule_applies(rule: &PageRule, index: usize, blank: bool) -> Option<Specificity> {
+/// The specificity of the most specific selector of a rule that matches the page;
+/// `name` is the page's name (the `page` property of its content), if any.
+pub(super) fn rule_applies(
+    rule: &PageRule,
+    index: usize,
+    blank: bool,
+    name: Option<&str>,
+) -> Option<Specificity> {
     if rule.selectors.is_empty() {
         return Some((0, 0, 0));
     }
     rule.selectors
         .iter()
-        .filter(|s| s.name.is_none())
+        .filter(|s| s.name.is_none() || s.name.as_deref() == name)
         .filter(|s| {
             s.pseudo_classes
                 .iter()
@@ -87,7 +93,7 @@ fn rule_applies(rule: &PageRule, index: usize, blank: bool) -> Option<Specificit
                     .count() as u32
             };
             (
-                0,
+                u32::from(s.name.is_some()),
                 count(&["first", "blank"]),
                 count(&["left", "right", "recto", "verso"]),
             )
@@ -95,12 +101,23 @@ fn rule_applies(rule: &PageRule, index: usize, blank: bool) -> Option<Specificit
         .max()
 }
 
-/// The geometry of page `index` (0-based) from the `@page` rules, in cascade order.
-/// Named pages are not supported yet.
+/// The geometry of an unnamed page `index` (0-based) from the `@page` rules, in
+/// cascade order.
 pub fn page_geometry(rules: &[PageRule], index: usize, blank: bool) -> PageGeometry {
+    page_geometry_named(rules, index, blank, None)
+}
+
+/// The geometry of page `index` (0-based) named `name` from the `@page` rules, in
+/// cascade order.
+pub fn page_geometry_named(
+    rules: &[PageRule],
+    index: usize,
+    blank: bool,
+    name: Option<&str>,
+) -> PageGeometry {
     let mut matching: Vec<(bool, Specificity, usize, &Declaration)> = Vec::new();
     for (order, rule) in rules.iter().enumerate() {
-        if let Some(spec) = rule_applies(rule, index, blank) {
+        if let Some(spec) = rule_applies(rule, index, blank, name) {
             for d in &rule.declarations {
                 matching.push((d.important, spec, order, d));
             }

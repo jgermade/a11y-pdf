@@ -5,6 +5,7 @@
 //! document has accessibility errors (no file is written unless `--allow-inaccessible`),
 //! 2 when it cannot be rendered or written.
 
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -43,10 +44,13 @@ enum Command {
     Rules,
     /// Render an HTML document to a tagged PDF/UA-1 file.
     ///
-    /// Style sheets, fonts and images are loaded from paths relative to the HTML file;
-    /// network URLs are not fetched. Accessibility errors of the document (no title, no
-    /// language, images without alternative text, skipped heading levels) are reported,
-    /// and no file is written unless `--allow-inaccessible` is given.
+    /// Style sheets, fonts and images are loaded from paths relative to the HTML file
+    /// (or to `--base`) and from `file:` URLs; network URLs are not fetched. With
+    /// `--root`, only files inside that directory load. Accessibility errors of the
+    /// document (no title, no language, images without alternative text, skipped heading
+    /// levels) are reported, and no file is written unless `--allow-inaccessible` is
+    /// given. Exit codes: 0 when a PDF/UA-1 file was written, 1 when the document has
+    /// accessibility errors, 2 when it cannot be rendered or written.
     Render {
         /// HTML file to render.
         input: PathBuf,
@@ -57,6 +61,15 @@ enum Command {
         /// errors.
         #[arg(long)]
         allow_inaccessible: bool,
+        /// Directory that relative URLs resolve against (default: the HTML file's).
+        #[arg(long)]
+        base: Option<PathBuf>,
+        /// Load only files inside this directory (for documents you do not trust).
+        #[arg(long)]
+        root: Option<PathBuf>,
+        /// Report format, on standard output.
+        #[arg(short, long, value_enum, default_value_t = Format::Text)]
+        format: Format,
     },
 }
 
@@ -80,8 +93,8 @@ fn check(input: &Path, format: Format) -> ExitCode {
     };
     let report = a11y_pdf_check::check(&doc);
     match format {
-        Format::Text => print!("{}", report.to_text()),
-        Format::Json => println!("{}", report.to_json()),
+        Format::Text => emit(&report.to_text()),
+        Format::Json => emit(&format!("{}\n", report.to_json())),
     }
     if report.passed() {
         ExitCode::SUCCESS
@@ -90,18 +103,60 @@ fn check(input: &Path, format: Format) -> ExitCode {
     }
 }
 
-/// Loads a resource referenced by the document: a path relative to the document's
-/// directory or a `file:` URL. Network URLs are not fetched.
-fn load_local(base: &Path, url: &str) -> Option<Vec<u8>> {
+/// Loads a resource referenced by the document: a path relative to `base` or a `file:`
+/// URL. Network URLs are not fetched. With `root` (canonical), only files inside it load.
+fn load_local(base: &Path, root: Option<&Path>, url: &str) -> Option<Vec<u8>> {
     let url = url.split(['#', '?']).next().unwrap_or(url);
     let path = if let Some(rest) = url.strip_prefix("file://") {
-        PathBuf::from(rest.trim_start_matches('/').replace("%20", " "))
+        file_url_path(rest)
     } else if url.contains("://") || url.starts_with("data:") || url.starts_with("//") {
         return None;
     } else {
-        base.join(url.replace("%20", " "))
+        base.join(percent_decode(url))
     };
+    if let Some(root) = root {
+        let real = path.canonicalize().ok()?;
+        if !real.starts_with(root) || !real.is_file() {
+            return None;
+        }
+    }
     std::fs::read(path).ok()
+}
+
+/// The path of a `file:` URL, after `file://`: `/home/x` (an empty host), or `/C:/x` on
+/// Windows.
+fn file_url_path(rest: &str) -> PathBuf {
+    // A host (`file://localhost/x`) is ignored.
+    let rest = rest.find('/').map_or(rest, |i| &rest[i..]);
+    let decoded = percent_decode(rest);
+    let bytes = decoded.as_bytes();
+    if bytes.len() > 2 && bytes[2] == b':' && bytes[1].is_ascii_alphabetic() {
+        PathBuf::from(&decoded[1..])
+    } else {
+        PathBuf::from(decoded)
+    }
+}
+
+/// Decodes `%XX` escapes (UTF-8); invalid escapes are kept as they are.
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Some(v) = s
+                .get(i + 1..i + 3)
+                .and_then(|h| u8::from_str_radix(h, 16).ok())
+        {
+            out.push(v);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// A URL cut to 80 characters for messages (`data:` URLs can be long).
@@ -112,7 +167,17 @@ fn shorten(url: &str) -> String {
     }
 }
 
-fn render(input: &Path, output: &Path, allow_inaccessible: bool) -> ExitCode {
+struct RenderArgs<'a> {
+    input: &'a Path,
+    output: &'a Path,
+    allow_inaccessible: bool,
+    base: Option<&'a Path>,
+    root: Option<&'a Path>,
+    format: Format,
+}
+
+fn render(args: &RenderArgs) -> ExitCode {
+    let input = args.input;
     let html = match std::fs::read(input) {
         Ok(d) => String::from_utf8_lossy(&d).into_owned(),
         Err(e) => {
@@ -120,8 +185,19 @@ fn render(input: &Path, output: &Path, allow_inaccessible: bool) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let base = input.parent().map(Path::to_path_buf).unwrap_or_default();
-    let load = |url: &str| load_local(&base, url);
+    let base = args
+        .base
+        .map(Path::to_path_buf)
+        .or_else(|| input.parent().map(Path::to_path_buf))
+        .unwrap_or_default();
+    let root = match args.root.map(Path::canonicalize).transpose() {
+        Ok(root) => root,
+        Err(e) => {
+            eprintln!("a11y-pdf: --root: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let load = |url: &str| load_local(&base, root.as_deref(), url);
     let options = RenderOptions {
         load: Some(&load),
         ..RenderOptions::default()
@@ -133,43 +209,51 @@ fn render(input: &Path, output: &Path, allow_inaccessible: bool) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    for issue in &out.accessibility {
-        let severity = match issue.severity {
-            Severity::Error => "error",
-            Severity::Warning => "warning",
-        };
-        eprintln!("  {severity} [{}] {}", issue.rule, issue.message);
-    }
-    if !out.pdf_ua && !allow_inaccessible {
-        eprintln!(
-            "a11y-pdf: {} cannot be PDF/UA-1 because of the errors above; nothing written \n             (use --allow-inaccessible to write it anyway)",
-            input.display()
-        );
-        return ExitCode::from(1);
-    }
-    if let Err(e) = std::fs::write(output, &out.pdf) {
-        eprintln!("a11y-pdf: cannot write {}: {e}", output.display());
+    let write = out.pdf_ua || args.allow_inaccessible;
+    if write && let Err(e) = std::fs::write(args.output, &out.pdf) {
+        eprintln!("a11y-pdf: cannot write {}: {e}", args.output.display());
         return ExitCode::from(2);
     }
-    let conformance = if out.pdf_ua {
-        "PDF/UA-1"
-    } else {
-        "tagged, not PDF/UA-1"
-    };
-    eprintln!(
-        "a11y-pdf: wrote {} ({conformance}, {} pages, {} bytes)",
-        output.display(),
-        out.pages,
-        out.pdf.len()
-    );
-    for url in &out.unloaded_stylesheets {
-        eprintln!("  style sheet not loaded: {}", shorten(url));
-    }
-    for url in &out.unloaded_images {
-        eprintln!("  image not loaded: {}", shorten(url));
-    }
-    for (url, reason) in &out.fonts.unloaded {
-        eprintln!("  font not loaded: {} ({reason})", shorten(url));
+    match args.format {
+        Format::Json => emit(&format!("{}\n", render_report(&out, write))),
+        Format::Text => {
+            for issue in &out.accessibility {
+                eprintln!(
+                    "  {} [{}] {}",
+                    severity(issue.severity),
+                    issue.rule,
+                    issue.message
+                );
+            }
+            if write {
+                let conformance = if out.pdf_ua {
+                    "PDF/UA-1"
+                } else {
+                    "tagged, not PDF/UA-1"
+                };
+                eprintln!(
+                    "a11y-pdf: wrote {} ({conformance}, {} pages, {} bytes)",
+                    args.output.display(),
+                    out.pages,
+                    out.pdf.len()
+                );
+            } else {
+                eprintln!(
+                    "a11y-pdf: {} cannot be PDF/UA-1 because of the errors above; nothing \
+                     written (use --allow-inaccessible to write it anyway)",
+                    input.display()
+                );
+            }
+            for url in &out.unloaded_stylesheets {
+                eprintln!("  style sheet not loaded: {}", shorten(url));
+            }
+            for url in &out.unloaded_images {
+                eprintln!("  image not loaded: {}", shorten(url));
+            }
+            for (url, reason) in &out.fonts.unloaded {
+                eprintln!("  font not loaded: {} ({reason})", shorten(url));
+            }
+        }
     }
     if out.pdf_ua {
         ExitCode::SUCCESS
@@ -178,20 +262,84 @@ fn render(input: &Path, output: &Path, allow_inaccessible: bool) -> ExitCode {
     }
 }
 
+fn severity(s: Severity) -> &'static str {
+    match s {
+        Severity::Error => "error",
+        Severity::Warning => "warning",
+    }
+}
+
+/// The JSON report of `render --format json`.
+fn render_report(out: &a11y_pdf_render::pdf::RenderOutput, written: bool) -> String {
+    let issues: Vec<serde_json::Value> = out
+        .accessibility
+        .iter()
+        .map(|i| {
+            serde_json::json!({
+                "rule": i.rule,
+                "severity": severity(i.severity),
+                "message": i.message,
+            })
+        })
+        .collect();
+    let fonts: Vec<serde_json::Value> = out
+        .fonts
+        .unloaded
+        .iter()
+        .map(|(url, reason)| serde_json::json!({ "url": url, "reason": reason }))
+        .collect();
+    let report = serde_json::json!({
+        "written": written,
+        "pdf_ua": out.pdf_ua,
+        "pages": out.pages,
+        "bytes": out.pdf.len(),
+        "issues": issues,
+        "missing_glyphs": out.missing_glyphs.iter().collect::<String>(),
+        "unloaded_stylesheets": out.unloaded_stylesheets,
+        "unloaded_images": out.unloaded_images,
+        "unloaded_fonts": fonts,
+    });
+    serde_json::to_string_pretty(&report).expect("report serializes")
+}
+
+/// Writes to standard output. A reader that goes away early (`a11y-pdf rules | head`) is not
+/// an error: the rest of the output is dropped instead of panicking like `print!` does.
+fn emit(text: &str) {
+    let mut out = io::stdout().lock();
+    if let Err(e) = out.write_all(text.as_bytes()).and_then(|()| out.flush())
+        && e.kind() != io::ErrorKind::BrokenPipe
+    {
+        eprintln!("a11y-pdf: cannot write to standard output: {e}");
+    }
+}
+
 fn main() -> ExitCode {
     match Cli::parse().command {
         Command::Check { input, format } => check(&input, format),
         Command::Rules => {
+            let mut text = String::new();
             for r in a11y_pdf_check::catalogue() {
-                println!("{:<16} {:<22} {}", r.id, r.matterhorn.join(","), r.summary);
+                let matterhorn = r.matterhorn.join(",");
+                text += &format!("{:<16} {matterhorn:<22} {}\n", r.id, r.summary);
             }
+            emit(&text);
             ExitCode::SUCCESS
         }
         Command::Render {
             input,
             output,
             allow_inaccessible,
-        } => render(&input, &output, allow_inaccessible),
+            base,
+            root,
+            format,
+        } => render(&RenderArgs {
+            input: &input,
+            output: &output,
+            allow_inaccessible,
+            base: base.as_deref(),
+            root: root.as_deref(),
+            format,
+        }),
     }
 }
 
@@ -203,5 +351,40 @@ mod tests {
     #[test]
     fn cli_definition_is_valid() {
         Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn file_urls_and_escapes() {
+        assert_eq!(
+            file_url_path("/tmp/a%20b.css"),
+            PathBuf::from("/tmp/a b.css")
+        );
+        assert_eq!(file_url_path("localhost/tmp/x"), PathBuf::from("/tmp/x"));
+        assert_eq!(
+            file_url_path("/C:/fonts/x.ttf"),
+            PathBuf::from("C:/fonts/x.ttf")
+        );
+        assert_eq!(percent_decode("%C3%A9t%C3%A9 100%"), "été 100%");
+    }
+
+    #[test]
+    fn root_keeps_loads_inside() {
+        let dir = std::env::temp_dir().join(format!("a11y-pdf-root-{}", std::process::id()));
+        let inside = dir.join("static");
+        std::fs::create_dir_all(&inside).unwrap();
+        std::fs::write(inside.join("a.css"), "p{}").unwrap();
+        std::fs::write(dir.join("secret.txt"), "no").unwrap();
+        let root = inside.canonicalize().unwrap();
+        let load = |url: &str| load_local(&inside, Some(&root), url);
+        assert_eq!(load("a.css").as_deref(), Some(&b"p{}"[..]));
+        let url = format!("file://{}", inside.join("a.css").display());
+        assert!(load(&url).is_some());
+        assert!(load("../secret.txt").is_none());
+        let url = format!("file://{}", dir.join("secret.txt").display());
+        assert!(load(&url).is_none());
+        assert!(load("/etc/hostname").is_none());
+        // Without a root, any local file loads.
+        assert!(load_local(&inside, None, "../secret.txt").is_some());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

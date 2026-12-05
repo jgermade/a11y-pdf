@@ -99,7 +99,7 @@ th { font-weight: bold; text-align: -webkit-match-parent; }
 thead, tbody, tfoot, table > tr { vertical-align: middle; }
 tr, td, th { vertical-align: inherit; }
 td, th { text-align: inherit; }
-th { text-align: center; }
+th { text-align: -a11y-th-center; }
 table, td, th { border-color: gray; }
 thead, tbody, tfoot, tr { border-color: inherit; }
 table:not([rules]):not([frame]), table[frame=void i], table[rules] { border-style: hidden; }

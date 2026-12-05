@@ -406,7 +406,8 @@ pub fn layout_paragraph_in(
         TextAlign::End => Alignment::End,
         TextAlign::Left => Alignment::Left,
         TextAlign::Right => Alignment::Right,
-        TextAlign::Center => Alignment::Center,
+        // (`ThCenter` is resolved by the cascade.)
+        TextAlign::Center | TextAlign::ThCenter => Alignment::Center,
         TextAlign::Justify if wraps => Alignment::Justify,
         TextAlign::Justify => Alignment::Start,
     };

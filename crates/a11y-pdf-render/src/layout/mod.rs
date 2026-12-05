@@ -14,8 +14,13 @@
 //! boxes are handled after the flow ([`positioned`]): relative offsets move fragments,
 //! absolutely positioned boxes leave a placeholder at their static position and are laid
 //! out against their containing block, and fixed boxes repeat on every page.
+//!
+//! Named pages (CSS Paged Media 3, section 4.4): a box whose used `page` differs from the
+//! current page's name starts a new page, and each page takes the geometry of the `@page`
+//! rules that match its name. Page-margin boxes are added after layout ([`margin`]).
 
 mod flex;
+mod margin;
 mod page;
 mod pieces;
 mod positioned;
@@ -24,9 +29,10 @@ mod table;
 use std::collections::HashMap;
 use std::fmt::Write as _;
 
-pub use page::{PageGeometry, page_geometry};
+pub use margin::{MARGIN_BOXES, layout_margin_boxes, targets};
+pub use page::{PageGeometry, page_geometry, page_geometry_named};
 
-use crate::boxes::{BoxId, BoxKind, BoxTree, Replaced};
+use crate::boxes::{BoxId, BoxKind, BoxTree, Replaced, inline_svg_key};
 use crate::css::PageRule;
 use crate::style::properties::{
     BorderStyle, BoxSizing, BreakBetween, BreakInside, Clear, Display, Float, Position,
@@ -124,6 +130,8 @@ pub struct Page {
     pub geometry: PageGeometry,
     /// Whether the page was inserted blank to honor a `left`/`right` break.
     pub blank: bool,
+    /// The page's name (the `page` property of the content that starts it), if any.
+    pub name: Option<String>,
     /// The fragments on the page (normally one, for the root box).
     pub fragments: Vec<Fragment>,
 }
@@ -133,6 +141,9 @@ pub struct Page {
 pub struct PagedLayout {
     /// The pages, in order.
     pub pages: Vec<Page>,
+    /// Running elements (`position: running(name)`), by the page where they occur in
+    /// the flow, in document order.
+    pub running: Vec<(usize, BoxId)>,
 }
 
 /// Lays out a styled document and its box tree into pages.
@@ -150,17 +161,50 @@ pub fn layout_document(
         page_rules: &doc.page_rules,
         forced_width: HashMap::new(),
     };
-    let geometry = page_geometry(&doc.page_rules, 0, false);
+    // The first page takes the start page name of the root (section 4.4).
+    let name = tree.root.and_then(|r| start_page_name(tree, r));
+    let geometry = page_geometry_named(&doc.page_rules, 0, false, name.as_deref());
     let mut flow = Flow::new(geometry, true);
+    flow.name = name.clone();
+    flow.next_name = name;
     if let Some(root) = tree.root {
         let x = geometry.margin_left;
         engine.layout_block(&mut flow, root, x, geometry.content_width(), true, None);
     }
     let mut layout = PagedLayout {
         pages: flow.finish(),
+        running: Vec::new(),
     };
     engine.place_positioned(&mut layout);
     layout
+}
+
+/// The start page name of a box: its `page` value, or else that of its first in-flow
+/// child (CSS Paged Media 3, section 4.4).
+fn start_page_name(tree: &BoxTree, id: BoxId) -> Option<String> {
+    let mut id = id;
+    loop {
+        let b = tree.get(id);
+        if let Some(name) = &b.style.page {
+            return Some(name.clone());
+        }
+        id = *b
+            .children
+            .iter()
+            .find(|&&c| tree.get(c).is_in_flow_block_level())?;
+    }
+}
+
+/// The used page name of a box: its `page` value, or its parent's (`auto`).
+fn used_page_name(tree: &BoxTree, id: BoxId) -> Option<String> {
+    let mut id = Some(id);
+    while let Some(b) = id.map(|i| tree.get(i)) {
+        if let Some(name) = &b.style.page {
+            return Some(name.clone());
+        }
+        id = b.parent;
+    }
+    None
 }
 
 /// Collapsing margins: the largest positive and the most negative.
@@ -216,6 +260,10 @@ struct Flow {
     pages: Vec<Page>,
     geometry: PageGeometry,
     blank: bool,
+    /// The name of the current page.
+    name: Option<String>,
+    /// The page name of the content being laid out: the name of the next page.
+    next_name: Option<String>,
     /// Bottom of the page area (infinite when not fragmentable).
     limit: f32,
     /// Current block position, from the page top.
@@ -242,6 +290,8 @@ impl Flow {
             pages: Vec::new(),
             geometry,
             blank: false,
+            name: None,
+            next_name: None,
             limit: if fragmentable {
                 geometry.margin_top + geometry.content_height()
             } else {
@@ -414,10 +464,12 @@ impl Flow {
         self.pages.push(Page {
             geometry: self.geometry,
             blank: self.blank,
+            name: self.name.clone(),
             fragments: std::mem::take(&mut self.roots),
         });
 
-        self.geometry = page_geometry(page_rules, index + 1, false);
+        self.name = self.next_name.clone();
+        self.geometry = page_geometry_named(page_rules, index + 1, false, self.name.as_deref());
         self.blank = false;
         self.limit = self.geometry.margin_top + self.geometry.content_height();
         self.y = self.geometry.margin_top;
@@ -453,7 +505,7 @@ impl Flow {
         };
         if wrong_side {
             self.blank = true;
-            self.geometry = page_geometry(page_rules, index, true);
+            self.geometry = page_geometry_named(page_rules, index, true, self.name.as_deref());
             self.page_break(page_rules);
         }
     }
@@ -483,10 +535,41 @@ impl Flow {
             self.pages.push(Page {
                 geometry: self.geometry,
                 blank: self.blank,
+                name: self.name.clone(),
                 fragments: std::mem::take(&mut self.roots),
             });
         }
         self.pages
+    }
+
+    /// Sets the page name of the content that follows (CSS Paged Media 3, section 4.4):
+    /// a name other than the current page's forces a page break before the content; a
+    /// page with no content yet takes the name (and the geometry that goes with it).
+    fn set_page_name(&mut self, name: Option<String>, page_rules: &[PageRule]) {
+        if !self.fragmentable {
+            return;
+        }
+        if name == self.name {
+            self.next_name = name;
+            return;
+        }
+        self.next_name = name.clone();
+        if self.placed {
+            self.pending_break.get_or_insert(BreakBetween::Page);
+            return;
+        }
+        let index = self.pages.len();
+        let old_top = self.geometry.margin_top;
+        self.name = name;
+        self.geometry = page_geometry_named(page_rules, index, self.blank, self.name.as_deref());
+        self.limit = self.geometry.margin_top + self.geometry.content_height();
+        let dy = self.geometry.margin_top - old_top;
+        self.y += dy;
+        for open in &mut self.stack {
+            if let Some(start) = &mut open.start {
+                *start += dy;
+            }
+        }
     }
 }
 
@@ -661,6 +744,10 @@ impl Engine<'_> {
                 self.options.image_size.and_then(|f| f(src))
             }
             BoxKind::Replaced(Replaced::Image { .. }) => None,
+            BoxKind::Replaced(Replaced::Svg) => b
+                .node
+                .and_then(|n| self.options.image_size.and_then(|f| f(&inline_svg_key(n))))
+                .or(Some((300.0, 150.0))),
             _ => Some((300.0, 150.0)),
         };
         let width = lpa(&s.width, cb_width).or_else(|| attr("width"));
@@ -804,11 +891,31 @@ impl Engine<'_> {
     /// margin-box size and its fragment, with the margin box's top-left corner at the
     /// origin.
     fn layout_atomic(&mut self, id: BoxId, cb_width: f32) -> (AtomicSize, Fragment) {
-        // Measuring: an unbounded width yields the max-content size.
-        let cb = if cb_width.is_finite() { cb_width } else { 1e6 };
+        // Measuring: an unbounded width yields the max-content size. A percentage width
+        // has nothing to resolve against then: it behaves as `auto` (CSS Sizing 3,
+        // section 5.2.1), so the box takes its max-content width.
+        let measuring = !cb_width.is_finite();
+        let cb = if measuring { 1e6 } else { cb_width };
+        let forced = measuring
+            && !self.forced_width.contains_key(&id)
+            && !matches!(self.tree.get(id).kind, BoxKind::Replaced(_))
+            && matches!(&self.tree.get(id).style.width, LengthPercentageAuto::Value(l) if l.has_percentage());
+        if forced {
+            let s = self.tree.get(id).style.clone();
+            let px = |v: &LengthPercentageAuto| match v {
+                LengthPercentageAuto::Value(l) if !l.has_percentage() => l.px,
+                _ => 0.0,
+            };
+            let (_, max) = self.intrinsic_outer(id);
+            let border_box = (max - px(&s.margin_left) - px(&s.margin_right)).max(0.0);
+            self.forced_width.insert(id, border_box);
+        }
         let mut flow = Flow::unfragmented();
         self.layout_block(&mut flow, id, 0.0, cb, true, None);
         let h = self.horizontal(id, cb, true);
+        if forced {
+            self.forced_width.remove(&id);
+        }
         let b = self.tree.get(id);
         let s = b.style.clone();
         let replaced = matches!(b.kind, BoxKind::Replaced(_));
@@ -924,6 +1031,9 @@ impl Engine<'_> {
         bfc_root: bool,
         next: Option<BoxId>,
     ) {
+        if flow.fragmentable {
+            flow.set_page_name(used_page_name(self.tree, id), self.page_rules);
+        }
         if self.tree.get(id).kind == BoxKind::Table {
             self.layout_table(flow, id, cb_x, cb_width, next);
             return;
