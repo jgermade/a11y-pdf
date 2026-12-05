@@ -14,6 +14,7 @@ use parley::{
     Alignment, AlignmentOptions, FontFamily, FontFamilyName, FontStyle, FontWeight, GenericFamily,
     IndentOptions, InlineBox, Language, Layout, LayoutContext, LineHeight, OverflowWrap,
     PositionedLayoutItem, StyleProperty, TextWrapMode, VerticalAlign, WhiteSpaceCollapse,
+    YieldData,
 };
 
 pub use fonts::{FontDb, FontFaceDiagnostics, FontLoadFn};
@@ -55,6 +56,9 @@ pub struct Paragraph {
     pub max_content_width: f32,
     /// Glyphs no font had (shaped as `.notdef`), with the characters they stand for.
     pub missing_glyphs: Vec<char>,
+    /// Floats and absolutely positioned boxes among the inline content, with the byte
+    /// offset in [`Self::text`] where they occur.
+    pub out_of_flow: Vec<(usize, BoxId)>,
 }
 
 /// One line box.
@@ -185,6 +189,7 @@ struct Collected {
     text: String,
     spans: Vec<Span>,
     atomics: Vec<(usize, BoxId)>,
+    out_of_flow: Vec<(usize, BoxId)>,
 }
 
 /// Collects the inline content of a block container.
@@ -193,6 +198,7 @@ fn collect(tree: &BoxTree, block: BoxId) -> Collected {
         text: String::new(),
         spans: Vec::new(),
         atomics: Vec::new(),
+        out_of_flow: Vec::new(),
     };
     let decoration = properties::TextDecorationLine::default();
     for &child in &tree.get(block).children {
@@ -210,6 +216,7 @@ fn collect_box(
     let b = tree.get(id);
     if b.is_out_of_flow() {
         // Floats and positioned boxes are placed by block layout.
+        out.out_of_flow.push((out.text.len(), id));
         return;
     }
     let start = out.text.len();
@@ -336,6 +343,25 @@ fn language(doc: &Document, node: Option<NodeId>) -> Option<Language> {
     None
 }
 
+/// The space a line may take beside floats, in paragraph coordinates.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LineBand {
+    /// Left edge of the line, from the paragraph's left edge.
+    pub x: f32,
+    /// Width available to the line.
+    pub width: f32,
+    /// Top of the line: the position asked for, or lower when the line must go below
+    /// floats.
+    pub top: f32,
+    /// Where the band changes next (the nearest bottom of a float beside it), if it
+    /// does.
+    pub next: Option<f32>,
+}
+
+/// Gives the band of a line from its top and its minimum height (paragraph
+/// coordinates).
+pub type LineSpaceFn<'a> = dyn FnMut(f32, f32) -> LineBand + 'a;
+
 /// Lays out the inline content of `block` (a block container whose children are
 /// inline-level) at `width` pixels. `measure` gives the size of each atomic inline.
 pub fn layout_paragraph(
@@ -345,6 +371,20 @@ pub fn layout_paragraph(
     block: BoxId,
     width: f32,
     measure: &mut dyn FnMut(BoxId) -> AtomicSize,
+) -> Paragraph {
+    layout_paragraph_in(cx, doc, tree, block, width, measure, None)
+}
+
+/// Like [`layout_paragraph`], but each line asks `space` for its band, so lines get
+/// shorter (or move down) beside floats. `width` stays the paragraph's full width.
+pub fn layout_paragraph_in(
+    cx: &mut TextContext,
+    doc: &Document,
+    tree: &BoxTree,
+    block: BoxId,
+    width: f32,
+    measure: &mut dyn FnMut(BoxId) -> AtomicSize,
+    space: Option<&mut LineSpaceFn>,
 ) -> Paragraph {
     let collected = collect(tree, block);
     let block_style = &tree.get(block).style;
@@ -373,7 +413,12 @@ pub fn layout_paragraph(
     layout.set_alignment(alignment, AlignmentOptions::default());
     // Widths computed from intrinsic sizes can land a rounding error below the
     // content width; that must not wrap the last word.
-    layout.break_all_lines(Some(width + LINE_FIT_TOLERANCE));
+    match space {
+        Some(space) if bounded => {
+            break_in_bands(&mut layout, width, block_style.line_height_px(), space);
+        }
+        _ => layout.break_all_lines(Some(width + LINE_FIT_TOLERANCE)),
+    }
     let content_widths = layout.calculate_content_widths();
 
     let mut paragraph = Paragraph {
@@ -390,7 +435,7 @@ pub fn layout_paragraph(
             top: m.block_min_coord,
             height: m.block_max_coord - m.block_min_coord,
             baseline: m.baseline,
-            offset: m.offset,
+            offset: m.inline_min_coord + m.offset,
             width: m.advance - m.hanging_advance,
             text_range: line.text_range(),
             items: Vec::new(),
@@ -418,7 +463,50 @@ pub fn layout_paragraph(
         paragraph.lines.push(out);
     }
     paragraph.text = collected.text;
+    paragraph.out_of_flow = collected.out_of_flow;
     paragraph
+}
+
+/// Breaks lines one at a time, each in the band `space` gives for it. A line whose
+/// content does not fit its band (a word wider than the room beside a float) is broken
+/// again lower, where the band changes.
+fn break_in_bands(layout: &mut Layout<Brush>, width: f32, strut: f32, space: &mut LineSpaceFn) {
+    let full = width + LINE_FIT_TOLERANCE;
+    let mut lines = layout.break_lines();
+    lines.state_mut().set_layout_max_advance(full);
+    lines.state_mut().set_line_max_advance(full);
+    while !lines.is_done() {
+        let mut band = space(lines.state().line_y() as f32, strut);
+        let mut attempts = 0;
+        let more = loop {
+            let state = lines.state_mut();
+            state.set_line_y(f64::from(band.top.max(state.line_y() as f32)));
+            state.set_line_x(band.x);
+            state.set_line_max_advance((band.width + LINE_FIT_TOLERANCE).clamp(0.0, full));
+            match lines.break_next() {
+                None => break false,
+                Some(YieldData::LineBreak(data)) => {
+                    let used = data.metrics.advance - data.metrics.hanging_advance;
+                    let next = band.next.filter(|&n| n > band.top);
+                    if used > band.width + LINE_FIT_TOLERANCE
+                        && attempts < 64
+                        && let Some(next) = next
+                        && lines.revert()
+                    {
+                        attempts += 1;
+                        band = space(next, strut);
+                        continue;
+                    }
+                    break true;
+                }
+                Some(_) => break true,
+            }
+        };
+        if !more {
+            break;
+        }
+    }
+    lines.finish();
 }
 
 fn build(
