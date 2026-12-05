@@ -629,6 +629,40 @@ impl<'a> Tagger<'a> {
                 self.nodes[n].alt = alt;
                 return Owner::Struct(n);
             }
+            BoxKind::Replaced(Replaced::Svg) => {
+                // An inline `<svg>` is a figure named by `aria-label` or its `<title>`.
+                let presentational = element.is_some_and(|e| {
+                    e.attr("role")
+                        .is_some_and(|r| matches!(r.trim(), "presentation" | "none"))
+                });
+                if presentational {
+                    return Owner::Artifact;
+                }
+                let alt = element
+                    .and_then(|e| non_empty(e.attr("aria-label")))
+                    .or_else(|| {
+                        let node = b.node?;
+                        let title = self.doc.document.element_children(node).find(|&c| {
+                            self.doc
+                                .document
+                                .element(c)
+                                .is_some_and(|e| &*e.name.local == "title")
+                        })?;
+                        non_empty(Some(&self.doc.document.text_content(title)))
+                    });
+                if alt.is_none() {
+                    self.issues.push(AccessibilityIssue::error(
+                        "ua1-7.3-1",
+                        "inline <svg> without alternative text: add aria-label or a <title> \
+                         (aria-hidden=\"true\" if it is decorative)"
+                            .to_owned(),
+                    ));
+                }
+                let key = b.node.map_or(Key::Anonymous(id), Key::Element);
+                let n = self.node(key, Role::Figure, parent, b.node);
+                self.nodes[n].alt = alt;
+                return Owner::Struct(n);
+            }
             BoxKind::Text(_) | BoxKind::LineBreak | BoxKind::Replaced(_) => {
                 return Owner::Struct(parent);
             }

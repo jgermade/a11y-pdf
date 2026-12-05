@@ -257,6 +257,9 @@ keywords! {
         Justify = "justify",
         /// `match-parent`.
         MatchParent = "match-parent",
+        /// The UA style of `th` (HTML, section 15.3.8): `center`, unless the parent's
+        /// `text-align` is not `start`, which is then inherited. Resolved by the cascade.
+        ThCenter = "-a11y-th-center",
     }
 }
 

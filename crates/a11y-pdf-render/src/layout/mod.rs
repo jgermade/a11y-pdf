@@ -32,7 +32,7 @@ use std::fmt::Write as _;
 pub use margin::{MARGIN_BOXES, layout_margin_boxes, targets};
 pub use page::{PageGeometry, page_geometry, page_geometry_named};
 
-use crate::boxes::{BoxId, BoxKind, BoxTree, Replaced};
+use crate::boxes::{BoxId, BoxKind, BoxTree, Replaced, inline_svg_key};
 use crate::css::PageRule;
 use crate::style::properties::{
     BorderStyle, BoxSizing, BreakBetween, BreakInside, Clear, Display, Float, Position,
@@ -744,6 +744,10 @@ impl Engine<'_> {
                 self.options.image_size.and_then(|f| f(src))
             }
             BoxKind::Replaced(Replaced::Image { .. }) => None,
+            BoxKind::Replaced(Replaced::Svg) => b
+                .node
+                .and_then(|n| self.options.image_size.and_then(|f| f(&inline_svg_key(n))))
+                .or(Some((300.0, 150.0))),
             _ => Some((300.0, 150.0)),
         };
         let width = lpa(&s.width, cb_width).or_else(|| attr("width"));
@@ -887,11 +891,31 @@ impl Engine<'_> {
     /// margin-box size and its fragment, with the margin box's top-left corner at the
     /// origin.
     fn layout_atomic(&mut self, id: BoxId, cb_width: f32) -> (AtomicSize, Fragment) {
-        // Measuring: an unbounded width yields the max-content size.
-        let cb = if cb_width.is_finite() { cb_width } else { 1e6 };
+        // Measuring: an unbounded width yields the max-content size. A percentage width
+        // has nothing to resolve against then: it behaves as `auto` (CSS Sizing 3,
+        // section 5.2.1), so the box takes its max-content width.
+        let measuring = !cb_width.is_finite();
+        let cb = if measuring { 1e6 } else { cb_width };
+        let forced = measuring
+            && !self.forced_width.contains_key(&id)
+            && !matches!(self.tree.get(id).kind, BoxKind::Replaced(_))
+            && matches!(&self.tree.get(id).style.width, LengthPercentageAuto::Value(l) if l.has_percentage());
+        if forced {
+            let s = self.tree.get(id).style.clone();
+            let px = |v: &LengthPercentageAuto| match v {
+                LengthPercentageAuto::Value(l) if !l.has_percentage() => l.px,
+                _ => 0.0,
+            };
+            let (_, max) = self.intrinsic_outer(id);
+            let border_box = (max - px(&s.margin_left) - px(&s.margin_right)).max(0.0);
+            self.forced_width.insert(id, border_box);
+        }
         let mut flow = Flow::unfragmented();
         self.layout_block(&mut flow, id, 0.0, cb, true, None);
         let h = self.horizontal(id, cb, true);
+        if forced {
+            self.forced_width.remove(&id);
+        }
         let b = self.tree.get(id);
         let s = b.style.clone();
         let replaced = matches!(b.kind, BoxKind::Replaced(_));

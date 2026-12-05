@@ -394,3 +394,19 @@ fn stylesheet_parser_keeps_page_and_font_face_rules() {
     assert_eq!(last[0].value, "red");
     assert_eq!(last[1].value, "0");
 }
+
+#[test]
+fn table_headers_center_unless_an_alignment_is_inherited() {
+    // `th` centers its text (HTML's UA style sheet), but an alignment set on the table
+    // or the row is inherited instead, as in browsers (MJML relies on it).
+    let s = styled(
+        "<table><tr><th id=a>a</th></tr></table>\
+         <table style='text-align: right'><tr><th id=b>b</th></tr></table>\
+         <table><tr style='text-align: left'><th id=c>c</th><th id=d style='text-align: \
+         right'>d</th></tr></table>",
+    );
+    assert_eq!(style(&s, "a").text_align, TextAlign::Center);
+    assert_eq!(style(&s, "b").text_align, TextAlign::Right);
+    assert_eq!(style(&s, "c").text_align, TextAlign::Left);
+    assert_eq!(style(&s, "d").text_align, TextAlign::Right);
+}

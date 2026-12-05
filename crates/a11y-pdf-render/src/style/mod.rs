@@ -15,7 +15,7 @@ use crate::css::selector::{ElementRef, Impl, PseudoElement};
 use crate::css::{Declaration, MediaContext, Origin, PageRule, Stylesheet, parse_declaration_list};
 use crate::dom::{Document, NodeId};
 pub use properties::ComputedStyle;
-use properties::{BorderStyle, ComputeContext, Content, Display, Float, Position};
+use properties::{BorderStyle, ComputeContext, Content, Display, Float, Position, TextAlign};
 use values::{LengthContext, substitute_vars};
 
 /// The user-agent style sheet for print.
@@ -581,6 +581,12 @@ fn fixup(style: &mut ComputedStyle, parent: Option<&ComputedStyle>, is_root: boo
     }
     if style.text_decoration_color.is_none() {
         style.text_decoration_color = Some(color);
+    }
+    if style.text_align == TextAlign::ThCenter {
+        style.text_align = match parent.map(|p| p.text_align) {
+            None | Some(TextAlign::Start | TextAlign::ThCenter) => TextAlign::Center,
+            Some(inherited) => inherited,
+        };
     }
     if matches!(style.content, Content::Normal) && style.display == Display::None {
         style.content = Content::None;

@@ -34,7 +34,17 @@ and `.sha256` sums. Static musl linking was verified locally. The first release 
 checker (parity with PAC on four corpora) and the renderer as it is on `main` then.
 
 Consumers: templaitor validates PDFs with `a11y-pdf check` (its `a11y-pdf` validator) and
-will download the release binary in its Docker image once v0.1.0 is published.
+renders them with `a11y-pdf render` (its `a11y-pdf` PDF engine); it will download the
+release binary in its Docker image once v0.1.0 is published.
+
+## templaitor as a test bed
+
+templaitor's documents (MJML compiled to table-based HTML) are the first real documents
+rendered. They needed: percentage widths treated as `auto` while measuring (MJML columns
+widened auto tables to a million pixels), no painting of zero-size text (MJML hides
+whitespace with `font-size: 0`), `th` alignment inherited from the table, and SVG images
+(`<img src=*.svg>` and inline `<svg>`, drawn as vectors with `krilla-svg`). Its invoice now
+renders like WeasyPrint's and is PDF/UA-1.
 
 ## r7, first slice: margin boxes (done)
 

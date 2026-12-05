@@ -10,6 +10,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use a11y_pdf_fonts::Generic;
 use krilla::color::rgb;
 use krilla::configure::{Accessibility, ConfigurationBuilder, ValidationError};
 use krilla::error::KrillaError;
@@ -23,8 +24,9 @@ use krilla::surface::Surface;
 use krilla::tagging::ArtifactType;
 use krilla::text::{Font, GlyphId, KrillaGlyph};
 use krilla::{Data, Document, SerializeSettings};
+use krilla_svg::{SurfaceExt, SvgSettings};
 
-use crate::boxes::{BoxKind, BoxTree, Replaced};
+use crate::boxes::{BoxKind, BoxTree, Replaced, inline_svg_key};
 use crate::layout::{
     Fragment, FragmentKind, LayoutOptions, PagedLayout, border_widths, layout_document,
     layout_margin_boxes, paddings, targets,
@@ -45,7 +47,7 @@ pub type ResourceLoadFn<'a> = dyn Fn(&str) -> Option<Vec<u8>> + 'a;
 #[derive(Default)]
 pub struct PdfOptions<'a> {
     /// Decoded images by `src`; images not in the map are left empty.
-    pub images: Option<&'a HashMap<String, Image>>,
+    pub images: Option<&'a HashMap<String, LoadedImage>>,
     /// Write PDF/UA-1 when the document has no accessibility errors.
     pub pdf_ua: bool,
 }
@@ -239,7 +241,7 @@ struct Layer<'f> {
 struct Painter<'a, 't> {
     tree: &'a BoxTree,
     fonts: HashMap<(u64, u32), Option<Font>>,
-    images: Option<&'a HashMap<String, Image>>,
+    images: Option<&'a HashMap<String, LoadedImage>>,
     tagger: &'t mut Tagger<'a>,
     /// Inside a repeated copy: everything is an artifact.
     artifact: bool,
@@ -460,9 +462,14 @@ impl Painter<'_, '_> {
                 if b.kind == BoxKind::Table {
                     self.collapsed = s.border_collapse == BorderCollapse::Collapse;
                 }
+                let key = match &b.kind {
+                    BoxKind::Replaced(Replaced::Image { src: Some(src), .. }) => Some(src.clone()),
+                    BoxKind::Replaced(Replaced::Svg) => b.node.map(inline_svg_key),
+                    _ => None,
+                };
                 if visible
-                    && let BoxKind::Replaced(Replaced::Image { src: Some(src), .. }) = &b.kind
-                    && let Some(image) = self.images.and_then(|m| m.get(src))
+                    && let Some(key) = key
+                    && let Some(image) = self.images.and_then(|m| m.get(&key))
                 {
                     let border = border_widths(s);
                     let padding = paddings(s, cb_width);
@@ -475,7 +482,12 @@ impl Painter<'_, '_> {
                     {
                         self.mark(surface, f.id, rect);
                         surface.push_transform(&Transform::from_translate(x, y));
-                        surface.draw_image(image.clone(), size);
+                        match image {
+                            LoadedImage::Raster(image) => surface.draw_image(image.clone(), size),
+                            LoadedImage::Svg(tree) => {
+                                surface.draw_svg(tree, size, SvgSettings::default());
+                            }
+                        }
                         surface.pop();
                         surface.end_tagged();
                     }
@@ -615,7 +627,9 @@ impl Painter<'_, '_> {
     fn paint_run(&mut self, surface: &mut Surface, line: &Fragment, run: &GlyphRun) {
         let (x, y) = (line.rect.x, line.rect.y);
         let s = &self.tree.get(run.id).style;
-        if s.visibility != Visibility::Visible || run.glyphs.is_empty() {
+        // A zero font size (MJML puts `font-size: 0` between inline blocks) draws nothing,
+        // and its glyph advances would divide by zero.
+        if s.visibility != Visibility::Visible || run.glyphs.is_empty() || run.font_size <= 0.0 {
             return;
         }
         let Some(font) = self.font(run) else { return };
@@ -779,12 +793,20 @@ pub fn render_html(html: &str, options: &RenderOptions) -> Result<RenderOutput, 
             }
         }
     }
-    let image_size = |src: &str| {
-        images.get(src).map(|i: &Image| {
-            let (w, h) = i.size();
-            (w as f32, h as f32)
-        })
-    };
+    // Inline `<svg>` elements, drawn in the color of their element (`currentColor`).
+    for id in tree.root.map(|r| tree.descendants(r)).unwrap_or_default() {
+        let b = tree.get(id);
+        if let BoxKind::Replaced(Replaced::Svg) = &b.kind
+            && let Some(node) = b.node
+        {
+            let c = b.style.color;
+            let style = format!("color:rgba({},{},{},{})", c.r, c.g, c.b, c.a);
+            if let Some(svg) = decode_svg(doc.document.to_xml(node, &style).as_bytes()) {
+                images.insert(inline_svg_key(node), LoadedImage::Svg(svg));
+            }
+        }
+    }
+    let image_size = |src: &str| images.get(src).map(LoadedImage::size);
 
     let mut text = TextContext::new(fonts);
     let layout_options = LayoutOptions {
@@ -829,7 +851,10 @@ pub fn render_html(html: &str, options: &RenderOptions) -> Result<RenderOutput, 
 }
 
 /// Decodes a PNG, JPEG, GIF or WebP image.
-pub fn decode_image(data: Vec<u8>) -> Option<Image> {
+pub fn decode_image(data: Vec<u8>) -> Option<LoadedImage> {
+    if is_svg(&data) {
+        return decode_svg(&data).map(LoadedImage::Svg);
+    }
     let kind = match data.get(..12)? {
         [0x89, b'P', b'N', b'G', ..] => 0,
         [0xff, 0xd8, 0xff, ..] => 1,
@@ -845,6 +870,67 @@ pub fn decode_image(data: Vec<u8>) -> Option<Image> {
         _ => Image::from_webp(data, true),
     }
     .ok()
+    .map(LoadedImage::Raster)
+}
+
+/// A decoded image: raster images are embedded as they are, SVG images are drawn as
+/// vector graphics.
+#[derive(Clone)]
+pub enum LoadedImage {
+    /// A PNG, JPEG, GIF or WebP image.
+    Raster(Image),
+    /// An SVG image.
+    Svg(Arc<usvg::Tree>),
+}
+
+impl LoadedImage {
+    /// The natural size of the image, in CSS pixels.
+    pub fn size(&self) -> (f32, f32) {
+        match self {
+            LoadedImage::Raster(i) => {
+                let (w, h) = i.size();
+                (w as f32, h as f32)
+            }
+            LoadedImage::Svg(t) => (t.size().width(), t.size().height()),
+        }
+    }
+}
+
+/// Whether `data` looks like an SVG document (optionally gzip-compressed).
+fn is_svg(data: &[u8]) -> bool {
+    if data.starts_with(&[0x1f, 0x8b]) {
+        return true;
+    }
+    let head = &data[..data.len().min(1024)];
+    let head = String::from_utf8_lossy(head);
+    let head = head.trim_start_matches('\u{feff}').trim_start();
+    head.starts_with('<') && head.contains("<svg")
+}
+
+/// Parses an SVG image. Text in it is drawn with the bundled fonts.
+fn decode_svg(data: &[u8]) -> Option<Arc<usvg::Tree>> {
+    static FONTS: std::sync::OnceLock<Arc<usvg::fontdb::Database>> = std::sync::OnceLock::new();
+    let fontdb = FONTS.get_or_init(|| {
+        let mut db = usvg::fontdb::Database::new();
+        for font in a11y_pdf_fonts::bundled() {
+            db.load_font_source(usvg::fontdb::Source::Binary(Arc::new(font.data)));
+        }
+        for generic in [Generic::Serif, Generic::SansSerif, Generic::Monospace] {
+            if let Some(family) = a11y_pdf_fonts::families_for(generic).first() {
+                match generic {
+                    Generic::Serif => db.set_serif_family(*family),
+                    Generic::SansSerif => db.set_sans_serif_family(*family),
+                    Generic::Monospace => db.set_monospace_family(*family),
+                }
+            }
+        }
+        Arc::new(db)
+    });
+    let options = usvg::Options {
+        fontdb: fontdb.clone(),
+        ..usvg::Options::default()
+    };
+    usvg::Tree::from_data(data, &options).ok().map(Arc::new)
 }
 
 /// The characters without a glyph in a laid-out document, without repeats.

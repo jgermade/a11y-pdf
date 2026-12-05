@@ -43,6 +43,11 @@ pub enum Replaced {
     Other(String),
 }
 
+/// The key of an inline `<svg>` element in the images given to layout and PDF output.
+pub fn inline_svg_key(node: NodeId) -> String {
+    format!("#a11y-pdf-inline-svg-{}", node.0)
+}
+
 /// What a box is.
 #[derive(Debug, Clone, PartialEq)]
 pub enum BoxKind {

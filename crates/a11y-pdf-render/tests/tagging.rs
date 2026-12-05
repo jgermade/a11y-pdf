@@ -614,3 +614,38 @@ fn running_elements_never_shown_are_reported() {
         out.accessibility
     );
 }
+
+#[test]
+fn svg_images_and_inline_svg_are_figures() {
+    let svg = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='40' \
+               height='20'%3E%3Crect width='40' height='20' fill='red'/%3E%3C/svg%3E";
+    let out = render(&format!(
+        "<p><img src=\"{svg}\" alt='Red bar'></p>
+         <svg width=30 height=30 aria-label='Square'><rect width=30 height=30 /></svg>
+         <svg viewBox='0 0 10 10'><title>Dot</title><circle cx=5 cy=5 r=5 /></svg>
+         <svg width=10 height=10 aria-hidden=true><rect width=10 height=10 /></svg>"
+    ));
+    assert!(out.unloaded_images.is_empty(), "{:?}", out.unloaded_images);
+    assert_pdf_ua(&out);
+    assert_eq!(
+        dump(&out),
+        "Document Lang=\"en\"
+  P
+    Figure Alt=\"Red bar\" BBox #1
+  P #2
+    Figure Alt=\"Square\" BBox #1
+    Figure Alt=\"Dot\" BBox #1
+"
+    );
+}
+
+#[test]
+fn inline_svg_without_a_name_is_reported() {
+    let out = render("<svg width=10 height=10><rect width=10 height=10 /></svg>");
+    assert!(!out.pdf_ua);
+    assert!(
+        out.accessibility.iter().any(|i| i.rule == "ua1-7.3-1"),
+        "{:?}",
+        out.accessibility
+    );
+}

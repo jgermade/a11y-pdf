@@ -279,3 +279,18 @@ fn tables_shrink_inside_inline_blocks() {
     let div = rects(&layout, &s, &tree, "div")[0];
     assert_eq!(div.width, 40.0);
 }
+
+#[test]
+fn percentage_widths_of_inline_blocks_do_not_widen_auto_tables() {
+    // MJML columns: inline blocks of `width: 100%` in auto-width tables. When the table
+    // measures its cells the percentage behaves as `auto`, so the table keeps the
+    // width of its container.
+    let (s, tree, layout) = run(
+        "<div style='width: 300px'><table><tr><td><div style='display: inline-block; \
+         width: 100%'>Some text</div></td></tr></table></div>",
+    );
+    let table = rects(&layout, &s, &tree, "table");
+    assert!(table[0].width <= 300.0, "{:?}", table[0]);
+    let div = rects(&layout, &s, &tree, "div");
+    assert!((div[1].width - table[0].width).abs() < 0.01, "{div:?}");
+}
