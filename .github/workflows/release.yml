@@ -80,7 +80,12 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.target }}
-          path: a11y-pdf-*
+          # The archives and their sums only: `a11y-pdf-*` also matches the staging directory
+          path: |
+            a11y-pdf-*.tar.gz
+            a11y-pdf-*.zip
+            a11y-pdf-*.sha256
+          if-no-files-found: error
 
   release:
     needs: [version, build]
@@ -107,4 +112,5 @@ jobs:
 
           Download the archive for your platform, extract it and put \`a11y-pdf\` in your PATH. Each archive has a \`.sha256\` file.
           NOTES
+          ls -l dist
           gh release create "v$VERSION" dist/* --target "$GITHUB_SHA" --title "v$VERSION" --notes-file notes.md ${{ inputs.draft && '--draft' || '' }}
