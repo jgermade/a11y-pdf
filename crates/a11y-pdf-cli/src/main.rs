@@ -5,6 +5,7 @@
 //! document has accessibility errors (no file is written unless `--allow-inaccessible`),
 //! 2 when it cannot be rendered or written.
 
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -80,8 +81,8 @@ fn check(input: &Path, format: Format) -> ExitCode {
     };
     let report = a11y_pdf_check::check(&doc);
     match format {
-        Format::Text => print!("{}", report.to_text()),
-        Format::Json => println!("{}", report.to_json()),
+        Format::Text => emit(&report.to_text()),
+        Format::Json => emit(&format!("{}\n", report.to_json())),
     }
     if report.passed() {
         ExitCode::SUCCESS
@@ -178,13 +179,27 @@ fn render(input: &Path, output: &Path, allow_inaccessible: bool) -> ExitCode {
     }
 }
 
+/// Writes to standard output. A reader that goes away early (`a11y-pdf rules | head`) is not
+/// an error: the rest of the output is dropped instead of panicking like `print!` does.
+fn emit(text: &str) {
+    let mut out = io::stdout().lock();
+    if let Err(e) = out.write_all(text.as_bytes()).and_then(|()| out.flush())
+        && e.kind() != io::ErrorKind::BrokenPipe
+    {
+        eprintln!("a11y-pdf: cannot write to standard output: {e}");
+    }
+}
+
 fn main() -> ExitCode {
     match Cli::parse().command {
         Command::Check { input, format } => check(&input, format),
         Command::Rules => {
+            let mut text = String::new();
             for r in a11y_pdf_check::catalogue() {
-                println!("{:<16} {:<22} {}", r.id, r.matterhorn.join(","), r.summary);
+                let matterhorn = r.matterhorn.join(",");
+                text += &format!("{:<16} {matterhorn:<22} {}\n", r.id, r.summary);
             }
+            emit(&text);
             ExitCode::SUCCESS
         }
         Command::Render {
