@@ -519,7 +519,13 @@ impl Styler<'_, '_> {
 /// Adjustments that depend on several properties (CSS 2 section 9.7 and the computed
 /// value rules of borders).
 fn fixup(style: &mut ComputedStyle, parent: Option<&ComputedStyle>, is_root: bool) {
-    if matches!(style.position, Position::Absolute | Position::Fixed) {
+    if style.position == Position::Running && style.running.is_none() {
+        style.position = Position::Static;
+    }
+    if matches!(
+        style.position,
+        Position::Absolute | Position::Fixed | Position::Running
+    ) {
         style.float = Float::None;
     }
     let parent_is_container = parent.is_some_and(|p| {
@@ -531,7 +537,10 @@ fn fixup(style: &mut ComputedStyle, parent: Option<&ComputedStyle>, is_root: boo
     if style.display != Display::None
         && (is_root
             || style.float != Float::None
-            || matches!(style.position, Position::Absolute | Position::Fixed)
+            || matches!(
+                style.position,
+                Position::Absolute | Position::Fixed | Position::Running
+            )
             || parent_is_container)
     {
         style.display = if style.display == Display::Contents && is_root {

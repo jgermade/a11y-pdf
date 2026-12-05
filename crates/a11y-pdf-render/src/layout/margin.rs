@@ -1,18 +1,20 @@
 //! Page-margin boxes (CSS Paged Media 3, section 5): `@top-center`, `@bottom-right`, ...
 //!
 //! They are generated once pagination is done, when the page count is known: for every
-//! page, the declarations of the margin boxes of the `@page` rules that match it are
-//! cascaded, and each box whose `content` is not `none` or `normal` becomes a detached
-//! block box with one text box (strings, `counter(page)` and `counter(pages)`). The boxes
-//! are laid out with the normal block layout, sized and placed in the page margins
-//! (section 5.3, with max-content widths as the flex basis), and their fragments are added
-//! to the page as repeated content: they are painted as pagination artifacts (header,
-//! footer), never tagged.
+//! page, the declarations of the margin boxes of the `@page` rules that match it (by name
+//! and pseudo-class) are cascaded, and each box whose `content` is not `none` or `normal`
+//! becomes a detached block box with one text box (strings, `counter(page)` and
+//! `counter(pages)`), or with a copy of a running element for `element(name)` (CSS GCPM 3).
+//! The boxes are laid out with the normal block layout, sized and placed in the page
+//! margins (section 5.3, with max-content widths as the flex basis), and their fragments
+//! are added to the page as repeated content: they are painted as pagination artifacts
+//! (header, footer). The one exception is the first copy of a running element, which
+//! carries its content: it is tagged, at the element's place in the structure tree.
 //!
 //! Not supported: other counters (they read 0), `attr()`, quotes and images in `content`,
-//! `var()` in margin box declarations, named pages, running elements and `string-set`.
+//! `var()` in margin box declarations, `string-set` and `target-counter()`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use super::page::rule_applies;
@@ -79,11 +81,15 @@ pub fn layout_margin_boxes(
         .unwrap_or_default();
     let pages = layout.pages.len();
     let mut generated: Vec<(usize, &'static str, BoxId)> = Vec::new();
+    // Running elements already shown, and the margin boxes that show one for the first
+    // time: those carry its tagged content, the other copies are artifacts.
+    let mut shown: HashSet<BoxId> = HashSet::new();
+    let mut tagged: HashSet<BoxId> = HashSet::new();
     for (index, page) in layout.pages.iter().enumerate() {
         for name in MARGIN_BOXES {
             let mut matching: Vec<(bool, _, usize, usize, &Declaration)> = Vec::new();
             for (order, rule) in doc.page_rules.iter().enumerate() {
-                let Some(spec) = rule_applies(rule, index, page.blank) else {
+                let Some(spec) = rule_applies(rule, index, page.blank, page.name.as_deref()) else {
                     continue;
                 };
                 for (n, decls) in &rule.margin_boxes {
@@ -101,8 +107,24 @@ pub fn layout_margin_boxes(
             let decls: Vec<&Declaration> = matching.into_iter().map(|m| m.4).collect();
             let g = &page.geometry;
             let style = margin_box_style(&page_style, name, &decls, g.width, g.height);
-            let Some(content) = content_text(&style.content, index + 1, pages) else {
-                continue;
+            let element = match &style.content {
+                Content::Items(items, _) => items.iter().find_map(|item| match item {
+                    ContentItem::Element(name, policy) => Some((name, policy.as_deref())),
+                    _ => None,
+                }),
+                _ => None,
+            };
+            let (content, running) = match element {
+                Some((name, policy)) => {
+                    match running_instance(&layout.running, tree, name, policy, index) {
+                        Some(id) => (String::new(), Some(id)),
+                        None => continue,
+                    }
+                }
+                None => match content_text(&style.content, index + 1, pages) {
+                    Some(text) => (text, None),
+                    None => continue,
+                },
             };
             let style = Arc::new(style);
             let block = tree.push_detached(LayoutBox {
@@ -127,6 +149,13 @@ pub fn layout_margin_boxes(
                     children: Vec::new(),
                 });
                 tree.add_child(block, text_box);
+            }
+            if let Some(id) = running {
+                let copy = tree.copy_running(id);
+                tree.add_child(block, copy);
+                if shown.insert(id) {
+                    tagged.insert(block);
+                }
             }
             tree.set_margin_box(block, name);
             generated.push((index, name, block));
@@ -246,6 +275,9 @@ pub fn layout_margin_boxes(
                 }
             }
         }
+        for f in &mut placed {
+            f.repeated = !tagged.contains(&f.id);
+        }
         // Painted in the order of the spec's list, after the page content.
         placed.sort_by_key(|f| {
             let name = engine.tree.margin_box(f.id).unwrap_or_default();
@@ -293,6 +325,36 @@ fn distribute(avail: f32, sizes: [Option<f32>; 3]) -> [(f32, f32); 3] {
     [(0.0, wa), ((avail - wb) / 2.0, wb), (avail - wc, wc)]
 }
 
+/// The running element named `name` that `element(name, policy)` shows on page
+/// `page` (CSS GCPM 3, section 1.3): `first` (the default) is the first one that occurs
+/// on the page, `start` the one in effect at the start of the page, `last` the last one
+/// on the page, and `first-except` none on pages where one occurs; on pages without one,
+/// the last one from earlier pages.
+fn running_instance(
+    running: &[(usize, BoxId)],
+    tree: &BoxTree,
+    name: &str,
+    policy: Option<&str>,
+    page: usize,
+) -> Option<BoxId> {
+    let named = || {
+        running
+            .iter()
+            .filter(|&&(_, id)| tree.get(id).style.running.as_deref() == Some(name))
+    };
+    let mut on_page = named().filter(|&&(p, _)| p == page).map(|&(_, id)| id);
+    let before = named()
+        .filter(|&&(p, _)| p < page)
+        .map(|&(_, id)| id)
+        .next_back();
+    match policy.unwrap_or("first") {
+        "start" => before.or_else(|| on_page.next()),
+        "last" => on_page.next_back().or(before),
+        "first-except" => on_page.next().map_or(before, |_| None),
+        _ => on_page.next().or(before),
+    }
+}
+
 /// The text of a margin box's `content`, or `None` when it generates no box.
 fn content_text(content: &Content, page: usize, pages: usize) -> Option<String> {
     let Content::Items(items, _) = content else {
@@ -311,7 +373,10 @@ fn content_text(content: &Content, page: usize, pages: usize) -> Option<String> 
                 let value = i32::try_from(value).unwrap_or(i32::MAX);
                 out += &counter_style::format(value, style.as_deref().unwrap_or("decimal"));
             }
-            ContentItem::Attr(_) | ContentItem::Quote(_) | ContentItem::Url(_) => {}
+            ContentItem::Attr(_)
+            | ContentItem::Quote(_)
+            | ContentItem::Url(_)
+            | ContentItem::Element(..) => {}
         }
     }
     Some(out)

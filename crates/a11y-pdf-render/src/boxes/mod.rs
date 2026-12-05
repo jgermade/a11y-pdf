@@ -157,7 +157,10 @@ impl LayoutBox {
     pub fn is_out_of_flow(&self) -> bool {
         !matches!(self.kind, BoxKind::Text(_) | BoxKind::LineBreak)
             && (self.style.float != Float::None
-                || matches!(self.style.position, Position::Absolute | Position::Fixed))
+                || matches!(
+                    self.style.position,
+                    Position::Absolute | Position::Fixed | Position::Running
+                ))
     }
 
     /// Whether the box is block-level and in normal flow.
@@ -174,6 +177,8 @@ pub struct BoxTree {
     pub root: Option<BoxId>,
     /// Page-margin boxes (detached), by the name of their margin box (`top-center`, ...).
     margin_boxes: HashMap<BoxId, &'static str>,
+    /// Copies of running elements shown in page-margin boxes: the box each copies.
+    originals: HashMap<BoxId, BoxId>,
 }
 
 impl BoxTree {
@@ -202,6 +207,41 @@ impl BoxTree {
     /// The name of the page-margin box `id` is, if it is one.
     pub fn margin_box(&self, id: BoxId) -> Option<&'static str> {
         self.margin_boxes.get(&id).copied()
+    }
+
+    /// Copies the subtree of a running element for a page-margin box, as an in-flow
+    /// block (`position: static`); returns the copy of `id`, detached.
+    pub fn copy_running(&mut self, id: BoxId) -> BoxId {
+        let copy = self.copy_subtree(id, None);
+        let b = &mut self.boxes[copy.0];
+        let mut style = (*b.style).clone();
+        style.position = Position::Static;
+        style.running = None;
+        b.style = Arc::new(style);
+        copy
+    }
+
+    fn copy_subtree(&mut self, id: BoxId, parent: Option<BoxId>) -> BoxId {
+        let mut b = self.boxes[id.0].clone();
+        let children = std::mem::take(&mut b.children);
+        b.parent = parent;
+        let copy = self.push_detached(b);
+        self.originals.insert(copy, self.original(id));
+        for c in children {
+            let c = self.copy_subtree(c, Some(copy));
+            self.boxes[copy.0].children.push(c);
+        }
+        copy
+    }
+
+    /// Whether a box (a running element) was copied into a page-margin box.
+    pub fn is_copied(&self, id: BoxId) -> bool {
+        self.originals.values().any(|&o| o == id)
+    }
+
+    /// The box a running element copy copies; the box itself otherwise.
+    pub fn original(&self, id: BoxId) -> BoxId {
+        self.originals.get(&id).copied().unwrap_or(id)
     }
 
     /// The number of boxes, including detached ones.
@@ -682,6 +722,8 @@ impl Builder<'_> {
                         _ => self.quote_depth = (self.quote_depth - 1).max(0),
                     }
                 }
+                // Only in page-margin boxes.
+                ContentItem::Element(..) => {}
                 ContentItem::Url(u) => {
                     if !text.is_empty() {
                         out.push(self.new_box(

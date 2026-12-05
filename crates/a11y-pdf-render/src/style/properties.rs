@@ -184,6 +184,9 @@ keywords! {
         Fixed = "fixed",
         /// `sticky` (behaves as relative in paged media).
         Sticky = "sticky",
+        /// `running(name)` (CSS GCPM 3): out of the flow, shown in page-margin boxes by
+        /// `content: element(name)`; the name is [`ComputedStyle::running`].
+        Running = "-a11y-running",
     }
 }
 
@@ -750,6 +753,8 @@ pub enum ContentItem {
     Quote(String),
     /// `url(...)`, an image.
     Url(String),
+    /// `element(name, policy)` (CSS GCPM 3), in page-margin boxes: a running element.
+    Element(String, Option<String>),
 }
 
 /// `content`.
@@ -801,6 +806,16 @@ fn content<'i>(input: &mut Parser<'i>, _ctx: &ComputeContext) -> PResult<Content
                     match f.as_str() {
                         "attr" => Ok(ContentItem::Attr(i.expect_ident()?.as_ref().to_owned())),
                         "url" => Ok(ContentItem::Url(i.expect_string()?.as_ref().to_owned())),
+                        "element" => {
+                            let name = i.expect_ident()?.as_ref().to_owned();
+                            let policy = i
+                                .try_parse(|i| -> PResult<String> {
+                                    i.expect_comma()?;
+                                    ident(i)
+                                })
+                                .ok();
+                            Ok(ContentItem::Element(name, policy))
+                        }
                         "counter" => {
                             let name = i.expect_ident()?.as_ref().to_owned();
                             let style = i
@@ -973,6 +988,11 @@ fn non_negative_number<'i>(input: &mut Parser<'i>, ctx: &ComputeContext) -> PRes
 fn page_name<'i>(input: &mut Parser<'i>, _ctx: &ComputeContext) -> PResult<Option<String>> {
     let name = input.expect_ident()?.as_ref().to_owned();
     Ok((!name.eq_ignore_ascii_case("auto")).then_some(name))
+}
+
+fn running_name<'i>(input: &mut Parser<'i>, _ctx: &ComputeContext) -> PResult<Option<String>> {
+    let name = input.expect_ident()?.as_ref().to_owned();
+    Ok((!name.eq_ignore_ascii_case("none")).then_some(name))
 }
 
 fn border_spacing<'i>(input: &mut Parser<'i>, ctx: &ComputeContext) -> PResult<(f32, f32)> {
@@ -1167,6 +1187,7 @@ longhands! {
     "orphans" => orphans: u32 = 2, true, positive_integer;
     "widows" => widows: u32 = 2, true, positive_integer;
     "page" => page: Option<String> = None, false, page_name;
+    "-a11y-running-name" => running: Option<String> = None, false, running_name;
     "border-collapse" => border_collapse: BorderCollapse = BorderCollapse::Separate, true, BorderCollapse::parse;
     "border-spacing" => border_spacing: (f32, f32) = (0.0, 0.0), true, border_spacing;
     "caption-side" => caption_side: CaptionSide = CaptionSide::Top, true, CaptionSide::parse;

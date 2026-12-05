@@ -567,3 +567,50 @@ fn margin_boxes_are_pagination_artifacts() {
         assert!(artifacts.contains(&number), "page {i}: {artifacts:?}");
     }
 }
+
+#[test]
+fn running_elements_are_tagged_once_in_source_order() {
+    let paras: String = (0..30).map(|i| format!("<p>Paragraph {i}</p>")).collect();
+    let out = render(&format!(
+        "<style>@page {{ size: 300px 300px; margin: 40px; @top-left {{ content: element(top) }} }}
+           header {{ position: running(top) }}</style>
+         <p>Before</p><header>Running <b>title</b></header>{paras}"
+    ));
+    assert!(out.pages > 1, "{} pages", out.pages);
+    assert_pdf_ua(&out);
+    // In the structure tree once, where it is in the source.
+    let text = reading_text(&out);
+    assert_eq!(text[0], "Before", "{text:?}");
+    assert!(text[1].starts_with("Running"), "{text:?}");
+    assert_eq!(
+        text.iter()
+            .filter(|t| t.starts_with("Running") || *t == "title")
+            .count(),
+        2,
+        "{text:?}"
+    );
+    // Painted on every page: tagged on the first, a pagination artifact on the others.
+    let doc = a11y_pdf_model::Document::load(out.pdf.clone()).expect("load");
+    for (i, page) in doc.page_contents().iter().enumerate() {
+        let tagged = page.marked.iter().any(|m| m.stats.text.contains("Running"));
+        let artifact = page.artifacts.text.contains("Running");
+        assert_eq!((tagged, artifact), (i == 0, i > 0), "page {i}");
+    }
+}
+
+#[test]
+fn running_elements_never_shown_are_reported() {
+    let out = render(
+        "<style>header { position: running(top) }</style>
+         <header>Lost header</header><p>Text</p>",
+    );
+    assert!(
+        out.accessibility
+            .iter()
+            .any(|i| i.severity == Severity::Warning
+                && i.rule == "wcag-1.3.1"
+                && i.message.contains("Lost header")),
+        "{:?}",
+        out.accessibility
+    );
+}

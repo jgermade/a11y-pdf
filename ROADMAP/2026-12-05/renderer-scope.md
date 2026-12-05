@@ -16,9 +16,10 @@ unchanged.
 | r5 tables | done | main (#11; #9 closed in its favour) |
 | r6 flex and grid (first slice) | done | main (#10) |
 | r6 floats and positioning (second slice) | done; tagging tests added after merge | main (#12), branch `claude/affectionate-cray-8rrh4u` |
-| Release workflow, version 0.1.0 | done, not yet run | branch `claude/affectionate-cray-8rrh4u` |
-| r7 paged media: margin boxes | first slice done | branch `claude/affectionate-cray-8rrh4u` |
-| r7 paged media: named pages, running elements, `string-set`, `target-counter` | not started | |
+| Release workflow, version 0.1.0 | done, not yet run | PR #13 |
+| r7 paged media: margin boxes | first slice done | PR #13 |
+| r7 paged media: named pages, running elements | done | PR #13 |
+| r7 paged media: `string-set`, `target-counter`, page counters on elements | not started | |
 | r8 WPT and paged-media harness | not started | |
 | r9 verification loop with PAC | not started (needs the owner's Windows machine) | |
 
@@ -51,12 +52,25 @@ will download the release binary in its Docker image once v0.1.0 is published.
   and `tests/tagging.rs` (artifacts on every page, not in the structure tree, zero checker
   failures). This is what templaitor's print CSS uses (`@top-center`, `@bottom-center`).
 
-## r7, second slice: the rest of paged media
+## r7, second slice: named pages and running elements (done)
 
-- Named pages (`page` property, `@page name`), with page breaks between page names.
-- Running elements (`position: running(name)`, `content: element(name)`) — the element is
-  removed from the flow and repeated in margin boxes as artifacts; its first occurrence
-  stays tagged where it is in the source.
+- Named pages: the `page` property; a box whose used page name differs from the current
+  page's starts a new page; the first page takes the root's start page name (no blank
+  page before a named cover). `@page name` selectors, alone or with pseudo-classes, add
+  name specificity; size, margins and margin boxes follow the page's name. Known limit:
+  the horizontal position of content is set by the first page, so pages with different
+  left margins or widths keep the first page's content x (as for `:left`/`:right`).
+- Running elements: `position: running(name)` takes the element out of the flow (its
+  placeholder records the page where it occurs); `content: element(name, policy)` in a
+  margin box shows a copy, with the `first` (default), `start`, `last` and
+  `first-except` policies. The first copy shown carries the element's tagged content at
+  its source position in the structure tree; later copies are pagination artifacts.
+  A running element no margin box shows is reported (warning `wcag-1.3.1`): its content
+  would be missing from the PDF.
+- Tests: `tests/paged_media.rs` and two tagging tests.
+
+## r7, third slice: the rest of paged media
+
 - `string-set` and `content: string(name)`.
 - `target-counter()` / `target-text()` for tables of contents (needs a second layout pass).
 - `counter-reset: page` / `counter-increment: page` on elements and `@page` rules.
@@ -72,8 +86,9 @@ gantt
     Run the release workflow (v0.1.0)   :rel, 2026-12-07, 1d
     section M3 Renderer
     Margin boxes (r7 slice 1)           :done, r7a, 2026-12-05, 1d
-    Named pages, running elements (r7 slice 2) :r7b, 2026-12-07, 8d
+    Named pages, running elements (r7 slice 2) :done, r7b, 2026-12-05, 1d
+    string-set, target-counter (r7 slice 3) :r7c, 2026-12-07, 6d
     WPT and paged-media test harness    :r8, 2026-12-07, 10d
-    Verification loop with PAC          :r9, after r7b r8, 10d
+    Verification loop with PAC          :r9, after r7c r8, 10d
     Renderer v0.2.0                     :milestone, r10, after r9, 0d
 ```

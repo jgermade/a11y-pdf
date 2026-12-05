@@ -104,6 +104,30 @@ pub fn expand(name: &str, value: &str) -> Option<Vec<(String, String)>> {
         }
         "page-break-inside" => vec![("break-inside".into(), value.into())],
         "word-wrap" => vec![("overflow-wrap".into(), value.into())],
+        // `running(name)` (CSS GCPM 3) sets an internal keyword and the running name;
+        // every other value clears the name.
+        "position" => {
+            let v = value.trim();
+            let running = v
+                .get(..8)
+                .filter(|p| p.eq_ignore_ascii_case("running("))
+                .and_then(|_| v[8..].strip_suffix(')'))
+                .map(|n| n.trim().to_owned());
+            match running {
+                Some(name) => vec![
+                    ("position".into(), "-a11y-running".into()),
+                    (RUNNING_NAME.into(), name),
+                ],
+                None if global => vec![
+                    ("position".into(), value.into()),
+                    (RUNNING_NAME.into(), value.into()),
+                ],
+                None => vec![
+                    ("position".into(), value.into()),
+                    (RUNNING_NAME.into(), "none".into()),
+                ],
+            }
+        }
         "grid-row" => grid_line_pair("grid-row", value, global),
         "grid-column" => grid_line_pair("grid-column", value, global),
         "grid-area" => grid_area(value, global),
@@ -128,6 +152,9 @@ pub fn expand(name: &str, value: &str) -> Option<Vec<(String, String)>> {
     };
     Some(out)
 }
+
+/// The internal longhand that holds the name of `position: running(name)`.
+pub const RUNNING_NAME: &str = "-a11y-running-name";
 
 /// `inherit`, `initial`, `unset`, `revert` and `revert-layer`.
 pub fn is_global_keyword(value: &str) -> bool {
