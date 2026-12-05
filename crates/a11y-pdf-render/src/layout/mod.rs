@@ -1203,10 +1203,7 @@ impl Engine<'_> {
                 };
                 // No room at all: go below the floats.
                 match band.next {
-                    Some(next) if band.width < 1.0 => LineBand {
-                        top: next,
-                        ..band
-                    },
+                    Some(next) if band.width < 1.0 => LineBand { top: next, ..band },
                     _ => band,
                 }
             };

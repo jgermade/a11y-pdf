@@ -38,7 +38,10 @@ fn walk<'a>(
     }
 }
 
-fn all<'a>(layout: &'a PagedLayout, pred: &dyn Fn(&Fragment) -> bool) -> Vec<(usize, &'a Fragment)> {
+fn all<'a>(
+    layout: &'a PagedLayout,
+    pred: &dyn Fn(&Fragment) -> bool,
+) -> Vec<(usize, &'a Fragment)> {
     let mut out = Vec::new();
     for (i, p) in layout.pages.iter().enumerate() {
         for f in &p.fragments {
@@ -80,13 +83,15 @@ fn xywh(r: Rect) -> (f32, f32, f32, f32) {
 
 /// The line fragments of the document: (page, rect, text).
 fn lines(layout: &PagedLayout) -> Vec<(usize, Rect, String)> {
-    all(layout, &|f: &Fragment| matches!(f.kind, FragmentKind::Line { .. }))
-        .into_iter()
-        .map(|(p, f)| match &f.kind {
-            FragmentKind::Line { text, .. } => (p, f.rect, text.clone()),
-            _ => unreachable!(),
-        })
-        .collect()
+    all(layout, &|f: &Fragment| {
+        matches!(f.kind, FragmentKind::Line { .. })
+    })
+    .into_iter()
+    .map(|(p, f)| match &f.kind {
+        FragmentKind::Line { text, .. } => (p, f.rect, text.clone()),
+        _ => unreachable!(),
+    })
+    .collect()
 }
 
 /// The left edge of the first glyph of a line, from the page's left edge.
@@ -105,18 +110,32 @@ fn line_start(layout: &PagedLayout, text: &str) -> f32 {
 
 #[test]
 fn floats_go_left_and_right_and_stack() {
-    let (s, tree, layout) = run("<div class=l1 style='float: left; width: 50px; height: 40px'></div>
+    let (s, tree, layout) = run(
+        "<div class=l1 style='float: left; width: 50px; height: 40px'></div>
          <div class=l2 style='float: left; width: 60px; height: 20px'></div>
          <div class=r style='float: right; width: 70px; height: 30px; margin: 5px'></div>
-         <div class=l3 style='float: left; width: 300px; height: 10px'></div>");
-    assert_eq!(xywh(rect(&layout, &s, &tree, "l1")), (20.0, 20.0, 50.0, 40.0));
+         <div class=l3 style='float: left; width: 300px; height: 10px'></div>",
+    );
+    assert_eq!(
+        xywh(rect(&layout, &s, &tree, "l1")),
+        (20.0, 20.0, 50.0, 40.0)
+    );
     // Next to the first float.
-    assert_eq!(xywh(rect(&layout, &s, &tree, "l2")), (70.0, 20.0, 60.0, 20.0));
+    assert_eq!(
+        xywh(rect(&layout, &s, &tree, "l2")),
+        (70.0, 20.0, 60.0, 20.0)
+    );
     // Right float with its margins: margin box 80 wide at the right edge.
-    assert_eq!(xywh(rect(&layout, &s, &tree, "r")), (305.0, 25.0, 70.0, 30.0));
+    assert_eq!(
+        xywh(rect(&layout, &s, &tree, "r")),
+        (305.0, 25.0, 70.0, 30.0)
+    );
     // Too wide beside them: below the floats it overlaps (l2 ends at 40, r at 60,
     // l1 at 60).
-    assert_eq!(xywh(rect(&layout, &s, &tree, "l3")), (20.0, 60.0, 300.0, 10.0));
+    assert_eq!(
+        xywh(rect(&layout, &s, &tree, "l3")),
+        (20.0, 60.0, 300.0, 10.0)
+    );
 }
 
 #[test]
@@ -125,7 +144,10 @@ fn lines_get_shorter_beside_floats() {
     let (s, tree, layout) = run(&format!(
         "<div class=f style='float: left; width: 100px; height: 45px'></div><p>{words}</p>"
     ));
-    assert_eq!(xywh(rect(&layout, &s, &tree, "f")), (20.0, 20.0, 100.0, 45.0));
+    assert_eq!(
+        xywh(rect(&layout, &s, &tree, "f")),
+        (20.0, 20.0, 100.0, 45.0)
+    );
     let ls = lines(&layout);
     // The paragraph box is not moved, its first three lines (20px each, up to y=80
     // which crosses the float's bottom at 65) start right of the float; the rest use
@@ -135,10 +157,13 @@ fn lines_get_shorter_beside_floats() {
         assert_eq!(r.y, 20.0 + 20.0 * i as f32);
     }
     let first = &ls[0].2;
-    let starts: Vec<f32> = ls.iter().map(|(_, r, t)| {
-        let _ = t;
-        r.x
-    }).collect();
+    let starts: Vec<f32> = ls
+        .iter()
+        .map(|(_, r, t)| {
+            let _ = t;
+            r.x
+        })
+        .collect();
     assert!(starts.iter().all(|&x| x == 20.0));
     assert!(line_start(&layout, first) >= 120.0 - 0.5);
     let fourth = &ls[3].2;
@@ -155,7 +180,10 @@ fn float_inside_a_paragraph_and_right_aligned_text() {
          <img class=f alt='' style='float: right; width: 80px; height: 30px'> {words}</p>"
     ));
     // The float goes to the top of the paragraph, on the right.
-    assert_eq!(xywh(rect(&layout, &s, &tree, "f")), (300.0, 20.0, 80.0, 30.0));
+    assert_eq!(
+        xywh(rect(&layout, &s, &tree, "f")),
+        (300.0, 20.0, 80.0, 30.0)
+    );
     // Right-aligned lines beside it end at its left edge.
     let all_lines = lines(&layout);
     let first = all_lines.first().unwrap();
@@ -166,10 +194,11 @@ fn float_inside_a_paragraph_and_right_aligned_text() {
 }
 
 fn find_line<'a>(layout: &'a PagedLayout, text: &str) -> &'a Fragment {
-    all(layout, &|f: &Fragment| {
-        matches!(&f.kind, FragmentKind::Line { text: t, .. } if t == text)
-    })[0]
-        .1
+    all(
+        layout,
+        &|f: &Fragment| matches!(&f.kind, FragmentKind::Line { text: t, .. } if t == text),
+    )[0]
+    .1
 }
 
 #[test]
@@ -189,21 +218,29 @@ fn clear_moves_below_floats() {
 
 #[test]
 fn block_formatting_contexts_contain_and_avoid_floats() {
-    let (s, tree, layout) = run("<div class=root style='display: flow-root; border: 1px solid'>
+    let (s, tree, layout) = run(
+        "<div class=root style='display: flow-root; border: 1px solid'>
            <div style='float: left; width: 50px; height: 60px'></div>
            <p>short</p>
          </div>
          <div class=plain><div style='float: left; width: 50px; height: 40px'></div></div>
          <div class=bfc style='display: flow-root; height: 10px'></div>
-         <div class=t style='display: flex; height: 10px'></div>");
+         <div class=t style='display: flex; height: 10px'></div>",
+    );
     // A flow root grows to contain its float: 60 + 2 borders.
     assert_eq!(rect(&layout, &s, &tree, "root").height, 62.0);
     // A plain block does not.
     let plain = rect(&layout, &s, &tree, "plain");
     assert_eq!((plain.y, plain.height), (82.0, 0.0));
     // Block formatting context roots beside a float are narrowed next to it.
-    assert_eq!(xywh(rect(&layout, &s, &tree, "bfc")), (70.0, 82.0, 310.0, 10.0));
-    assert_eq!(xywh(rect(&layout, &s, &tree, "t")), (70.0, 92.0, 310.0, 10.0));
+    assert_eq!(
+        xywh(rect(&layout, &s, &tree, "bfc")),
+        (70.0, 82.0, 310.0, 10.0)
+    );
+    assert_eq!(
+        xywh(rect(&layout, &s, &tree, "t")),
+        (70.0, 92.0, 310.0, 10.0)
+    );
 }
 
 #[test]
@@ -220,14 +257,22 @@ fn a_float_that_does_not_fit_moves_to_the_next_page() {
 
 #[test]
 fn relative_offsets_move_fragments() {
-    let (s, tree, layout) = run("<div class=a style='position: relative; top: 5px; left: 10px; height: 20px'>
+    let (s, tree, layout) = run(
+        "<div class=a style='position: relative; top: 5px; left: 10px; height: 20px'>
            <p class=inner>text</p></div>
          <div class=b style='position: relative; bottom: 5px; right: 10px; height: 20px'></div>
-         <div class=c style='height: 20px'></div>");
-    assert_eq!(xywh(rect(&layout, &s, &tree, "a")), (30.0, 25.0, 360.0, 20.0));
+         <div class=c style='height: 20px'></div>",
+    );
+    assert_eq!(
+        xywh(rect(&layout, &s, &tree, "a")),
+        (30.0, 25.0, 360.0, 20.0)
+    );
     // Descendants move with the box.
     assert_eq!(rect(&layout, &s, &tree, "inner").y, 25.0);
-    assert_eq!(xywh(rect(&layout, &s, &tree, "b")), (10.0, 35.0, 360.0, 20.0));
+    assert_eq!(
+        xywh(rect(&layout, &s, &tree, "b")),
+        (10.0, 35.0, 360.0, 20.0)
+    );
     // The flow is not affected.
     assert_eq!(rect(&layout, &s, &tree, "c").y, 60.0);
 }
@@ -248,12 +293,24 @@ fn absolute_boxes_use_their_containing_block() {
     let cb = rect(&layout, &s, &tree, "cb");
     assert_eq!(xywh(cb), (60.0, 50.0, 230.0, 130.0));
     // Padding box: (65, 55) 220 x 120.
-    assert_eq!(xywh(rect(&layout, &s, &tree, "tl")), (65.0, 55.0, 20.0, 20.0));
-    assert_eq!(xywh(rect(&layout, &s, &tree, "br")), (255.0, 145.0, 20.0, 20.0));
+    assert_eq!(
+        xywh(rect(&layout, &s, &tree, "tl")),
+        (65.0, 55.0, 20.0, 20.0)
+    );
+    assert_eq!(
+        xywh(rect(&layout, &s, &tree, "br")),
+        (255.0, 145.0, 20.0, 20.0)
+    );
     // Stretched between left and right; top is half the padding box height.
-    assert_eq!(xywh(rect(&layout, &s, &tree, "st")), (65.0, 115.0, 220.0, 10.0));
+    assert_eq!(
+        xywh(rect(&layout, &s, &tree, "st")),
+        (65.0, 115.0, 220.0, 10.0)
+    );
     // Centered by auto margins.
-    assert_eq!(xywh(rect(&layout, &s, &tree, "c")), (125.0, 55.0, 100.0, 5.0));
+    assert_eq!(
+        xywh(rect(&layout, &s, &tree, "c")),
+        (125.0, 55.0, 100.0, 5.0)
+    );
     // Out of flow: the paragraph starts at the content box top.
     assert_eq!(rect(&layout, &s, &tree, "flow").y, 65.0);
     // Static position: where it would have been in the flow, shrink-to-fit.
@@ -261,7 +318,10 @@ fn absolute_boxes_use_their_containing_block() {
     assert_eq!((st.x, st.y), (75.0, 85.0));
     assert!(st.width < 100.0);
     // No positioned ancestor: the page area of the first page.
-    assert_eq!(xywh(rect(&layout, &s, &tree, "icb")), (340.0, 30.0, 30.0, 30.0));
+    assert_eq!(
+        xywh(rect(&layout, &s, &tree, "icb")),
+        (340.0, 30.0, 30.0, 30.0)
+    );
 }
 
 #[test]
@@ -304,5 +364,11 @@ fn no_placeholders_remain() {
     let (_, _, layout) = run("<div style='position: absolute'>
            <div style='position: absolute'><span style='position: absolute'>x</span></div>
          </div><p>text <b style='position: fixed'>f</b></p>");
-    assert!(all(&layout, &|f: &Fragment| matches!(f.kind, FragmentKind::Placeholder)).is_empty());
+    assert!(
+        all(&layout, &|f: &Fragment| matches!(
+            f.kind,
+            FragmentKind::Placeholder
+        ))
+        .is_empty()
+    );
 }

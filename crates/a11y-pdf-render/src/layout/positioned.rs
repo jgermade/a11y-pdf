@@ -13,8 +13,8 @@
 use std::collections::VecDeque;
 
 use super::{
-    Engine, Flow, Fragment, FragmentKind, PagedLayout, Rect, border_widths, definite_height,
-    lpa, paddings,
+    Engine, Flow, Fragment, FragmentKind, PagedLayout, Rect, border_widths, definite_height, lpa,
+    paddings,
 };
 use crate::boxes::{BoxId, BoxKind};
 use crate::style::properties::Position;
@@ -79,7 +79,10 @@ impl Engine<'_> {
     pub(super) fn place_positioned(&mut self, layout: &mut PagedLayout) {
         let mut pending = Vec::new();
         for (index, page) in layout.pages.iter_mut().enumerate() {
-            let (w, h) = (page.geometry.content_width(), page.geometry.content_height());
+            let (w, h) = (
+                page.geometry.content_width(),
+                page.geometry.content_height(),
+            );
             for f in &mut page.fragments {
                 self.offset_relative(f, w, h);
             }
