@@ -16,7 +16,7 @@ unchanged.
 | r5 tables | done | main (#11; #9 closed in its favour) |
 | r6 flex and grid (first slice) | done | main (#10) |
 | r6 floats and positioning (second slice) | done; tagging tests added after merge | main (#12), branch `claude/affectionate-cray-8rrh4u` |
-| Release workflow, version 0.1.0 | done, not yet run | PR #13 |
+| Release workflow, version 0.1.0 | first run stuck (retired `macos-13` runner); fixed to `macos-15-intel` | main (#13) and branch `claude/release-macos-runner-17964991379521` |
 | r7 paged media: margin boxes | first slice done | PR #13 |
 | r7 paged media: named pages, running elements | done | PR #13 |
 | r7 paged media: `string-set`, `target-counter`, `target-text` | done | PR #13 |
