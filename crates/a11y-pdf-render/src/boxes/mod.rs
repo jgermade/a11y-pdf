@@ -172,12 +172,36 @@ pub struct BoxTree {
     boxes: Vec<LayoutBox>,
     /// The root box (the root element's principal box), if the document renders.
     pub root: Option<BoxId>,
+    /// Page-margin boxes (detached), by the name of their margin box (`top-center`, ...).
+    margin_boxes: HashMap<BoxId, &'static str>,
 }
 
 impl BoxTree {
     /// A box by id.
     pub fn get(&self, id: BoxId) -> &LayoutBox {
         &self.boxes[id.0]
+    }
+
+    /// Adds a box outside the tree (no parent links are set); returns its id.
+    pub fn push_detached(&mut self, b: LayoutBox) -> BoxId {
+        self.boxes.push(b);
+        BoxId(self.boxes.len() - 1)
+    }
+
+    /// Appends `child` to the children of `parent`.
+    pub fn add_child(&mut self, parent: BoxId, child: BoxId) {
+        self.boxes[parent.0].children.push(child);
+        self.boxes[child.0].parent = Some(parent);
+    }
+
+    /// Marks a detached block box as the page-margin box `name` (`top-center`, ...).
+    pub fn set_margin_box(&mut self, id: BoxId, name: &'static str) {
+        self.margin_boxes.insert(id, name);
+    }
+
+    /// The name of the page-margin box `id` is, if it is one.
+    pub fn margin_box(&self, id: BoxId) -> Option<&'static str> {
+        self.margin_boxes.get(&id).copied()
     }
 
     /// The number of boxes, including detached ones.

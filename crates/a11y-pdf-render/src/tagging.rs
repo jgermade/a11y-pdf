@@ -874,10 +874,12 @@ impl<'a> Tagger<'a> {
     /// Starts an artifact (backgrounds, borders, decorations); end it with
     /// [`Surface::end_tagged`].
     pub(crate) fn start_artifact(surface: &mut Surface) {
-        surface.start_tagged(ContentTag::Artifact(Artifact::new(
-            ArtifactType::Layout,
-            None,
-        )));
+        Self::start_artifact_as(surface, ArtifactType::Layout);
+    }
+
+    /// Starts an artifact of a given type.
+    pub(crate) fn start_artifact_as(surface: &mut Surface, kind: ArtifactType) {
+        surface.start_tagged(ContentTag::Artifact(Artifact::new(kind, None)));
     }
 
     fn link_ancestor(&self, mut n: usize) -> Option<usize> {

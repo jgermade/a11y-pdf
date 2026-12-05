@@ -537,3 +537,33 @@ fn fixed_boxes_repeat_as_artifacts() {
         assert_eq!(tagged, i == 0, "page {i}");
     }
 }
+
+#[test]
+fn margin_boxes_are_pagination_artifacts() {
+    let paras: String = (0..30).map(|i| format!("<p>Paragraph {i}</p>")).collect();
+    let out = render(&format!(
+        "<style>@page {{ size: 300px 300px; margin: 40px;
+           @top-center {{ content: 'Quarterly report' }}
+           @bottom-right {{ content: 'Page ' counter(page) ' of ' counter(pages) }} }}</style>
+         {paras}"
+    ));
+    assert!(out.pages > 1, "{} pages", out.pages);
+    assert_pdf_ua(&out);
+    // Painted on every page, never in the structure tree.
+    let text = reading_text(&out);
+    assert_eq!(text.len(), 30, "{text:?}");
+    assert!(
+        text.iter()
+            .all(|t| !t.contains("Quarterly") && !t.contains("Page"))
+    );
+    let doc = a11y_pdf_model::Document::load(out.pdf.clone()).expect("load");
+    for (i, page) in doc.page_contents().iter().enumerate() {
+        let artifacts = &page.artifacts.text;
+        assert!(
+            artifacts.contains("Quarterly report"),
+            "page {i}: {artifacts:?}"
+        );
+        let number = format!("Page {} of {}", i + 1, out.pages);
+        assert!(artifacts.contains(&number), "page {i}: {artifacts:?}");
+    }
+}

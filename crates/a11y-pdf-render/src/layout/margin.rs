@@ -1,0 +1,529 @@
+//! Page-margin boxes (CSS Paged Media 3, section 5): `@top-center`, `@bottom-right`, ...
+//!
+//! They are generated once pagination is done, when the page count is known: for every
+//! page, the declarations of the margin boxes of the `@page` rules that match it are
+//! cascaded, and each box whose `content` is not `none` or `normal` becomes a detached
+//! block box with one text box (strings, `counter(page)` and `counter(pages)`). The boxes
+//! are laid out with the normal block layout, sized and placed in the page margins
+//! (section 5.3, with max-content widths as the flex basis), and their fragments are added
+//! to the page as repeated content: they are painted as pagination artifacts (header,
+//! footer), never tagged.
+//!
+//! Not supported: other counters (they read 0), `attr()`, quotes and images in `content`,
+//! `var()` in margin box declarations, named pages, running elements and `string-set`.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use super::page::rule_applies;
+use super::{Engine, Flow, Fragment, FragmentKind, LayoutOptions, PagedLayout, Rect, lpa};
+use crate::boxes::{BoxId, BoxKind, BoxTree, LayoutBox, Split, counter_style};
+use crate::css::Declaration;
+use crate::style::properties::{
+    self, ComputeContext, Content, ContentItem, Display, VerticalAlign,
+};
+use crate::style::shorthands;
+use crate::style::values::LengthContext;
+use crate::style::{ComputedStyle, StyledDocument};
+use crate::text::TextContext;
+
+/// The sixteen margin boxes, clockwise from the top-left corner.
+pub const MARGIN_BOXES: [&str; 16] = [
+    "top-left-corner",
+    "top-left",
+    "top-center",
+    "top-right",
+    "top-right-corner",
+    "right-top",
+    "right-middle",
+    "right-bottom",
+    "bottom-right-corner",
+    "bottom-right",
+    "bottom-center",
+    "bottom-left",
+    "bottom-left-corner",
+    "left-bottom",
+    "left-middle",
+    "left-top",
+];
+
+/// The default `text-align` and `vertical-align` of a margin box (section 5.3.1).
+fn defaults(name: &str) -> (&'static str, &'static str) {
+    match name {
+        "top-left-corner" | "bottom-left-corner" => ("right", "middle"),
+        "top-right-corner" | "bottom-right-corner" => ("left", "middle"),
+        "top-left" | "bottom-left" => ("left", "middle"),
+        "top-center" | "bottom-center" => ("center", "middle"),
+        "top-right" | "bottom-right" => ("right", "middle"),
+        "left-top" | "right-top" => ("center", "top"),
+        "left-bottom" | "right-bottom" => ("center", "bottom"),
+        _ => ("center", "middle"),
+    }
+}
+
+/// Generates, lays out and places the margin boxes of every page. The boxes are added to
+/// `tree` (detached: no parent, no element) and their fragments to the pages of `layout`.
+pub fn layout_margin_boxes(
+    doc: &StyledDocument,
+    tree: &mut BoxTree,
+    layout: &mut PagedLayout,
+    text: &mut TextContext,
+    options: &LayoutOptions,
+) {
+    if doc.page_rules.iter().all(|r| r.margin_boxes.is_empty()) {
+        return;
+    }
+    let page_style = tree
+        .root
+        .map(|r| tree.get(r).style.clone())
+        .unwrap_or_default();
+    let pages = layout.pages.len();
+    let mut generated: Vec<(usize, &'static str, BoxId)> = Vec::new();
+    for (index, page) in layout.pages.iter().enumerate() {
+        for name in MARGIN_BOXES {
+            let mut matching: Vec<(bool, _, usize, usize, &Declaration)> = Vec::new();
+            for (order, rule) in doc.page_rules.iter().enumerate() {
+                let Some(spec) = rule_applies(rule, index, page.blank) else {
+                    continue;
+                };
+                for (n, decls) in &rule.margin_boxes {
+                    if n.eq_ignore_ascii_case(name) {
+                        for (i, d) in decls.iter().enumerate() {
+                            matching.push((d.important, spec, order, i, d));
+                        }
+                    }
+                }
+            }
+            if matching.is_empty() {
+                continue;
+            }
+            matching.sort_by_key(|&(important, spec, order, i, _)| (important, spec, order, i));
+            let decls: Vec<&Declaration> = matching.into_iter().map(|m| m.4).collect();
+            let g = &page.geometry;
+            let style = margin_box_style(&page_style, name, &decls, g.width, g.height);
+            let Some(content) = content_text(&style.content, index + 1, pages) else {
+                continue;
+            };
+            let style = Arc::new(style);
+            let block = tree.push_detached(LayoutBox {
+                kind: BoxKind::Block,
+                style: style.clone(),
+                node: None,
+                pseudo: None,
+                anonymous: false,
+                split: Split::default(),
+                parent: None,
+                children: Vec::new(),
+            });
+            if !content.is_empty() {
+                let text_box = tree.push_detached(LayoutBox {
+                    kind: BoxKind::Text(content),
+                    style,
+                    node: None,
+                    pseudo: None,
+                    anonymous: false,
+                    split: Split::default(),
+                    parent: Some(block),
+                    children: Vec::new(),
+                });
+                tree.add_child(block, text_box);
+            }
+            tree.set_margin_box(block, name);
+            generated.push((index, name, block));
+        }
+    }
+    if generated.is_empty() {
+        return;
+    }
+
+    let mut engine = Engine {
+        doc,
+        tree: &*tree,
+        text,
+        options,
+        page_rules: &doc.page_rules,
+        forced_width: HashMap::new(),
+    };
+    for (index, page) in layout.pages.iter_mut().enumerate() {
+        let boxes: HashMap<&str, BoxId> = generated
+            .iter()
+            .filter(|(i, _, _)| *i == index)
+            .map(|&(_, name, id)| (name, id))
+            .collect();
+        if boxes.is_empty() {
+            continue;
+        }
+        let g = page.geometry;
+        let mut placed = Vec::new();
+        let middle_width = g.width - g.margin_left - g.margin_right;
+        let middle_height = g.height - g.margin_top - g.margin_bottom;
+        // Corners.
+        for (name, x, y, w, h) in [
+            ("top-left-corner", 0.0, 0.0, g.margin_left, g.margin_top),
+            (
+                "top-right-corner",
+                g.width - g.margin_right,
+                0.0,
+                g.margin_right,
+                g.margin_top,
+            ),
+            (
+                "bottom-left-corner",
+                0.0,
+                g.height - g.margin_bottom,
+                g.margin_left,
+                g.margin_bottom,
+            ),
+            (
+                "bottom-right-corner",
+                g.width - g.margin_right,
+                g.height - g.margin_bottom,
+                g.margin_right,
+                g.margin_bottom,
+            ),
+        ] {
+            if let Some(&id) = boxes.get(name) {
+                placed.push(engine.place_margin_box(
+                    id,
+                    Rect {
+                        x,
+                        y,
+                        width: w,
+                        height: h,
+                    },
+                ));
+            }
+        }
+        // Top and bottom: widths from the max-content widths, full margin height.
+        for (names, y, h) in [
+            (["top-left", "top-center", "top-right"], 0.0, g.margin_top),
+            (
+                ["bottom-left", "bottom-center", "bottom-right"],
+                g.height - g.margin_bottom,
+                g.margin_bottom,
+            ),
+        ] {
+            let ids = names.map(|n| boxes.get(n).copied());
+            let sizes = ids.map(|id| id.map(|id| engine.max_content_width(id)));
+            let spans = distribute(middle_width, sizes);
+            for (id, (start, size)) in ids.into_iter().zip(spans) {
+                if let Some(id) = id {
+                    let area = Rect {
+                        x: g.margin_left + start,
+                        y,
+                        width: size,
+                        height: h,
+                    };
+                    placed.push(engine.place_margin_box(id, area));
+                }
+            }
+        }
+        // Left and right: heights from the content heights, full margin width.
+        for (names, x, w) in [
+            (
+                ["left-top", "left-middle", "left-bottom"],
+                0.0,
+                g.margin_left,
+            ),
+            (
+                ["right-top", "right-middle", "right-bottom"],
+                g.width - g.margin_right,
+                g.margin_right,
+            ),
+        ] {
+            let ids = names.map(|n| boxes.get(n).copied());
+            let sizes = ids.map(|id| id.map(|id| engine.content_height(id, w)));
+            let spans = distribute(middle_height, sizes);
+            for (id, (start, size)) in ids.into_iter().zip(spans) {
+                if let Some(id) = id {
+                    let area = Rect {
+                        x,
+                        y: g.margin_top + start,
+                        width: w,
+                        height: size,
+                    };
+                    placed.push(engine.place_margin_box(id, area));
+                }
+            }
+        }
+        // Painted in the order of the spec's list, after the page content.
+        placed.sort_by_key(|f| {
+            let name = engine.tree.margin_box(f.id).unwrap_or_default();
+            MARGIN_BOXES.iter().position(|n| *n == name)
+        });
+        page.fragments.extend(placed);
+    }
+}
+
+/// Splits `avail` among the start, center and end boxes of a margin edge (`None` when
+/// not generated), from their preferred sizes (section 5.3.2, with the max-content
+/// sizes as flex basis for both growing and shrinking). Returns each box's offset and
+/// size along the edge.
+fn distribute(avail: f32, sizes: [Option<f32>; 3]) -> [(f32, f32); 3] {
+    let avail = avail.max(0.0);
+    let flex = |basis: f32, total: f32, space: f32| {
+        if total > 0.0 {
+            (basis + (space - total) * basis / total).max(0.0)
+        } else {
+            space / 2.0
+        }
+    };
+    let [a, b, c] = sizes;
+    let (wa, wb, wc) = match b {
+        Some(b) => {
+            // The center box is centered: it shares the space with an imaginary box
+            // twice as wide as the wider side box.
+            let side = 2.0 * a.unwrap_or(0.0).max(c.unwrap_or(0.0));
+            let wb = if b + side > 0.0 {
+                flex(b, b + side, avail).min(avail)
+            } else {
+                avail
+            };
+            let ws = (avail - wb) / 2.0;
+            (ws, wb, ws)
+        }
+        None => match (a, c) {
+            (Some(a), Some(c)) => {
+                let wa = flex(a, a + c, avail).min(avail);
+                (wa, 0.0, avail - wa)
+            }
+            _ => (avail, 0.0, avail),
+        },
+    };
+    [(0.0, wa), ((avail - wb) / 2.0, wb), (avail - wc, wc)]
+}
+
+/// The text of a margin box's `content`, or `None` when it generates no box.
+fn content_text(content: &Content, page: usize, pages: usize) -> Option<String> {
+    let Content::Items(items, _) = content else {
+        return None;
+    };
+    let mut out = String::new();
+    for item in items {
+        match item {
+            ContentItem::String(s) => out.push_str(s),
+            ContentItem::Counter(name, style) | ContentItem::Counters(name, _, style) => {
+                let value = match name.as_str() {
+                    "page" => page,
+                    "pages" => pages,
+                    _ => 0,
+                };
+                let value = i32::try_from(value).unwrap_or(i32::MAX);
+                out += &counter_style::format(value, style.as_deref().unwrap_or("decimal"));
+            }
+            ContentItem::Attr(_) | ContentItem::Quote(_) | ContentItem::Url(_) => {}
+        }
+    }
+    Some(out)
+}
+
+/// The computed style of a margin box: the page context (the root element's style)
+/// is its parent, the defaults of section 5.3.1 come first, then `decls` in cascade
+/// order (lowest priority first).
+fn margin_box_style(
+    parent: &ComputedStyle,
+    name: &str,
+    decls: &[&Declaration],
+    page_width: f32,
+    page_height: f32,
+) -> ComputedStyle {
+    let (align, valign) = defaults(name);
+    let mut candidates: HashMap<String, Vec<String>> = HashMap::new();
+    candidates
+        .entry("text-align".into())
+        .or_default()
+        .push(align.into());
+    candidates
+        .entry("vertical-align".into())
+        .or_default()
+        .push(valign.into());
+    for d in decls {
+        if d.name.starts_with("--") || d.value.to_ascii_lowercase().contains("var(") {
+            continue;
+        }
+        for (longhand, value) in shorthands::expand(&d.name, &d.value).unwrap_or_default() {
+            candidates.entry(longhand).or_default().push(value);
+        }
+    }
+
+    let initial = ComputedStyle::initial();
+    let mut style = ComputedStyle::inherit_from(parent);
+    let mut ctx = ComputeContext {
+        lengths: LengthContext {
+            em: parent.font_size,
+            rem: parent.font_size,
+            vw: page_width,
+            vh: page_height,
+        },
+        parent_font_size: parent.font_size,
+        parent_font_weight: parent.font_weight,
+        color: parent.color,
+    };
+    let mut names: Vec<&String> = candidates.keys().collect();
+    names.sort_by_key(|n| match n.as_str() {
+        "font-size" => (0, n.as_str()),
+        "color" => (1, n.as_str()),
+        _ => (2, n.as_str()),
+    });
+    for name in names {
+        for value in candidates[name].iter().rev() {
+            let applied = if shorthands::is_global_keyword(value) {
+                let inherits = match value.trim().to_ascii_lowercase().as_str() {
+                    "inherit" => true,
+                    "initial" => false,
+                    _ => properties::is_inherited(name).unwrap_or(false),
+                };
+                style.copy_property(name, if inherits { parent } else { &initial })
+            } else {
+                style.set_property(name, value, &ctx) == Some(true)
+            };
+            if applied {
+                break;
+            }
+        }
+        if name == "font-size" {
+            ctx.lengths.em = style.font_size;
+        } else if name == "color" {
+            ctx.color = style.color;
+        }
+    }
+    style.display = Display::Block;
+    for (width, bstyle, bcolor) in [
+        (
+            &mut style.border_top_width,
+            style.border_top_style,
+            &mut style.border_top_color,
+        ),
+        (
+            &mut style.border_right_width,
+            style.border_right_style,
+            &mut style.border_right_color,
+        ),
+        (
+            &mut style.border_bottom_width,
+            style.border_bottom_style,
+            &mut style.border_bottom_color,
+        ),
+        (
+            &mut style.border_left_width,
+            style.border_left_style,
+            &mut style.border_left_color,
+        ),
+    ] {
+        use crate::style::properties::BorderStyle;
+        if matches!(bstyle, BorderStyle::None | BorderStyle::Hidden) {
+            *width = 0.0;
+        }
+        if bcolor.is_none() {
+            *bcolor = Some(style.color);
+        }
+    }
+    if style.text_decoration_color.is_none() {
+        style.text_decoration_color = Some(style.color);
+    }
+    style
+}
+
+impl Engine<'_> {
+    /// The max-content border-box width of a margin box.
+    fn max_content_width(&mut self, id: BoxId) -> f32 {
+        self.horizontal(id, 1.0e6, true).border_box()
+    }
+
+    /// The border-box height of a margin box laid out in an area `width` wide.
+    fn content_height(&mut self, id: BoxId, width: f32) -> f32 {
+        self.lay_out_margin_box(id, width).rect.height
+    }
+
+    /// Lays out a margin box with the border-box width `width`, at the origin.
+    fn lay_out_margin_box(&mut self, id: BoxId, width: f32) -> Fragment {
+        self.forced_width.insert(id, width.max(0.0));
+        let mut flow = Flow::unfragmented();
+        self.layout_block(&mut flow, id, 0.0, width, true, None);
+        self.forced_width.remove(&id);
+        flow.finish()
+            .into_iter()
+            .flat_map(|p| p.fragments)
+            .find(|f| f.id == id)
+            .unwrap_or_else(|| Fragment {
+                id,
+                rect: Rect::default(),
+                kind: FragmentKind::Box,
+                children: Vec::new(),
+                continues_before: false,
+                continues_after: false,
+                repeated: false,
+            })
+    }
+
+    /// Lays out a margin box in its area (its margin box): the border box fills the
+    /// area less the margins, and the content is aligned by `vertical-align`.
+    fn place_margin_box(&mut self, id: BoxId, area: Rect) -> Fragment {
+        let s = self.tree.get(id).style.clone();
+        let margin = |v| lpa(v, area.width).unwrap_or(0.0);
+        let (ml, mr) = (margin(&s.margin_left), margin(&s.margin_right));
+        let (mt, mb) = (margin(&s.margin_top), margin(&s.margin_bottom));
+        let mut f = self.lay_out_margin_box(id, area.width - ml - mr);
+        let height = (area.height - mt - mb).max(f.rect.height);
+        let free = height - f.rect.height;
+        let shift = match s.vertical_align {
+            VerticalAlign::Keyword("top") => 0.0,
+            VerticalAlign::Keyword("bottom") => free,
+            _ => free / 2.0,
+        };
+        for c in &mut f.children {
+            c.translate(0.0, shift);
+        }
+        f.rect.height = height;
+        f.translate(area.x + ml - f.rect.x, area.y + mt - f.rect.y);
+        f.repeated = true;
+        f
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn distribute_centers_the_center_box() {
+        let [a, b, c] = distribute(300.0, [None, Some(50.0), None]);
+        assert_eq!(b, (0.0, 300.0));
+        assert_eq!((a.1, c.1), (0.0, 0.0));
+        let [a, b, c] = distribute(300.0, [Some(40.0), Some(50.0), Some(20.0)]);
+        // The center box grows in proportion with an imaginary 80-wide side box.
+        assert!((b.1 - 300.0 * 50.0 / 130.0).abs() < 1e-3);
+        assert!((b.0 - (300.0 - b.1) / 2.0).abs() < 1e-3);
+        assert_eq!(a.1, c.1);
+        assert!((c.0 + c.1 - 300.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn distribute_shares_between_two_side_boxes() {
+        let [a, _, c] = distribute(300.0, [Some(100.0), None, Some(50.0)]);
+        assert!((a.1 - 200.0).abs() < 1e-3);
+        assert!((c.1 - 100.0).abs() < 1e-3);
+        assert!((c.0 - 200.0).abs() < 1e-3);
+        let [a, _, _] = distribute(300.0, [Some(100.0), None, None]);
+        assert_eq!(a, (0.0, 300.0));
+    }
+
+    #[test]
+    fn page_counters_in_content() {
+        let content = Content::Items(
+            vec![
+                ContentItem::String("Page ".into()),
+                ContentItem::Counter("page".into(), None),
+                ContentItem::String(" of ".into()),
+                ContentItem::Counter("pages".into(), Some("upper-roman".into())),
+            ],
+            None,
+        );
+        assert_eq!(
+            content_text(&content, 2, 4).as_deref(),
+            Some("Page 2 of IV")
+        );
+        assert_eq!(content_text(&Content::None, 1, 1), None);
+        assert_eq!(content_text(&Content::Normal, 1, 1), None);
+    }
+}

@@ -16,6 +16,7 @@
 //! out against their containing block, and fixed boxes repeat on every page.
 
 mod flex;
+mod margin;
 mod page;
 mod pieces;
 mod positioned;
@@ -24,6 +25,7 @@ mod table;
 use std::collections::HashMap;
 use std::fmt::Write as _;
 
+pub use margin::{MARGIN_BOXES, layout_margin_boxes};
 pub use page::{PageGeometry, page_geometry};
 
 use crate::boxes::{BoxId, BoxKind, BoxTree, Replaced};

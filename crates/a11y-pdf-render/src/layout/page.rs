@@ -67,7 +67,7 @@ fn pseudo_matches(pseudo: &str, index: usize, blank: bool) -> bool {
 type Specificity = (u32, u32, u32);
 
 /// The specificity of the most specific selector of a rule that matches the page.
-fn rule_applies(rule: &PageRule, index: usize, blank: bool) -> Option<Specificity> {
+pub(super) fn rule_applies(rule: &PageRule, index: usize, blank: bool) -> Option<Specificity> {
     if rule.selectors.is_empty() {
         return Some((0, 0, 0));
     }

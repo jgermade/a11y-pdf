@@ -20,12 +20,14 @@ use krilla::num::NormalizedF32;
 use krilla::page::PageSettings;
 use krilla::paint::{Fill, FillRule, Stroke, StrokeDash};
 use krilla::surface::Surface;
+use krilla::tagging::ArtifactType;
 use krilla::text::{Font, GlyphId, KrillaGlyph};
 use krilla::{Data, Document, SerializeSettings};
 
 use crate::boxes::{BoxKind, BoxTree, Replaced};
 use crate::layout::{
-    Fragment, FragmentKind, LayoutOptions, PagedLayout, border_widths, layout_document, paddings,
+    Fragment, FragmentKind, LayoutOptions, PagedLayout, border_widths, layout_document,
+    layout_margin_boxes, paddings,
 };
 use crate::style::properties::{BorderCollapse, BorderStyle, Float, Position, Visibility};
 use crate::style::values::Rgba;
@@ -153,6 +155,7 @@ fn write(
         images: options.images,
         tagger: &mut tagger,
         artifact: false,
+        pagination: None,
         collapsed: false,
     };
     let canvas = canvas_background(doc, tree);
@@ -240,6 +243,8 @@ struct Painter<'a, 't> {
     tagger: &'t mut Tagger<'a>,
     /// Inside a repeated copy: everything is an artifact.
     artifact: bool,
+    /// Inside a page-margin box: the type of its artifacts (header, footer).
+    pagination: Option<ArtifactType>,
     /// Inside a table with collapsed borders: rows and cells were decorated with the
     /// table.
     collapsed: bool,
@@ -409,9 +414,18 @@ impl Painter<'_, '_> {
             surface.push_opacity(NormalizedF32::new(opacity).unwrap_or(NormalizedF32::ONE));
         }
         let visible = s.visibility == Visibility::Visible;
-        let saved = (self.artifact, self.collapsed);
+        let saved = (self.artifact, self.collapsed, self.pagination);
         if f.repeated {
             self.artifact = true;
+        }
+        if let Some(name) = self.tree.margin_box(f.id) {
+            self.pagination = Some(if name.starts_with("top") {
+                ArtifactType::Header
+            } else if name.starts_with("bottom") {
+                ArtifactType::Footer
+            } else {
+                ArtifactType::PaginationOther
+            });
         }
         let table_part = matches!(
             b.kind,
@@ -431,7 +445,7 @@ impl Painter<'_, '_> {
                 let r = f.rect;
                 let is_root = self.tree.root == Some(f.id);
                 if visible && !(self.collapsed && table_part) {
-                    Tagger::start_artifact(surface);
+                    self.start_artifact(surface);
                     if !is_root {
                         fill_rect(surface, r.x, r.y, r.width, r.height, s.background_color);
                     }
@@ -479,16 +493,22 @@ impl Painter<'_, '_> {
         {
             self.tagger.mark_empty_cell(surface, f.id, rect);
         }
-        (self.artifact, self.collapsed) = saved;
+        (self.artifact, self.collapsed, self.pagination) = saved;
         if opacity < 1.0 {
             surface.pop();
         }
     }
 
+    /// Starts an artifact: a pagination artifact inside a page-margin box, a layout
+    /// artifact elsewhere.
+    fn start_artifact(&self, surface: &mut Surface) {
+        Tagger::start_artifact_as(surface, self.pagination.unwrap_or(ArtifactType::Layout));
+    }
+
     /// Starts marking content: tagged, or an artifact inside a repeated copy.
     fn mark(&mut self, surface: &mut Surface, id: crate::boxes::BoxId, rect: KRect) {
         if self.artifact {
-            Tagger::start_artifact(surface);
+            self.start_artifact(surface);
         } else {
             self.tagger.start(surface, id, rect);
         }
@@ -666,7 +686,7 @@ impl Painter<'_, '_> {
         let color = s.text_decoration_color.unwrap_or(s.color);
         let decorations = [run.underline, run.strikethrough];
         if decorations.iter().any(Option::is_some) {
-            Tagger::start_artifact(surface);
+            self.start_artifact(surface);
         }
         for (offset, thickness) in [run.underline, run.strikethrough].into_iter().flatten() {
             fill_rect(
@@ -738,7 +758,7 @@ pub fn render_html(html: &str, options: &RenderOptions) -> Result<RenderOutput, 
         ..StyleOptions::default()
     };
     let doc = style_document(crate::dom::Document::parse(html), &style_options);
-    let tree = crate::boxes::build_box_tree(&doc);
+    let mut tree = crate::boxes::build_box_tree(&doc);
 
     let mut fonts = options.fonts.clone().unwrap_or_default();
     let font_faces = fonts.add_font_faces(&doc.font_faces, &load);
@@ -767,14 +787,11 @@ pub fn render_html(html: &str, options: &RenderOptions) -> Result<RenderOutput, 
     };
 
     let mut text = TextContext::new(fonts);
-    let layout = layout_document(
-        &doc,
-        &tree,
-        &mut text,
-        &LayoutOptions {
-            image_size: Some(&image_size),
-        },
-    );
+    let layout_options = LayoutOptions {
+        image_size: Some(&image_size),
+    };
+    let mut layout = layout_document(&doc, &tree, &mut text, &layout_options);
+    layout_margin_boxes(&doc, &mut tree, &mut layout, &mut text, &layout_options);
     let missing_glyphs = missing_glyphs(&layout);
     let out = write_pdf(
         &doc,
