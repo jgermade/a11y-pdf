@@ -16,6 +16,7 @@ a11y-pdf-check = { path = "../a11y-pdf-check" }
 a11y-pdf-model = { path = "../a11y-pdf-model" }
 a11y-pdf-render = { path = "../a11y-pdf-render" }
 clap = { version = "4", features = ["derive"] }
+serde_json.workspace = true
 
 [lints]
 workspace = true

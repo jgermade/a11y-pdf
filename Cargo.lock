@@ -21,6 +21,7 @@ dependencies = [
  "a11y-pdf-model",
  "a11y-pdf-render",
  "clap",
+ "serde_json",
 ]
 
 [[package]]
