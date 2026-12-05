@@ -421,3 +421,119 @@ fn flex_and_grid_follow_source_order() {
     assert!(out.accessibility[0].message.starts_with("2 flex"));
     assert_eq!(check(&out), Vec::<&str>::new());
 }
+
+/// The text of the document in reading order: the marked content of the structure tree,
+/// visited depth first.
+fn reading_text(out: &RenderOutput) -> Vec<String> {
+    use a11y_pdf_model::content::ContentStream;
+    let doc = a11y_pdf_model::Document::load(out.pdf.clone()).expect("load");
+    let tree = doc.structure().expect("structure tree");
+    let pages: Vec<_> = doc.pages().into_iter().map(|p| p.obj).collect();
+    let contents = doc.page_contents();
+    let mut texts = Vec::new();
+    fn visit(
+        tree: &StructTree,
+        kid: &StructKid,
+        pages: &[Option<a11y_pdf_model::ObjRef>],
+        contents: &[a11y_pdf_model::content::PageContent],
+        out: &mut Vec<String>,
+    ) {
+        match kid {
+            StructKid::Elem(id) => {
+                for k in &tree.elem(*id).kids {
+                    visit(tree, k, pages, contents, out);
+                }
+            }
+            StructKid::Mcid { mcid, page, stream } => {
+                let index = pages.iter().position(|p| p == page).expect("page");
+                let stream = stream.map_or(ContentStream::Page, ContentStream::Form);
+                let text = contents[index]
+                    .mcid(stream, *mcid)
+                    .expect("mcid")
+                    .stats
+                    .text
+                    .clone();
+                out.push(text);
+            }
+            StructKid::Object { .. } => {}
+        }
+    }
+    for kid in &tree.top_level {
+        visit(&tree, kid, &pages, &contents, &mut texts);
+    }
+    texts
+}
+
+#[test]
+fn floats_and_positioned_boxes_keep_source_order() {
+    // Painted out of order (a right float, an absolute box drawn at the top left, a
+    // relative offset), but the structure tree follows the source.
+    let out = render(
+        "<h1>Title</h1>
+         <div style='position: relative'>
+           <p style='float: right; width: 40%'>Aside</p>
+           <p>Body text beside the float.</p>
+           <p style='position: absolute; top: 0; left: 0'>Badge</p>
+           <p style='position: relative; left: 10px'>Moved</p>
+         </div>",
+    );
+    assert_pdf_ua(&out);
+    assert_eq!(
+        dump(&out),
+        "Document Lang=\"en\"
+  H1 T=\"Title\" #1
+  P #1
+  P #1
+  P #1
+  P #1
+"
+    );
+    let text: Vec<String> = reading_text(&out)
+        .iter()
+        .map(|t| t.trim().to_owned())
+        .collect();
+    assert_eq!(
+        text,
+        [
+            "Title",
+            "Aside",
+            "Body text beside the float.",
+            "Badge",
+            "Moved"
+        ]
+    );
+}
+
+#[test]
+fn fixed_boxes_repeat_as_artifacts() {
+    let paras: String = (0..30).map(|i| format!("<p>Paragraph {i}</p>")).collect();
+    let out = render(&format!(
+        "<style>@page {{ size: 300px 300px }}</style>
+         <p style='position: fixed; top: 0; right: 0'>Fixed note</p>{paras}"
+    ));
+    assert!(out.pages > 1, "{} pages", out.pages);
+    assert_pdf_ua(&out);
+    // Drawn on every page, tagged once: the copies on the other pages are artifacts.
+    let text = reading_text(&out);
+    assert_eq!(
+        text.iter().filter(|t| t.contains("Fixed note")).count(),
+        1,
+        "{text:?}"
+    );
+    assert_eq!(text.len(), 31, "{text:?}");
+    let doc = a11y_pdf_model::Document::load(out.pdf.clone()).expect("load");
+    let contents = doc.page_contents();
+    assert_eq!(contents.len(), out.pages);
+    for (i, page) in contents.iter().enumerate() {
+        let tagged = page
+            .marked
+            .iter()
+            .any(|m| m.stats.text.contains("Fixed note"));
+        let artifact = page.artifacts.text.contains("Fixed note");
+        assert!(
+            tagged ^ artifact,
+            "page {i}: tagged {tagged}, artifact {artifact}"
+        );
+        assert_eq!(tagged, i == 0, "page {i}");
+    }
+}
