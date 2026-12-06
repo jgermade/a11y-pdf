@@ -577,8 +577,10 @@ fn compare(a: &[Pixmap], b: &[Pixmap], fuzzy: Fuzzy) -> Option<String> {
         let (mut pixels, mut max) = (0usize, 0u8);
         for (x, y) in pa
             .data_as_u8_slice()
-            .chunks_exact(4)
-            .zip(pb.data_as_u8_slice().chunks_exact(4))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(pb.data_as_u8_slice().as_chunks::<4>().0)
         {
             let d = x
                 .iter()
