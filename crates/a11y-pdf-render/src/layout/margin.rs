@@ -28,7 +28,7 @@ use crate::boxes::{
 };
 use crate::css::Declaration;
 use crate::style::properties::{
-    self, BoxSizing, ComputeContext, Content, ContentItem, Display, VerticalAlign,
+    self, BoxSizing, ComputeContext, Content, ContentItem, Display, Quotes, VerticalAlign,
 };
 use crate::style::shorthands;
 use crate::style::values::LengthContext;
@@ -143,9 +143,13 @@ pub fn layout_margin_boxes(
                         None => continue,
                     }
                 }
-                None => match content_text(&style.content, page.number, pages, &|n, p| {
-                    string_value(&strings, n, p, index).to_owned()
-                }) {
+                None => match content_text(
+                    &style.content,
+                    &quote_marks(doc, &style.quotes),
+                    page.number,
+                    pages,
+                    &|n, p| string_value(&strings, n, p, index).to_owned(),
+                ) {
                     Some(text) => (text, None),
                     None => continue,
                 },
@@ -559,6 +563,7 @@ enum Piece {
 /// box; `string` gives the value of `string(name, policy)` on the page.
 fn content_text(
     content: &Content,
+    quotes: &[(String, String)],
     page: i32,
     pages: usize,
     string: &dyn Fn(&str, Option<&str>) -> String,
@@ -568,6 +573,14 @@ fn content_text(
     };
     let mut pieces = Vec::new();
     let mut out = String::new();
+    // Quotes nest within the margin box.
+    let mut depth = 0usize;
+    let mark = |depth: usize, open: bool| {
+        quotes
+            .get(depth.min(quotes.len().saturating_sub(1)))
+            .map(|(o, c)| if open { o.as_str() } else { c.as_str() })
+            .unwrap_or_default()
+    };
     for item in items {
         match item {
             ContentItem::String(s) => out.push_str(s),
@@ -588,9 +601,22 @@ fn content_text(
                 }
                 pieces.push(Piece::Image(u.clone()));
             }
+            ContentItem::Quote(q) => match q.as_str() {
+                "open-quote" => {
+                    out.push_str(mark(depth, true));
+                    depth += 1;
+                }
+                "close-quote" => {
+                    if depth > 0 {
+                        depth -= 1;
+                        out.push_str(mark(depth, false));
+                    }
+                }
+                "no-open-quote" => depth += 1,
+                _ => depth = depth.saturating_sub(1),
+            },
             // Not in page-margin boxes (no element to refer to).
             ContentItem::Attr(_)
-            | ContentItem::Quote(_)
             | ContentItem::Element(..)
             | ContentItem::ContentOf(_)
             | ContentItem::TargetCounter(..)
@@ -603,6 +629,26 @@ fn content_text(
         pieces.push(Piece::Text(out));
     }
     Some(pieces)
+}
+
+/// The quote marks of a margin box by nesting level: `auto` takes those of the
+/// document's language (the root's `lang`).
+fn quote_marks(doc: &StyledDocument, quotes: &Quotes) -> Vec<(String, String)> {
+    match quotes {
+        Quotes::None => Vec::new(),
+        Quotes::Pairs(pairs) => pairs.clone(),
+        Quotes::Auto | Quotes::MatchParent => {
+            let d = &doc.document;
+            let lang = d
+                .document_element()
+                .and_then(|r| d.element(r))
+                .and_then(|e| e.attr("lang"));
+            properties::language_quotes(lang)
+                .iter()
+                .map(|&(o, c)| (o.to_owned(), c.to_owned()))
+                .collect()
+        }
+    }
 }
 
 /// The computed style of a margin box: the page context (which inherits from the root
@@ -905,15 +951,15 @@ mod tests {
             None,
         );
         assert_eq!(
-            content_text(&content, 2, 4, &|_, _| String::new()),
+            content_text(&content, &[], 2, 4, &|_, _| String::new()),
             Some(vec![Piece::Text("Page 2 of IV".into())])
         );
         assert_eq!(
-            content_text(&Content::None, 1, 1, &|_, _| String::new()),
+            content_text(&Content::None, &[], 1, 1, &|_, _| String::new()),
             None
         );
         assert_eq!(
-            content_text(&Content::Normal, 1, 1, &|_, _| String::new()),
+            content_text(&Content::Normal, &[], 1, 1, &|_, _| String::new()),
             None
         );
     }

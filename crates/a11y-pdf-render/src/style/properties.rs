@@ -865,6 +865,85 @@ fn list_style_type<'i>(input: &mut Parser<'i>, _ctx: &ComputeContext) -> PResult
     })
 }
 
+/// `quotes` (CSS Generated Content 3, section 3.1).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum Quotes {
+    /// `auto`: the marks of the content's language.
+    #[default]
+    Auto,
+    /// `none`: quotes generate no marks.
+    None,
+    /// `match-parent`: the parent's marks (with `auto` for the parent's language).
+    MatchParent,
+    /// Pairs of open and close marks, by nesting level.
+    Pairs(Vec<(String, String)>),
+}
+
+/// The quote marks of a language (`auto`, from CLDR as browsers use them): the open and
+/// close marks of the outer and of the nested level.
+pub fn language_quotes(lang: Option<&str>) -> [(&'static str, &'static str); 2] {
+    const EN: [(&str, &str); 2] = [("\u{201c}", "\u{201d}"), ("\u{2018}", "\u{2019}")];
+    const GUILLEMETS: [(&str, &str); 2] = [("\u{ab}", "\u{bb}"), ("\u{2039}", "\u{203a}")];
+    const LOW: [(&str, &str); 2] = [("\u{201e}", "\u{201c}"), ("\u{201a}", "\u{2018}")];
+    const CORNER: [(&str, &str); 2] = [("\u{300c}", "\u{300d}"), ("\u{300e}", "\u{300f}")];
+    let Some(lang) = lang else { return EN };
+    let lang = lang.to_ascii_lowercase().replace('_', "-");
+    let mut tag = lang.as_str();
+    loop {
+        let found = match tag {
+            "fr-ch" | "de-ch" | "it-ch" | "am" | "fa" | "rm" => Some(GUILLEMETS),
+            "fr" => Some([("\u{ab}", "\u{bb}"), ("\u{ab}", "\u{bb}")]),
+            "el" | "es" | "it" | "ca" | "pt-pt" | "sq" | "hy" => {
+                Some([("\u{ab}", "\u{bb}"), ("\u{201c}", "\u{201d}")])
+            }
+            "ru" | "uk" | "be" => Some([("\u{ab}", "\u{bb}"), ("\u{201e}", "\u{201c}")]),
+            "nb" | "nn" | "no" => Some([("\u{ab}", "\u{bb}"), ("\u{2018}", "\u{2019}")]),
+            "de" | "cs" | "sk" | "sl" | "lt" | "is" | "et" | "lb" => Some(LOW),
+            "pl" | "ro" | "hr" | "bs" => Some([("\u{201e}", "\u{201d}"), ("\u{ab}", "\u{bb}")]),
+            "bg" | "ka" => Some([("\u{201e}", "\u{201c}"), ("\u{201e}", "\u{201c}")]),
+            "hu" => Some([("\u{201e}", "\u{201d}"), ("\u{bb}", "\u{ab}")]),
+            "sv" | "fi" => Some([("\u{201d}", "\u{201d}"), ("\u{2019}", "\u{2019}")]),
+            "he" => Some([("\u{201d}", "\u{201d}"), ("\u{2019}", "\u{2019}")]),
+            "ar" => Some([("\u{201d}", "\u{201c}"), ("\u{2019}", "\u{2018}")]),
+            "nl" => Some([("\u{2018}", "\u{2019}"), ("\u{2018}", "\u{2019}")]),
+            "ja" | "zh-hant" | "zh-tw" | "zh-hk" | "zh-mo" => Some(CORNER),
+            _ => None,
+        };
+        if let Some(q) = found {
+            return q;
+        }
+        match tag.rfind('-') {
+            Some(i) => tag = &tag[..i],
+            None => return EN,
+        }
+    }
+}
+
+fn quotes<'i>(input: &mut Parser<'i>, _ctx: &ComputeContext) -> PResult<Quotes> {
+    if input.try_parse(|i| i.expect_ident_matching("auto")).is_ok() {
+        return Ok(Quotes::Auto);
+    }
+    if input.try_parse(|i| i.expect_ident_matching("none")).is_ok() {
+        return Ok(Quotes::None);
+    }
+    if input
+        .try_parse(|i| i.expect_ident_matching("match-parent"))
+        .is_ok()
+    {
+        return Ok(Quotes::MatchParent);
+    }
+    let mut pairs = Vec::new();
+    while !input.is_exhausted() {
+        let open = input.expect_string()?.as_ref().to_owned();
+        let close = input.expect_string()?.as_ref().to_owned();
+        pairs.push((open, close));
+    }
+    if pairs.is_empty() {
+        return err();
+    }
+    Ok(Quotes::Pairs(pairs))
+}
+
 /// One item of the `content` property.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ContentItem {
@@ -1459,6 +1538,7 @@ longhands! {
     "list-style-type" => list_style_type: ListStyleType = ListStyleType::Named("disc".to_owned()), true, list_style_type;
     "list-style-position" => list_style_position: ListStylePosition = ListStylePosition::Outside, true, ListStylePosition::parse;
     "content" => content: Content = Content::Normal, false, content;
+    "quotes" => quotes: Quotes = Quotes::Auto, true, quotes;
     "string-set" => string_set: Vec<(String, Vec<ContentItem>)> = Vec::new(), false, string_set;
     "counter-reset" => counter_reset: Vec<(String, i32)> = Vec::new(), false, counter_reset;
     "counter-increment" => counter_increment: Vec<(String, i32)> = Vec::new(), false, counter_increment;

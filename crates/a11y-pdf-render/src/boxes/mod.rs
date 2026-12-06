@@ -20,7 +20,7 @@ use crate::dom::{NodeData, NodeId};
 use crate::style::StyledDocument;
 use crate::style::properties::{
     ComputedStyle, Content, ContentItem, Display, Float, ListStylePosition, ListStyleType,
-    Position, TargetRef, TextTransform, WhiteSpace,
+    Position, Quotes, TargetRef, TextTransform, WhiteSpace, language_quotes,
 };
 
 /// Index of a box in a [`BoxTree`].
@@ -175,6 +175,60 @@ impl LayoutBox {
     pub fn is_in_flow_block_level(&self) -> bool {
         !self.is_inline_level() && !self.is_out_of_flow()
     }
+}
+
+/// The quote marks of the generated content of element `id` with `quotes`, by
+/// nesting level; `None` for `quotes: none`. `auto` takes the marks of the language
+/// of the element's parent (the text around a quotation, as browsers do), and
+/// `match-parent` those of the parent.
+fn quote_pairs(doc: &StyledDocument, id: NodeId, quotes: &Quotes) -> Option<Vec<(String, String)>> {
+    let mut id = id;
+    let mut quotes = quotes.clone();
+    loop {
+        let parent = doc.document.node(id).parent;
+        match quotes {
+            Quotes::None => return None,
+            Quotes::Pairs(pairs) => return Some(pairs),
+            Quotes::Auto => {
+                let lang = parent.and_then(|p| lang_of(&doc.document, p));
+                let lang = lang.or_else(|| lang_of(&doc.document, id));
+                return Some(
+                    language_quotes(lang)
+                        .iter()
+                        .map(|&(o, c)| (o.to_owned(), c.to_owned()))
+                        .collect(),
+                );
+            }
+            Quotes::MatchParent => {
+                let p = parent.filter(|&p| doc.style(p).is_some())?;
+                quotes = doc.style(p).map(|s| s.quotes.clone()).unwrap_or_default();
+                id = p;
+            }
+        }
+    }
+}
+
+/// The language of an element: the nearest `lang` (or `xml:lang`) attribute.
+fn lang_of(doc: &crate::dom::Document, id: NodeId) -> Option<&str> {
+    let mut cur = Some(id);
+    while let Some(n) = cur {
+        if let Some(e) = doc.element(n) {
+            let lang = e.attr("lang").or_else(|| {
+                e.attrs
+                    .iter()
+                    .find(|a| {
+                        &*a.name.local == "lang"
+                            && &*a.name.ns == "http://www.w3.org/XML/1998/namespace"
+                    })
+                    .map(|a| &*a.value)
+            });
+            if let Some(lang) = lang {
+                return Some(lang);
+            }
+        }
+        cur = doc.node(n).parent;
+    }
+    None
 }
 
 /// The box tree of a document.
@@ -958,19 +1012,26 @@ impl Builder<'_> {
                     text.push_str(&parts.join(sep));
                 }
                 ContentItem::Quote(q) => {
-                    let open = self.quote_depth % 2 == 0;
+                    // Quotes nest across the document (CSS Generated Content 3, section
+                    // 3.2): each level takes the pair of its depth, or the last one.
+                    let pairs = quote_pairs(self.doc, id, &style.quotes);
+                    let mark = |depth: i32, open: bool| -> Option<String> {
+                        let pairs = pairs.as_ref()?;
+                        let i = (depth.max(0) as usize).min(pairs.len().saturating_sub(1));
+                        pairs
+                            .get(i)
+                            .map(|(o, c)| if open { o.clone() } else { c.clone() })
+                    };
                     match q.as_str() {
                         "open-quote" => {
-                            text.push(if open { '\u{201c}' } else { '\u{2018}' });
+                            text.push_str(&mark(self.quote_depth, true).unwrap_or_default());
                             self.quote_depth += 1;
                         }
                         "close-quote" => {
-                            self.quote_depth = (self.quote_depth - 1).max(0);
-                            text.push(if self.quote_depth % 2 == 0 {
-                                '\u{201d}'
-                            } else {
-                                '\u{2019}'
-                            });
+                            if self.quote_depth > 0 {
+                                self.quote_depth -= 1;
+                                text.push_str(&mark(self.quote_depth, false).unwrap_or_default());
+                            }
                         }
                         "no-open-quote" => self.quote_depth += 1,
                         _ => self.quote_depth = (self.quote_depth - 1).max(0),
