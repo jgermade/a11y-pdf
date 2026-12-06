@@ -268,3 +268,31 @@ fn benchmark_style_pages_lay_out() {
     }
     let _ = (s, tree);
 }
+
+#[test]
+fn cloned_boxes_repeat_their_edges_on_every_page() {
+    // 200px pages. Each fragment has the 5px border and 10px padding at both ends, so
+    // 170px of the 20 lines (400px) fit on a page: 8 lines, 8 and 4.
+    let lines: String = (0..20).map(|i| format!("<p>line {i}</p>")).collect();
+    let html = format!(
+        "{PAGE}<div style='box-decoration-break: clone; border: 5px solid; padding: 10px'>{lines}</div>"
+    );
+    let (s, tree, layout) = run(&html);
+    let divs = find(&layout, &s, &tree, "div");
+    let boxes: Vec<(usize, f32, f32)> = divs
+        .iter()
+        .map(|(p, f)| (*p, f.rect.y, f.rect.height))
+        .collect();
+    assert_eq!(
+        boxes,
+        [(0, 50.0, 200.0), (1, 50.0, 200.0), (2, 50.0, 110.0)],
+        "{}",
+        layout.dump(&s, &tree)
+    );
+    // The content of each page starts below the repeated top edge.
+    let p = find(&layout, &s, &tree, "p");
+    let firsts: Vec<f32> = (0..3)
+        .map(|i| p.iter().find(|(page, _)| *page == i).unwrap().1.rect.y)
+        .collect();
+    assert_eq!(firsts, [65.0, 65.0, 65.0]);
+}

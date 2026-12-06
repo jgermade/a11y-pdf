@@ -38,7 +38,8 @@ pub use page::{
 use crate::boxes::{BoxId, BoxKind, BoxTree, Replaced, inline_svg_key};
 use crate::css::PageRule;
 use crate::style::properties::{
-    BorderStyle, BoxSizing, BreakBetween, BreakInside, Clear, Display, Float, Position,
+    BorderStyle, BoxDecorationBreak, BoxSizing, BreakBetween, BreakInside, Clear, Display, Float,
+    Position,
 };
 use crate::style::values::{LengthPercentageAuto, MaxSize, Rgba};
 use crate::style::{ComputedStyle, StyledDocument};
@@ -397,6 +398,11 @@ struct Open {
     /// How the box's width follows the page area, for a block box whose width is
     /// resolved again on a page with another width; `None` keeps its width.
     resize: Option<Resize>,
+    /// With `box-decoration-break: clone`, its top and bottom edges (border and
+    /// padding), repeated on every fragment.
+    clone: Option<(f32, f32)>,
+    /// How many times the box broke.
+    breaks: u32,
 }
 
 /// A footnote of a line: the text offset of its call, its fragments and its height.
@@ -429,6 +435,9 @@ struct Flow {
     next_name: Option<String>,
     /// Bottom of the page area (infinite when not fragmentable).
     limit: f32,
+    /// Space kept at the bottom of the page for the bottom edges of open boxes with
+    /// `box-decoration-break: clone` (already taken from `limit`).
+    reserved: f32,
     /// Current block position, from the page top.
     y: f32,
     margin: Margin,
@@ -528,6 +537,7 @@ impl Flow {
             } else {
                 f32::INFINITY
             },
+            reserved: 0.0,
             y: geometry.area_top(),
             margin: Margin::default(),
             stack: Vec::new(),
@@ -781,6 +791,7 @@ impl Flow {
         } else {
             self.y
         };
+        let mut y = y;
         let mut closed: Option<Fragment> = None;
         for open in self.stack.iter_mut().rev() {
             // A box with nothing placed yet starts on the next page.
@@ -789,13 +800,16 @@ impl Flow {
             };
             let mut children = std::mem::take(&mut open.children);
             children.extend(closed.take());
+            // A cloned box ends with its bottom edge, below its content.
+            let (clone_top, clone_bottom) = open.clone.unwrap_or_default();
+            let end = y + clone_bottom;
             closed = Some(Fragment {
                 id: open.id,
                 rect: Rect {
                     x: open.x,
                     y: start,
                     width: open.width,
-                    height: (y - start).max(0.0),
+                    height: (end - start).max(0.0),
                 },
                 kind: FragmentKind::Box,
                 children,
@@ -803,7 +817,10 @@ impl Flow {
                 continues_after: true,
                 repeated: false,
             });
-            open.consumed += (y - start).max(0.0);
+            // (Only a cloned box knows its top edge on the first page.)
+            open.consumed += (y - start - clone_top).max(0.0);
+            open.breaks += 1;
+            y = end;
         }
         self.roots.extend(closed);
         self.place_footnotes();
@@ -821,7 +838,7 @@ impl Flow {
         self.geometry = self.page_geometry(page_rules, index + 1, false);
         self.blank = false;
         self.limit = if self.pages.len() < MAX_FRAGMENTAINERS {
-            self.geometry.area_top() + self.geometry.content_height()
+            self.geometry.area_top() + self.geometry.content_height() - self.reserved
         } else {
             // Enough pages: the rest of the content goes on this one.
             f32::INFINITY
@@ -836,8 +853,35 @@ impl Flow {
             if open.start.is_some() {
                 open.start = Some(self.y);
                 open.continues_before = true;
+                // A cloned box starts with its top edge again.
+                if let Some((top, _)) = open.clone {
+                    self.y += top;
+                }
             }
         }
+    }
+
+    /// Opens a box: a cloned one keeps room for its bottom edge on every page.
+    fn push_open(&mut self, open: Open) {
+        if let Some((_, bottom)) = open.clone
+            && self.fragmentable
+        {
+            self.limit -= bottom;
+            self.reserved += bottom;
+        }
+        self.stack.push(open);
+    }
+
+    /// Closes the innermost open box.
+    fn pop_open(&mut self) -> Open {
+        let open = self.stack.pop().expect("open box");
+        if let Some((_, bottom)) = open.clone
+            && self.fragmentable
+        {
+            self.limit += bottom;
+            self.reserved -= bottom;
+        }
+        open
     }
 
     /// Whether a `break-before`/`break-after` value forces a break in this flow: page
@@ -936,7 +980,7 @@ impl Flow {
         let old_top = self.geometry.area_top();
         self.name = name;
         self.geometry = self.page_geometry(page_rules, index, self.blank);
-        self.limit = self.area_bottom() - self.footnote_height();
+        self.limit = self.area_bottom() - self.footnote_height() - self.reserved;
         let dy = self.geometry.area_top() - old_top;
         self.y += dy;
         for open in &mut self.stack {
@@ -1011,6 +1055,15 @@ struct Horizontal {
     padding: Edges,
     /// Content-box width.
     content: f32,
+}
+
+/// The top and bottom edges (border and padding) a box with `box-decoration-break:
+/// clone` repeats on every fragment.
+fn cloned_edges(s: &ComputedStyle, h: &Horizontal) -> Option<(f32, f32)> {
+    (s.box_decoration_break == BoxDecorationBreak::Clone).then_some((
+        h.border.top + h.padding.top,
+        h.border.bottom + h.padding.bottom,
+    ))
 }
 
 impl Horizontal {
@@ -1585,7 +1638,7 @@ impl Engine<'_> {
             0.0
         };
         let content_x = x + h.border.left + h.padding.left;
-        flow.stack.push(Open {
+        flow.push_open(Open {
             id,
             x,
             width: border_box_width,
@@ -1600,6 +1653,8 @@ impl Engine<'_> {
                 content_x,
                 content_width: h.content,
             }),
+            clone: cloned_edges(&s, &h),
+            breaks: 0,
         });
         let depth = flow.stack.len() - 1;
         let outer_bfc = bfc_root.then(|| flow.enter_bfc());
@@ -1683,8 +1738,13 @@ impl Engine<'_> {
         let open = flow
             .stack
             .last()
-            .map(|o| (o.start, o.consumed, o.continues_before));
-        let (start, consumed, continued) = open.unwrap_or((None, 0.0, false));
+            .map(|o| (o.start, o.consumed, o.continues_before, o.breaks));
+        let (start, consumed, continued, breaks) = open.unwrap_or((None, 0.0, false, 0));
+        // A cloned border box's height covers the edges of every fragment.
+        let per_break = match flow.stack.last().and_then(|o| o.clone) {
+            Some((t, b)) if s.box_sizing == BoxSizing::BorderBox => t + b,
+            _ => 0.0,
+        };
         let fixes_height = height.is_some() || min_height > 0.0;
         if bfc_root || bottom_edge > 0.0 || fixes_height {
             if start.is_none() {
@@ -1693,10 +1753,17 @@ impl Engine<'_> {
             flow.resolve_margin();
         }
         if let Some(start) = start.or(fixes_height.then_some(flow.y)) {
-            let content_top = if continued { start } else { start + top_edge };
+            let clone_top = flow.stack.last().and_then(|o| o.clone).map_or(0.0, |c| c.0);
+            let content_top = if continued {
+                start + clone_top
+            } else {
+                start + top_edge
+            };
             let content_so_far = consumed + (flow.y - content_top);
             let target = match height {
-                Some(h) => h.max(min_height).min(max_height.max(min_height)),
+                Some(h) => (h - breaks as f32 * per_break)
+                    .max(min_height)
+                    .min(max_height.max(min_height)),
                 None => content_so_far
                     .max(min_height)
                     .min(max_height.max(min_height)),
@@ -1711,6 +1778,9 @@ impl Engine<'_> {
                 extra -= flow.remaining();
                 flow.y = flow.limit;
                 flow.page_break(self.page_rules);
+                if height.is_some() {
+                    extra -= per_break;
+                }
             }
             flow.y += extra.max(0.0);
             if extra > 0.0 {
@@ -1723,7 +1793,7 @@ impl Engine<'_> {
             flow.placed = true;
         }
 
-        let open = flow.stack.pop().expect("open box");
+        let open = flow.pop_open();
         let start = open.start.unwrap_or(flow.y);
         flow.push_fragment(Fragment {
             id,

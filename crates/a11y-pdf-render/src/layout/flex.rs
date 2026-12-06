@@ -22,7 +22,7 @@ use taffy::{
 use super::pieces::Piece;
 use super::{
     BreakBetween, BreakInside, Engine, Flow, Fragment, FragmentKind, Open, Rect, border_widths,
-    lpa, paddings,
+    cloned_edges, lpa, paddings,
 };
 use crate::boxes::{BoxId, BoxKind};
 use crate::style::grid::{GridLine, Repeat, TrackBreadth, TrackList, TrackListItem, TrackSize};
@@ -828,7 +828,8 @@ impl Engine<'_> {
                 flow.page_break(self.page_rules);
             }
         }
-        flow.stack.push(Open {
+        let clone = cloned_edges(&s, &h);
+        flow.push_open(Open {
             id,
             x,
             width,
@@ -837,6 +838,8 @@ impl Engine<'_> {
             continues_before: false,
             children: Vec::new(),
             resize: None,
+            clone,
+            breaks: 0,
         });
         flow.resolve_margin();
         flow.y += head;
@@ -844,13 +847,15 @@ impl Engine<'_> {
         self.place_pieces(flow, pieces, &[], &[], head);
 
         // The rest of the container: free space at the end, padding and border.
-        let mut tail = (height - bottom).max(0.0);
+        // A cloned bottom edge has its room kept on every page.
+        let kept = clone.map_or(0.0, |c| c.1);
+        let mut tail = (height - bottom - kept).max(0.0);
         while flow.fragmentable && tail > 0.0 && flow.y + tail > flow.limit + 0.01 {
             tail -= flow.remaining();
             flow.y = flow.limit;
             flow.page_break(self.page_rules);
         }
-        flow.y += tail;
+        flow.y += tail + kept;
         // Content pushed down by breaks makes the container taller, unless its height
         // is fixed (`height` or `max-height`): then the content overflows it.
         let fixed = !matches!(s.height, LengthPercentageAuto::Auto)
@@ -865,7 +870,7 @@ impl Engine<'_> {
             }
         }
 
-        let open = flow.stack.pop().expect("open container");
+        let open = flow.pop_open();
         let start = open.start.unwrap_or(flow.y);
         flow.push_fragment(Fragment {
             id,

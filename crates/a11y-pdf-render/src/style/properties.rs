@@ -459,6 +459,16 @@ keywords! {
 }
 
 keywords! {
+    /// `box-decoration-break`.
+    BoxDecorationBreak {
+        /// `slice`.
+        Slice = "slice",
+        /// `clone`.
+        Clone = "clone",
+    }
+}
+
+keywords! {
     /// `border-collapse`.
     BorderCollapse {
         /// `separate`.
@@ -1483,6 +1493,7 @@ longhands! {
     "column-wrap" => column_wrap: ColumnWrap = ColumnWrap::Auto, false, ColumnWrap::parse;
     "column-fill" => column_fill: ColumnFill = ColumnFill::Balance, false, ColumnFill::parse;
     "column-span" => column_span: ColumnSpan = ColumnSpan::None, false, ColumnSpan::parse;
+    "box-decoration-break" => box_decoration_break: BoxDecorationBreak = BoxDecorationBreak::Slice, false, BoxDecorationBreak::parse;
     "column-rule-width" => column_rule_width: f32 = 3.0, false, border_width;
     "column-rule-style" => column_rule_style: BorderStyle = BorderStyle::None, false, BorderStyle::parse;
     "column-rule-color" => column_rule_color: Option<Rgba> = None, false, |i: &mut Parser, c: &ComputeContext| {

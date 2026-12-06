@@ -15,7 +15,8 @@ use super::{
 use crate::boxes::{BoxId, BoxKind};
 use crate::style::ComputedStyle;
 use crate::style::properties::{
-    BorderCollapse, BoxSizing, BreakBetween, CaptionSide, Display, TableLayout, VerticalAlign,
+    BorderCollapse, BoxDecorationBreak, BoxSizing, BreakBetween, CaptionSide, Display, TableLayout,
+    VerticalAlign,
 };
 use crate::style::values::LengthPercentageAuto;
 
@@ -914,7 +915,7 @@ impl Engine<'_> {
                 flow.page_break(self.page_rules);
             }
         }
-        flow.stack.push(Open {
+        flow.push_open(Open {
             id,
             x,
             width: table_width,
@@ -923,15 +924,25 @@ impl Engine<'_> {
             continues_before: false,
             children: Vec::new(),
             resize: None,
+            // A cloned table repeats its border and padding.
+            clone: (s.box_decoration_break == BoxDecorationBreak::Clone)
+                .then_some((head, padding.bottom + border.bottom)),
+            breaks: 0,
         });
         flow.resolve_margin();
         flow.y += head;
         flow.placed = true;
 
-        self.place_pieces(flow, body, &header, &footer, head);
+        // Continuation pages start below the cloned edge.
+        let page_head = flow
+            .stack
+            .last()
+            .and_then(|o| o.clone)
+            .map_or(head, |c| c.0);
+        self.place_pieces(flow, body, &header, &footer, page_head.max(head));
         flow.y += tail;
 
-        let open = flow.stack.pop().expect("open table");
+        let open = flow.pop_open();
         let start = open.start.unwrap_or(flow.y);
         flow.push_fragment(Fragment {
             id,

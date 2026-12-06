@@ -32,9 +32,11 @@ use crate::layout::{
     Fragment, FragmentKind, LayoutOptions, PagedLayout, border_widths, layout_document,
     layout_margin_boxes, paddings, targets,
 };
-use crate::style::properties::{BorderCollapse, BorderStyle, Float, Position, Visibility};
+use crate::style::properties::{
+    BorderCollapse, BorderStyle, BoxDecorationBreak, Float, Position, Visibility,
+};
 use crate::style::values::Rgba;
-use crate::style::{StyleOptions, StyledDocument, style_document};
+use crate::style::{ComputedStyle, StyleOptions, StyledDocument, style_document};
 use crate::tagging::{AccessibilityIssue, Severity, Tagger};
 use crate::text::{FontDb, FontFaceDiagnostics, GlyphRun, LineItem, TextContext};
 
@@ -645,8 +647,13 @@ impl Painter<'_, '_> {
                     (r.x - far, r.width + 2.0 * far)
                 };
                 let (y, h) = if clip_y {
-                    let top = if f.continues_before { 0.0 } else { border.top };
-                    let bottom = if f.continues_after {
+                    let clone = cloned(s, f);
+                    let top = if f.continues_before && !clone {
+                        0.0
+                    } else {
+                        border.top
+                    };
+                    let bottom = if f.continues_after && !clone {
                         0.0
                     } else {
                         border.bottom
@@ -738,9 +745,18 @@ impl Painter<'_, '_> {
         let w = border_widths(s);
         let r = f.rect;
         let color = |c: Option<Rgba>| c.unwrap_or(s.color);
-        // Sliced boxes have no border where they continue.
-        let top = if f.continues_before { 0.0 } else { w.top };
-        let bottom = if f.continues_after { 0.0 } else { w.bottom };
+        // Sliced boxes have no border where they continue; cloned ones repeat it.
+        let clone = cloned(s, f);
+        let top = if f.continues_before && !clone {
+            0.0
+        } else {
+            w.top
+        };
+        let bottom = if f.continues_after && !clone {
+            0.0
+        } else {
+            w.bottom
+        };
         let sides = [
             (
                 top,
@@ -1208,6 +1224,12 @@ fn percent_decode(s: &str) -> Vec<u8> {
         }
     }
     out
+}
+
+/// Whether a fragment repeats its box's edges (`box-decoration-break: clone`); an
+/// empty continuation (overflow alone) has none.
+fn cloned(s: &ComputedStyle, f: &Fragment) -> bool {
+    s.box_decoration_break == BoxDecorationBreak::Clone && f.rect.height > 0.0
 }
 
 #[cfg(test)]
