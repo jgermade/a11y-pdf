@@ -179,6 +179,7 @@ pub fn layout_document(
         options,
         page_rules: &doc.page_rules,
         forced_width: HashMap::new(),
+        positioned_basis: HashMap::new(),
         slices: HashMap::new(),
         icb_height: 0.0,
     };
@@ -439,6 +440,11 @@ struct Open {
     clone: Option<(f32, f32)>,
     /// How many times the box broke.
     breaks: u32,
+    /// With a fixed height, its content-box height: content past it overflows, and
+    /// the box's fragments end there.
+    cap: Option<f32>,
+    /// Its top border and padding on its first fragment.
+    top_edge: f32,
 }
 
 /// A footnote of a line: the text offset of its call, its fragments and its height.
@@ -842,13 +848,35 @@ impl Flow {
             // A cloned box ends with its bottom edge, below its content.
             let (clone_top, clone_bottom) = open.clone.unwrap_or_default();
             let end = y + clone_bottom;
+            // A box of fixed height ends there, even if its content goes on.
+            let content_top = start
+                + if open.continues_before {
+                    clone_top
+                } else {
+                    open.top_edge
+                };
+            let placed = match open.cap {
+                Some(cap) => {
+                    let used = if open.breaks > 0 {
+                        (open.consumed - open.top_edge).max(0.0)
+                    } else {
+                        0.0
+                    };
+                    (y - content_top).min((cap - used).max(0.0))
+                }
+                None => y - start - clone_top,
+            };
+            let bottom = match open.cap {
+                Some(_) => content_top + placed.max(0.0),
+                None => end,
+            };
             closed = Some(Fragment {
                 id: open.id,
                 rect: Rect {
                     x: open.x,
                     y: start,
                     width: open.width,
-                    height: (end - start).max(0.0),
+                    height: (bottom - start).max(0.0),
                 },
                 kind: FragmentKind::Box,
                 children,
@@ -857,7 +885,11 @@ impl Flow {
                 repeated: false,
             });
             // (Only a cloned box knows its top edge on the first page.)
-            open.consumed += (y - start - clone_top).max(0.0);
+            // (Counted from the top of the fragment, as the box's end expects.)
+            open.consumed += match open.cap {
+                Some(_) => placed.max(0.0) + (content_top - start - clone_top),
+                None => placed.max(0.0),
+            };
             open.breaks += 1;
             y = end;
         }
@@ -1154,6 +1186,9 @@ struct Engine<'a> {
     page_rules: &'a [PageRule],
     /// Border-box widths imposed on boxes (table cells get their column widths).
     forced_width: HashMap<BoxId, f32>,
+    /// The height of the containing block of absolutely positioned boxes being placed,
+    /// for their percentage heights.
+    positioned_basis: HashMap<BoxId, f32>,
     /// Boxes split around spanners, in the column set being laid out.
     slices: HashMap<BoxId, multicol::Slice>,
     /// The height of the initial containing block: the first page area.
@@ -1195,7 +1230,10 @@ impl Engine<'_> {
         };
         // Positioned boxes resolve theirs against their containing block
         // ([`positioned`]).
-        if self.tree.get(id).is_out_of_flow() || self.tree.get(parent).is_out_of_flow() {
+        if self.tree.get(id).is_out_of_flow() {
+            return self.positioned_basis.get(&id).copied();
+        }
+        if self.tree.get(parent).is_out_of_flow() && !self.positioned_basis.contains_key(&parent) {
             return None;
         }
         let s = &self.tree.get(parent).style;
@@ -1843,6 +1881,27 @@ impl Engine<'_> {
             0.0
         };
         let content_x = x + h.border.left + h.padding.left;
+        // The content-box height of a box whose height does not follow its content
+        // (with `min-height`, `max-height` as for the used height below).
+        let cap = (last && s.box_decoration_break != BoxDecorationBreak::Clone)
+            .then(|| {
+                let edges = h.border.top + h.padding.top + h.border.bottom + h.padding.bottom;
+                let content = |v: f32| match s.box_sizing {
+                    BoxSizing::ContentBox => v,
+                    BoxSizing::BorderBox => (v - edges).max(0.0),
+                };
+                let min = self.used_height(id, &s.min_height).map_or(0.0, content);
+                let max = match &s.max_height {
+                    MaxSize::Value(l) if !l.has_percentage() => content(l.px),
+                    _ => f32::INFINITY,
+                };
+                match self.used_height(id, &s.height) {
+                    Some(v) => Some(content(v).min(max).max(min)),
+                    None if max.is_finite() => Some(max.max(min)),
+                    None => None,
+                }
+            })
+            .flatten();
         flow.push_open(Open {
             id,
             x,
@@ -1860,6 +1919,8 @@ impl Engine<'_> {
             }),
             clone: cloned_edges(&s, &h),
             breaks: 0,
+            cap,
+            top_edge,
         });
         let depth = flow.stack.len() - 1;
         let outer_bfc = bfc_root.then(|| flow.enter_bfc());

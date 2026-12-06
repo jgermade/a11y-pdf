@@ -61,6 +61,10 @@ pub(super) struct Region {
     /// The offset of the top of the column in the content of the container, laid out as
     /// one tall column.
     pub start: f32,
+    /// Whether content past the last column overflows into more columns beside it (the
+    /// container has a fixed height or column height, or is inside another
+    /// multi-column container).
+    pub overflows: bool,
 }
 
 /// The content of a multi-column container laid out in columns.
@@ -143,6 +147,7 @@ enum Part {
 }
 
 /// The columns of a multi-column container, shared by its column sets.
+#[derive(Clone, Copy)]
 struct ColumnSet {
     id: BoxId,
     content_x: f32,
@@ -245,9 +250,13 @@ impl Engine<'_> {
             return;
         }
         // With spanners, the column sets take the height of their content; those before
-        // a spanner are balanced (section 7.1).
+        // a spanner are balanced (section 7.1). With `column-fill: auto`, the last set
+        // fills the height left in a container of fixed height.
+        let limit = set.limit;
         set.limit = None;
         set.fixed = None;
+        flow.resolve_margin();
+        let (top, top_page) = (flow.y, flow.pages.len());
         let n = parts.len();
         for (i, part) in parts.into_iter().enumerate() {
             match part {
@@ -255,6 +264,13 @@ impl Engine<'_> {
                     let keys: Vec<BoxId> = slices.keys().copied().collect();
                     self.slices.extend(slices);
                     let balance = balance || i + 1 < n;
+                    let set = match limit {
+                        Some(l) if !balance && flow.pages.len() == top_page => ColumnSet {
+                            limit: Some((l - (flow.y - top)).max(0.0)),
+                            ..set
+                        },
+                        _ => set,
+                    };
                     self.column_set(flow, &set, Content::Blocks(&items), balance, &mut start);
                     for k in keys {
                         self.slices.remove(&k);
@@ -583,6 +599,7 @@ impl Engine<'_> {
                         height: tall,
                     },
                     start: *start,
+                    overflows: limit.is_some() || column_height.is_some() || flow.columns.is_some(),
                 });
                 *start += tall;
             }

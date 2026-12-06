@@ -174,6 +174,53 @@ fn an_absolute_box_continues_in_the_next_column() {
 }
 
 #[test]
+fn an_absolute_box_overflows_into_columns_beside_the_last() {
+    // Two columns of 100px; the box starts in the second and goes on in a third, as
+    // tall, beside it.
+    let html = r#"<div style="columns: 2; column-fill: auto; gap: 0; width: 100px; height: 100px">
+        <div style="position: relative">
+          <div id="abs" style="position: absolute; top: 150px; width: 50px; height: 150px"></div>
+        </div></div>"#;
+    let a = boxes(html, "abs");
+    let parts: Vec<(f32, f32, f32)> = a.iter().map(|b| (b.2, b.3, b.5)).collect();
+    assert_eq!(parts, [(100.0, 100.0, 50.0), (150.0, 50.0, 100.0)]);
+}
+
+#[test]
+fn a_fragmented_containing_block_is_as_tall_as_its_fragments() {
+    // `bottom: 0` is against the end of the 150px box, in the second column.
+    let html = r#"<div style="columns: 2; column-fill: auto; gap: 0; width: 100px; height: 100px">
+        <div style="position: relative; height: 150px">
+          <div id="abs" style="position: absolute; bottom: 0; width: 50px; height: 20px"></div>
+        </div></div>"#;
+    let a = boxes(html, "abs");
+    assert_eq!((a[0].2, a[0].3), (100.0, 80.0), "{a:?}");
+}
+
+#[test]
+fn a_fixed_box_in_a_transform_is_positioned_in_it() {
+    let html = r#"<div style="height: 20px"></div>
+        <div style="transform: translateX(0); height: 50px">
+          <div id="fixed" style="position: fixed; top: 10px; width: 10px; height: 10px"></div>
+        </div><div style="break-before: page"></div>"#;
+    let f = boxes(html, "fixed");
+    // Once, below the top of the transformed box, not on every page.
+    assert_eq!(f.len(), 1, "{f:?}");
+    assert_eq!((f[0].1, f[0].3), (0, 80.0));
+}
+
+#[test]
+fn a_box_of_fixed_height_ends_in_its_column() {
+    // The content overflows the 50px box: its fragments stop where its height ends.
+    let html = r#"<div style="columns: 3; column-fill: auto; gap: 0; width: 150px; height: 100px">
+        <div style="height: 80px"></div>
+        <div id="box" style="height: 50px"><div style="height: 200px"></div></div></div>"#;
+    let b = boxes(html, "box");
+    let heights: Vec<f32> = b.iter().map(|b| b.5).collect();
+    assert_eq!(heights, [20.0, 30.0, 0.0], "{b:?}");
+}
+
+#[test]
 fn a_table_is_at_least_as_tall_as_its_height() {
     let html = r#"<div id="t" style="display: table; height: 100px; border: 5px solid">
         <div style="display: table-cell">x</div></div>"#;

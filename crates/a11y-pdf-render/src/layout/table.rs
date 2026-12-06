@@ -928,6 +928,8 @@ impl Engine<'_> {
             clone: (s.box_decoration_break == BoxDecorationBreak::Clone)
                 .then_some((head, padding.bottom + border.bottom)),
             breaks: 0,
+            cap: None,
+            top_edge: 0.0,
         });
         flow.resolve_margin();
         flow.y += head;

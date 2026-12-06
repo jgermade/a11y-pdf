@@ -810,6 +810,19 @@ pub struct Contain {
     pub style: bool,
 }
 
+/// `transform`: only whether there is one (it makes a containing block for positioned
+/// descendants); the transform itself is not applied.
+fn transform<'i>(input: &mut Parser<'i>, _ctx: &ComputeContext) -> PResult<bool> {
+    if input.try_parse(|i| i.expect_ident_matching("none")).is_ok() {
+        return Ok(false);
+    }
+    let mut any = false;
+    while input.next().is_ok() {
+        any = true;
+    }
+    if any { Ok(true) } else { err() }
+}
+
 fn contain<'i>(input: &mut Parser<'i>, _ctx: &ComputeContext) -> PResult<Contain> {
     let mut c = Contain::default();
     let first = ident(input)?;
@@ -1472,6 +1485,7 @@ longhands! {
     "color" => color: Rgba = Rgba::BLACK, true, color_property;
     "background-color" => background_color: Rgba = Rgba::TRANSPARENT, false, rgba;
     "opacity" => opacity: f32 = 1.0, false, opacity;
+    "transform" => transform: bool = false, false, transform;
     "visibility" => visibility: Visibility = Visibility::Visible, true, Visibility::parse;
     "font-family" => font_family: Vec<String> = vec!["serif".to_owned()], true, font_family;
     "font-size" => font_size: f32 = 16.0, true, font_size;
@@ -1612,7 +1626,13 @@ impl ComputedStyle {
     /// Whether the box is the containing block of its absolutely positioned
     /// descendants: it is positioned, or has layout or paint containment.
     pub fn contains_positioned(&self) -> bool {
-        self.position != Position::Static || self.contain.layout || self.contain.paint
+        self.position != Position::Static || self.contains_fixed()
+    }
+
+    /// Whether the box is the containing block of its fixed positioned descendants: with
+    /// a transform or layout or paint containment.
+    pub fn contains_fixed(&self) -> bool {
+        self.transform || self.contain.layout || self.contain.paint
     }
 
     /// Whether the box is monolithic in the block direction (CSS Fragmentation 3,
