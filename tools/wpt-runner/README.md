@@ -16,6 +16,7 @@ cargo run --release -p wpt-runner        # run, compare with expectations.json
   margins. Other reftests get a page the size of the WPT viewport (800px × 600px, no
   margins). The test's own `@page` rules win over both.
 - Resources load from the checkout only (`/` is its root); network URLs do not load.
+  The Ahem test font (`fonts/Ahem.ttf`) is installed, as WPT expects of a system font.
 - Suites: `css/css-page`, `css/css-break` and `css/css-content` (`--suite` to choose).
   `css/css-gcpm` has no reftests.
 

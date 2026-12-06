@@ -194,16 +194,23 @@ pub fn page_geometry_named(
         color: style.color,
     };
     let mut longhands = Vec::new();
-    let mut sized = false;
-    for (_, _, _, d) in matching {
+    // Cascade positions of the last `size`, `width` and `height`: the later of `size`
+    // and `width`/`height` sizes the page.
+    let (mut size_at, mut width_at, mut height_at) = (None, None, None);
+    for (at, (_, _, _, d)) in matching.into_iter().enumerate() {
         let name = d.name.to_ascii_lowercase();
         if name == "size" {
             if let Some((w, h)) = parse_size(&d.value) {
                 geometry.width = w;
                 geometry.height = h;
-                sized = !d.value.trim().eq_ignore_ascii_case("auto");
+                size_at = (!d.value.trim().eq_ignore_ascii_case("auto")).then_some(at);
             }
             continue;
+        }
+        match name.as_str() {
+            "width" => width_at = Some(at),
+            "height" => height_at = Some(at),
+            _ => {}
         }
         let expanded =
             shorthands::expand(&name, &d.value).unwrap_or_else(|| vec![(name, d.value.clone())]);
@@ -285,14 +292,17 @@ pub fn page_geometry_named(
     geometry.padding = [padding.top, padding.right, padding.bottom, padding.left];
     geometry.background = style.background_color;
     geometry.visible = style.visibility == Visibility::Visible;
-    // Without a `size`, `width` and `height` give the page area (as Chromium does): the
-    // page is the area with its padding, border and margins.
-    if !sized {
+    // `width` and `height` give the page area (as in Chromium) unless a `size` comes
+    // after them: the page is then the area with its padding, border and margins.
+    {
+        let after_size = |at: Option<usize>| at.is_some_and(|a| size_at.is_none_or(|s| a > s));
         let fixed = |v: &LengthPercentageAuto| match v {
             LengthPercentageAuto::Value(l) if !l.has_percentage() && l.px >= 0.0 => Some(l.px),
             _ => None,
         };
-        if let Some(w) = fixed(&style.width) {
+        if after_size(width_at)
+            && let Some(w) = fixed(&style.width)
+        {
             geometry.width = geometry.margin_left
                 + geometry.margin_right
                 + geometry.border[1].width
@@ -301,7 +311,9 @@ pub fn page_geometry_named(
                 + geometry.padding[3]
                 + w;
         }
-        if let Some(h) = fixed(&style.height) {
+        if after_size(height_at)
+            && let Some(h) = fixed(&style.height)
+        {
             geometry.height = geometry.margin_top
                 + geometry.margin_bottom
                 + geometry.border[0].width
@@ -509,12 +521,15 @@ mod tests {
         assert_eq!(g.border[0].width, 5.0);
         assert_eq!(g.border[0].style, BorderStyle::Solid);
         assert!(g.background.a > 0.0 && g.visible);
-        // With `size`, `width` and `height` do not change the page.
+        // A later `size` wins over `width` and `height`; a later `width` over `size`.
         let rules =
-            pages("@page { size: 400px 300px; margin: 0; width: 10px; visibility: hidden }");
+            pages("@page { width: 10px; size: 400px 300px; margin: 0; visibility: hidden }");
         let g = page_geometry(&rules, 0, false);
         assert_eq!((g.width, g.content_width()), (400.0, 400.0));
         assert!(!g.visible);
+        let rules = pages("@page { size: 400px 300px; margin: 0 } @page { width: 10px }");
+        let g = page_geometry(&rules, 0, false);
+        assert_eq!((g.width, g.height), (10.0, 300.0));
         assert_eq!(parse_size("10%"), None);
     }
 }

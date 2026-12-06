@@ -20,12 +20,13 @@ use std::sync::Arc;
 
 use super::page::rule_applies;
 use super::{
-    Engine, Flow, Fragment, FragmentKind, LayoutOptions, PagedLayout, Rect, box_pages, lpa,
+    Engine, Flow, Fragment, FragmentKind, LayoutOptions, PagedLayout, Rect, border_widths,
+    box_pages, lpa, paddings,
 };
 use crate::boxes::{BoxId, BoxKind, BoxTree, LayoutBox, Split, StringAssignment, counter_style};
 use crate::css::Declaration;
 use crate::style::properties::{
-    self, ComputeContext, Content, ContentItem, Display, VerticalAlign,
+    self, BoxSizing, ComputeContext, Content, ContentItem, Display, VerticalAlign,
 };
 use crate::style::shorthands;
 use crate::style::values::LengthContext;
@@ -245,15 +246,21 @@ pub fn layout_margin_boxes(
             ),
         ] {
             let ids = names.map(|n| boxes.get(n).copied());
-            let sizes = ids.map(|id| id.map(|id| engine.max_content_width(id)));
-            let spans = distribute(middle_width, sizes);
+            let fixed =
+                ids.map(|id| id.and_then(|id| engine.declared_size(id, true, middle_width)));
+            let sizes = [0, 1, 2]
+                .map(|i| ids[i].map(|id| fixed[i].unwrap_or_else(|| engine.max_content_width(id))));
+            let spans = distribute(middle_width, sizes, fixed.map(|f| f.is_some()));
+            let top = y == 0.0;
             for (id, (start, size)) in ids.into_iter().zip(spans) {
                 if let Some(id) = id {
+                    // A declared height places the box against the page area.
+                    let height = engine.declared_size(id, false, h).unwrap_or(h);
                     let area = Rect {
                         x: g.margin_left + start,
-                        y,
+                        y: if top { y + h - height } else { y },
                         width: size,
-                        height: h,
+                        height,
                     };
                     placed.push(engine.place_margin_box(id, area));
                 }
@@ -273,14 +280,23 @@ pub fn layout_margin_boxes(
             ),
         ] {
             let ids = names.map(|n| boxes.get(n).copied());
-            let sizes = ids.map(|id| id.map(|id| engine.content_height(id, w)));
-            let spans = distribute(middle_height, sizes);
-            for (id, (start, size)) in ids.into_iter().zip(spans) {
-                if let Some(id) = id {
+            let left = x == 0.0;
+            // A declared width places the box against the page area.
+            let widths = ids.map(|id| id.map(|id| engine.declared_size(id, true, w).unwrap_or(w)));
+            let fixed =
+                ids.map(|id| id.and_then(|id| engine.declared_size(id, false, middle_height)));
+            let sizes = [0, 1, 2].map(|i| {
+                ids[i].map(|id| {
+                    fixed[i].unwrap_or_else(|| engine.content_height(id, widths[i].unwrap_or(w)))
+                })
+            });
+            let spans = distribute(middle_height, sizes, fixed.map(|f| f.is_some()));
+            for ((id, width), (start, size)) in ids.into_iter().zip(widths).zip(spans) {
+                if let (Some(id), Some(width)) = (id, width) {
                     let area = Rect {
-                        x,
+                        x: if left { x + w - width } else { x },
                         y: g.margin_top + start,
-                        width: w,
+                        width,
                         height: size,
                     };
                     placed.push(engine.place_margin_box(id, area));
@@ -301,9 +317,10 @@ pub fn layout_margin_boxes(
 
 /// Splits `avail` among the start, center and end boxes of a margin edge (`None` when
 /// not generated), from their preferred sizes (section 5.3.2, with the max-content
-/// sizes as flex basis for both growing and shrinking). Returns each box's offset and
-/// size along the edge.
-fn distribute(avail: f32, sizes: [Option<f32>; 3]) -> [(f32, f32); 3] {
+/// sizes as flex basis for both growing and shrinking). A `fixed` size (declared
+/// `width` or `height`) is kept; the boxes with `auto` sizes share what is left.
+/// Returns each box's offset and size along the edge.
+fn distribute(avail: f32, sizes: [Option<f32>; 3], fixed: [bool; 3]) -> [(f32, f32); 3] {
     let avail = avail.max(0.0);
     let flex = |basis: f32, total: f32, space: f32| {
         if total > 0.0 {
@@ -313,7 +330,23 @@ fn distribute(avail: f32, sizes: [Option<f32>; 3]) -> [(f32, f32); 3] {
         }
     };
     let [a, b, c] = sizes;
+    let [fa, fb, fc] = fixed;
     let (wa, wb, wc) = match b {
+        Some(b) if fb || fa || fc => {
+            // Declared sizes: the center box keeps its own or takes what the wider side
+            // box leaves on both sides; auto side boxes take what the center leaves.
+            let side = a
+                .filter(|_| fa)
+                .unwrap_or(0.0)
+                .max(c.filter(|_| fc).unwrap_or(0.0));
+            let wb = if fb { b } else { (avail - 2.0 * side).max(0.0) };
+            let rest = ((avail - wb) / 2.0).max(0.0);
+            (
+                a.filter(|_| fa).unwrap_or(rest),
+                wb,
+                c.filter(|_| fc).unwrap_or(rest),
+            )
+        }
         Some(b) => {
             // The center box is centered: it shares the space with an imaginary box
             // twice as wide as the wider side box.
@@ -327,6 +360,13 @@ fn distribute(avail: f32, sizes: [Option<f32>; 3]) -> [(f32, f32); 3] {
             (ws, wb, ws)
         }
         None => match (a, c) {
+            (Some(a), Some(c)) if fa || fc => match (fa, fc) {
+                (true, true) => (a, 0.0, c),
+                (true, false) => (a, 0.0, (avail - a).max(0.0)),
+                _ => ((avail - c).max(0.0), 0.0, c),
+            },
+            (Some(a), None) if fa => (a, 0.0, avail),
+            (None, Some(c)) if fc => (avail, 0.0, c),
             (Some(a), Some(c)) => {
                 let wa = flex(a, a + c, avail).min(avail);
                 (wa, 0.0, avail - wa)
@@ -577,6 +617,32 @@ impl Engine<'_> {
         self.horizontal(id, 1.0e6, true).border_box()
     }
 
+    /// The size of a margin box with a declared `width` (`horizontal`) or `height`,
+    /// resolved against `reference`: its border box and margins. `None` when `auto`.
+    fn declared_size(&self, id: BoxId, horizontal: bool, reference: f32) -> Option<f32> {
+        let s = &self.tree.get(id).style;
+        let size = lpa(if horizontal { &s.width } else { &s.height }, reference)?;
+        let b = border_widths(s);
+        let p = paddings(s, reference);
+        let margin = |v| lpa(v, reference).unwrap_or(0.0);
+        let (extra, margins) = if horizontal {
+            (
+                b.left + b.right + p.left + p.right,
+                margin(&s.margin_left) + margin(&s.margin_right),
+            )
+        } else {
+            (
+                b.top + b.bottom + p.top + p.bottom,
+                margin(&s.margin_top) + margin(&s.margin_bottom),
+            )
+        };
+        let border_box = match s.box_sizing {
+            BoxSizing::ContentBox => size.max(0.0) + extra,
+            BoxSizing::BorderBox => size.max(extra),
+        };
+        Some(border_box + margins)
+    }
+
     /// The border-box height of a margin box laid out in an area `width` wide.
     fn content_height(&mut self, id: BoxId, width: f32) -> f32 {
         self.lay_out_margin_box(id, width).rect.height
@@ -611,7 +677,13 @@ impl Engine<'_> {
         let (ml, mr) = (margin(&s.margin_left), margin(&s.margin_right));
         let (mt, mb) = (margin(&s.margin_top), margin(&s.margin_bottom));
         let mut f = self.lay_out_margin_box(id, area.width - ml - mr);
-        let height = (area.height - mt - mb).max(f.rect.height);
+        // A declared height is kept (the content may overflow it); otherwise the box
+        // grows to its content.
+        let height = if lpa(&s.height, area.height).is_some() {
+            (area.height - mt - mb).max(0.0)
+        } else {
+            (area.height - mt - mb).max(f.rect.height)
+        };
         let free = height - f.rect.height;
         let shift = match s.vertical_align {
             VerticalAlign::Keyword("top") => 0.0,
@@ -634,10 +706,10 @@ mod tests {
 
     #[test]
     fn distribute_centers_the_center_box() {
-        let [a, b, c] = distribute(300.0, [None, Some(50.0), None]);
+        let [a, b, c] = distribute(300.0, [None, Some(50.0), None], [false; 3]);
         assert_eq!(b, (0.0, 300.0));
         assert_eq!((a.1, c.1), (0.0, 0.0));
-        let [a, b, c] = distribute(300.0, [Some(40.0), Some(50.0), Some(20.0)]);
+        let [a, b, c] = distribute(300.0, [Some(40.0), Some(50.0), Some(20.0)], [false; 3]);
         // The center box grows in proportion with an imaginary 80-wide side box.
         assert!((b.1 - 300.0 * 50.0 / 130.0).abs() < 1e-3);
         assert!((b.0 - (300.0 - b.1) / 2.0).abs() < 1e-3);
@@ -647,11 +719,11 @@ mod tests {
 
     #[test]
     fn distribute_shares_between_two_side_boxes() {
-        let [a, _, c] = distribute(300.0, [Some(100.0), None, Some(50.0)]);
+        let [a, _, c] = distribute(300.0, [Some(100.0), None, Some(50.0)], [false; 3]);
         assert!((a.1 - 200.0).abs() < 1e-3);
         assert!((c.1 - 100.0).abs() < 1e-3);
         assert!((c.0 - 200.0).abs() < 1e-3);
-        let [a, _, _] = distribute(300.0, [Some(100.0), None, None]);
+        let [a, _, _] = distribute(300.0, [Some(100.0), None, None], [false; 3]);
         assert_eq!(a, (0.0, 300.0));
     }
 

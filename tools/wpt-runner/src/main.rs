@@ -19,6 +19,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use a11y_pdf_render::pdf::{RenderOptions, render_html};
+use a11y_pdf_render::text::FontDb;
 use clap::Parser;
 use hayro::hayro_interpret::InterpreterSettings;
 use hayro::hayro_syntax::Pdf;
@@ -494,8 +495,14 @@ fn render_pages(root: &Path, path: &str, print: bool) -> Result<Vec<Pixmap>, Str
     let html = with_page_style(&String::from_utf8_lossy(&html), print);
     let dir = file.parent().unwrap_or(root).to_owned();
     let load = |url: &str| load(root, &dir, url);
+    // WPT expects the Ahem test font to be installed, as a system font.
+    let mut fonts = FontDb::new();
+    if let Ok(ahem) = std::fs::read(root.join("fonts/Ahem.ttf")) {
+        fonts.add_font(ahem, Some("Ahem"), None, None);
+    }
     let options = RenderOptions {
         load: Some(&load),
+        fonts: Some(fonts),
         ..RenderOptions::default()
     };
     let out = render_html(&html, &options)?;
