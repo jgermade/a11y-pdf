@@ -119,8 +119,34 @@ fn rank(origin: Origin, important: bool) -> u8 {
 /// Collects the document's style sheets and computes the style of every element.
 pub fn style_document(document: Document, options: &StyleOptions) -> StyledDocument {
     let mut diagnostics = StyleDiagnostics::default();
-    let ua = Stylesheet::parse(USER_AGENT_CSS, &options.media);
-    let author = collect_author_sheets(&document, options, &mut diagnostics);
+    let mut author = collect_author_sheets(&document, options, &mut diagnostics);
+    // Viewport units and media features refer to the page area (CSS Paged Media 3,
+    // section 5.1, and Values 4: the initial containing block is the first page's page
+    // area). With `@page` rules, that is the area they give the first page; the style
+    // sheets are read again if it changes which of their `@media` rules apply.
+    let page_rules: Vec<PageRule> = author
+        .iter()
+        .flat_map(|s| s.page_rules.iter().cloned())
+        .collect();
+    let mut media = options.media;
+    if !page_rules.is_empty() {
+        let first = crate::layout::page_geometry(&page_rules, 0, false);
+        let area = MediaContext {
+            width: first.content_width(),
+            height: first.content_height(),
+        };
+        if area != media {
+            media = area;
+            let again = StyleOptions {
+                media,
+                stylesheets: options.stylesheets.clone(),
+                load: options.load,
+            };
+            diagnostics = StyleDiagnostics::default();
+            author = collect_author_sheets(&document, &again, &mut diagnostics);
+        }
+    }
+    let ua = Stylesheet::parse(USER_AGENT_CSS, &media);
 
     let mut rules = Vec::new();
     let mut order = 0;
@@ -151,7 +177,7 @@ pub fn style_document(document: Document, options: &StyleOptions) -> StyledDocum
         doc: &document,
         rules: &rules,
         index: &index,
-        media: options.media,
+        media,
         caches: SelectorCaches::default(),
         styles: vec![None; document.len()],
         customs: vec![None; document.len()],

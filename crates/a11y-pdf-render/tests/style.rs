@@ -410,3 +410,23 @@ fn table_headers_center_unless_an_alignment_is_inherited() {
     assert_eq!(style(&s, "c").text_align, TextAlign::Left);
     assert_eq!(style(&s, "d").text_align, TextAlign::Right);
 }
+
+#[test]
+fn viewport_units_and_media_features_use_the_page_area_of_page_rules() {
+    // A 400×300 page with 50px margins: a 300×200 page area.
+    let s = styled(
+        "<!doctype html><style>@page { size: 400px 300px; margin: 50px }
+           #a { height: 50vh; width: 10vw }
+           @media (max-width: 300px) { #a { margin-top: 3px } }</style><div id=a></div>",
+    );
+    let a = style(&s, "a");
+    assert_eq!(a.height, px(100.0));
+    assert_eq!(a.width, px(30.0));
+    assert_eq!(a.margin_top, px(3.0));
+    // Without page rules, the default page area (A4 with 2 cm margins) applies.
+    let s = styled("<!doctype html><style>#a { height: 100vh }</style><div id=a></div>");
+    let LengthPercentageAuto::Value(h) = style(&s, "a").height else {
+        panic!("a length")
+    };
+    assert!((h.px - 257.0 * 96.0 / 25.4).abs() < 0.01);
+}
