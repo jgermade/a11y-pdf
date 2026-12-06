@@ -299,3 +299,38 @@ fn grid_style_values() {
     assert_eq!(st.align_items, ItemAlign::Center);
     assert_eq!(st.justify_items, ItemAlign::End);
 }
+
+#[test]
+fn flex_items_split_inside_and_their_overflow_continues() {
+    let (s, tree, layout) = run(
+        "<div style='height: 200px'></div><div style='display: flex'>
+         <div class=i style='width: 50px; height: 10px'><div class=o style='height: 100px'></div></div>
+         <div class=j style='width: 50px; height: 100px'></div></div>",
+    );
+    // 60px are left on the first page: the 100px item splits there, and the content
+    // overflowing the 10px item continues on the next page.
+    let j = find(&layout, &s, &tree, "j");
+    assert_eq!(j.len(), 2);
+    assert_eq!((j[0].0, j[0].1.rect.height), (0, 60.0));
+    assert_eq!((j[1].0, j[1].1.rect.height), (1, 40.0));
+    let o = find(&layout, &s, &tree, "o");
+    assert_eq!(o.len(), 2);
+    assert_eq!((o[1].0, o[1].1.rect.y, o[1].1.rect.height), (1, 20.0, 40.0));
+}
+
+#[test]
+fn size_containment_makes_boxes_monolithic() {
+    let (s, tree, layout) = run(
+        "<div style='height: 200px'></div><div class=m style='contain: size; height: 100px'>
+         <p>text</p></div><div class=e style='contain: size'><p>gone</p></div>",
+    );
+    // It does not fit the 60px left: it moves to the next page whole.
+    let m = find(&layout, &s, &tree, "m");
+    assert_eq!(m.len(), 1);
+    assert_eq!(
+        (m[0].0, m[0].1.rect.y, m[0].1.rect.height),
+        (1, 20.0, 100.0)
+    );
+    // Sized as if empty.
+    assert_eq!(rects(&layout, &s, &tree, "e")[0].height, 0.0);
+}

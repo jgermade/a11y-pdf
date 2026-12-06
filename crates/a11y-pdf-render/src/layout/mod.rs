@@ -333,6 +333,8 @@ fn is_bfc_root(b: &crate::boxes::LayoutBox) -> bool {
     ) || b.style.display == Display::FlowRoot
         || multicol::is_multicol(&b.style)
         || b.style.overflow_x.scrolls()
+        || b.style.contain.layout
+        || b.style.contain.paint
 }
 
 /// The used page name of a box: its `page` value, or its parent's (`auto`).
@@ -772,7 +774,13 @@ impl Flow {
     /// Ends the page: closes every open box (continuing after) and reopens them on a
     /// new page.
     fn page_break(&mut self, page_rules: &[PageRule]) {
-        let y = self.y;
+        // A box that breaks extends to the end of the fragmentainer (CSS Fragmentation
+        // 3, section 5.4).
+        let y = if self.limit.is_finite() {
+            self.y.max(self.limit)
+        } else {
+            self.y
+        };
         let mut closed: Option<Fragment> = None;
         for open in self.stack.iter_mut().rev() {
             // A box with nothing placed yet starts on the next page.
@@ -1553,6 +1561,24 @@ impl Engine<'_> {
             return;
         }
 
+        // A monolithic box is laid out without breaks, and moves to the next page
+        // whole when it does not fit. Taller than a page, it is sliced across pages
+        // like other content (in columns, it overflows).
+        if flow.fragmentable && s.monolithic() && slice.is_none() {
+            let (_, mut fragment) = self.layout_atomic(id, cb_width);
+            let sliced = flow.columns.is_none()
+                && fragment.rect.height > flow.geometry.content_height() + 0.01;
+            if !sliced {
+                let top = flow.place_monolithic(fragment.rect.height, self.page_rules);
+                fragment.translate(x - fragment.rect.x, top - fragment.rect.y);
+                flow.push_fragment(fragment);
+                flow.margin
+                    .add(lpa(&s.margin_bottom, cb_width).unwrap_or(0.0));
+                self.after_break(flow, &s);
+                return;
+            }
+        }
+
         let top_edge = if first {
             h.border.top + h.padding.top
         } else {
@@ -1639,7 +1665,9 @@ impl Engine<'_> {
             0.0
         };
         // A box split around spanners takes its height in its last part.
+        // Size containment: the box is sized as if it had no content.
         let height = definite_height(&s.height)
+            .or_else(|| s.contain.size.then_some(0.0))
             .filter(|_| last)
             .map(|v| match s.box_sizing {
                 BoxSizing::ContentBox => v,
@@ -1674,8 +1702,8 @@ impl Engine<'_> {
                     .min(max_height.max(min_height)),
             };
             let mut extra = target - content_so_far;
-            if extra < 0.0 && height.is_some() {
-                // Content overflows a fixed height: the box ends at its height.
+            if extra < 0.0 {
+                // Content overflows a fixed or maximum height: the box ends there.
                 flow.y += extra;
                 extra = 0.0;
             }

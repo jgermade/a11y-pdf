@@ -882,9 +882,24 @@ impl Engine<'_> {
             .map(|(_, p)| p)
             .collect();
 
-        // Keep the top edge, the header and the first body rows together.
+        // Keep the top edge, the header and the start of the first body rows (two
+        // lines, as `orphans` asks by default) together.
         if flow.fragmentable && flow.placed {
-            let first = body.first().map_or(0.0, |p| p.height);
+            // A row group that avoids breaks inside keeps its first rows whole.
+            let group_avoids = |p: &Piece| {
+                p.fragments.first().is_some_and(|f| {
+                    self.tree.get(f.id).parent.is_some_and(|g| {
+                        !matches!(self.tree.get(g).style.break_inside, BreakInside::Auto)
+                    })
+                })
+            };
+            let first = body.first().map_or(0.0, |p| {
+                if group_avoids(p) {
+                    p.height
+                } else {
+                    self.piece_start(flow, p, s.line_height_px())
+                }
+            });
             let mut needed = head + header_h + first + footer_h;
             if body.len() <= 1 {
                 needed += tail;

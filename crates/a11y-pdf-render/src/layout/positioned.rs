@@ -15,7 +15,7 @@
 use std::collections::VecDeque;
 
 use super::multicol::Region;
-use super::pieces::split;
+use super::pieces::Splitter;
 use super::{
     Engine, Flow, Fragment, FragmentKind, PagedLayout, Rect, border_widths, definite_height, lpa,
     paddings,
@@ -242,7 +242,15 @@ impl Engine<'_> {
             if super::pieces::bottom_of(&rest) <= bottom + 0.01 {
                 break;
             }
-            let (first, mut below) = split(rest, bottom);
+            let splitter = Splitter {
+                tree: self.tree,
+                page: g.rect.height,
+                full: g.rect.height,
+                strict: false,
+                slice_tall: false,
+                at_top: false,
+            };
+            let (first, mut below) = splitter.split(rest, bottom);
             out.extend(first.into_iter().map(|f| (g.page, f)));
             for f in &mut below {
                 f.translate(next.rect.x - g.rect.x, next.rect.y - bottom);
@@ -261,7 +269,7 @@ impl Engine<'_> {
         let mut positioned = false;
         while let Some(a) = cur {
             let b = self.tree.get(a);
-            positioned |= b.style.position != Position::Static;
+            positioned |= b.style.contains_positioned();
             if positioned && b.kind != BoxKind::Inline {
                 return Some(a);
             }
@@ -277,9 +285,9 @@ impl Engine<'_> {
         let mut positioned = false;
         while let Some(a) = cur {
             if a == root {
-                return positioned || self.tree.get(a).style.position != Position::Static;
+                return positioned || self.tree.get(a).style.contains_positioned();
             }
-            positioned |= self.tree.get(a).style.position != Position::Static;
+            positioned |= self.tree.get(a).style.contains_positioned();
             cur = self.tree.get(a).parent;
         }
         false
@@ -290,7 +298,7 @@ impl Engine<'_> {
         let mut positioned = false;
         while let Some(a) = cur {
             let b = self.tree.get(a);
-            positioned |= b.style.position != Position::Static;
+            positioned |= b.style.contains_positioned();
             // An inline ancestor has no fragment of its own: the block around it
             // stands in for it.
             if positioned

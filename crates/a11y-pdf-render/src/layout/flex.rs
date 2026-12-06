@@ -724,6 +724,33 @@ impl Engine<'_> {
         (min, max.max(min))
     }
 
+    /// A forced break before (or after) a laid-out flex or grid item: its own, or one
+    /// of the items in the first (or last) row of a flex or grid container it is.
+    fn item_break(&self, flow: &Flow, f: &Fragment, after: bool) -> Option<BreakBetween> {
+        if let Some(b) = self.edge_break(flow, f.id, after) {
+            return Some(b);
+        }
+        if !matches!(self.tree.get(f.id).kind, BoxKind::Flex | BoxKind::Grid) {
+            return None;
+        }
+        let edge = |c: &Fragment| {
+            if after {
+                c.rect.y + c.rect.height
+            } else {
+                -c.rect.y
+            }
+        };
+        let extreme = f
+            .children
+            .iter()
+            .map(edge)
+            .fold(f32::NEG_INFINITY, f32::max);
+        f.children
+            .iter()
+            .filter(|c| (edge(c) - extreme).abs() < 0.01)
+            .find_map(|c| self.item_break(flow, c, after))
+    }
+
     /// Lays out a flex or grid container into the flow.
     pub(super) fn layout_flex_grid(
         &mut self,
@@ -759,11 +786,15 @@ impl Engine<'_> {
         let (mut pieces, bottom) = pieces(items, head);
         let mut after = None;
         for piece in &mut pieces {
-            let items = || piece.fragments.iter().map(|f| f.id);
-            piece.break_before = items()
-                .find_map(|i| self.edge_break(flow, i, false))
+            piece.break_before = piece
+                .fragments
+                .iter()
+                .find_map(|f| self.item_break(flow, f, false))
                 .or(after);
-            after = items().find_map(|i| self.edge_break(flow, i, true));
+            after = piece
+                .fragments
+                .iter()
+                .find_map(|f| self.item_break(flow, f, true));
         }
         let before = pieces
             .first_mut()
@@ -784,9 +815,10 @@ impl Engine<'_> {
             let mut needed = if avoid_inside {
                 height
             } else {
-                pieces
-                    .first()
-                    .map_or(height, |p| head + p.gap_before + p.height)
+                // The start of the first line: items split inside.
+                pieces.first().map_or(height, |p| {
+                    head + p.gap_before + self.piece_start(flow, p, s.line_height_px())
+                })
             };
             if avoid_after && let Some(n) = next {
                 needed = height + self.tree.get(n).style.line_height_px();
@@ -819,6 +851,19 @@ impl Engine<'_> {
             flow.page_break(self.page_rules);
         }
         flow.y += tail;
+        // Content pushed down by breaks makes the container taller, unless its height
+        // is fixed (`height` or `max-height`): then the content overflows it.
+        let fixed = !matches!(s.height, LengthPercentageAuto::Auto)
+            || !matches!(s.max_height, MaxSize::None);
+        if let Some(open) = flow.stack.last()
+            && fixed
+            && let Some(start) = open.start
+        {
+            let used = open.consumed + (flow.y - start);
+            if used > height + 0.01 {
+                flow.y = (flow.y - (used - height)).max(start);
+            }
+        }
 
         let open = flow.stack.pop().expect("open container");
         let start = open.start.unwrap_or(flow.y);

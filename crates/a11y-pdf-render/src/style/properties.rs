@@ -784,6 +784,54 @@ fn text_decoration_line<'i>(
     Ok(d)
 }
 
+/// `contain` as flags (CSS Containment 2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Contain {
+    /// Size containment: the box is sized as if empty, and is monolithic.
+    pub size: bool,
+    /// Inline-size containment.
+    pub inline_size: bool,
+    /// Layout containment: an independent formatting context and the containing
+    /// block of positioned descendants.
+    pub layout: bool,
+    /// Paint containment: like layout containment, and descendants are clipped.
+    pub paint: bool,
+    /// Style containment.
+    pub style: bool,
+}
+
+fn contain<'i>(input: &mut Parser<'i>, _ctx: &ComputeContext) -> PResult<Contain> {
+    let mut c = Contain::default();
+    let first = ident(input)?;
+    match first.as_str() {
+        "none" => return Ok(c),
+        "strict" | "content" => {
+            c.size = first == "strict";
+            c.layout = true;
+            c.paint = true;
+            c.style = true;
+            return Ok(c);
+        }
+        _ => {}
+    }
+    let mut word = Some(first);
+    while let Some(w) = word {
+        match w.as_str() {
+            "size" => c.size = true,
+            "inline-size" => c.inline_size = true,
+            "layout" => c.layout = true,
+            "paint" => c.paint = true,
+            "style" => c.style = true,
+            _ => return err(),
+        }
+        word = input.try_parse(ident).ok();
+    }
+    if c.size && c.inline_size {
+        return err();
+    }
+    Ok(c)
+}
+
 /// `list-style-type`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ListStyleType {
@@ -1408,6 +1456,7 @@ longhands! {
     "break-before" => break_before: BreakBetween = BreakBetween::Auto, false, BreakBetween::parse;
     "break-after" => break_after: BreakBetween = BreakBetween::Auto, false, BreakBetween::parse;
     "break-inside" => break_inside: BreakInside = BreakInside::Auto, false, BreakInside::parse;
+    "contain" => contain: Contain = Contain::default(), false, contain;
     "orphans" => orphans: u32 = 2, true, positive_integer;
     "widows" => widows: u32 = 2, true, positive_integer;
     "page" => page: Option<String> = None, false, page_name;
@@ -1467,5 +1516,17 @@ impl ComputedStyle {
             LineHeight::Number(n) => self.font_size * n,
             LineHeight::Length(l) => l,
         }
+    }
+
+    /// Whether the box is the containing block of its absolutely positioned
+    /// descendants: it is positioned, or has layout or paint containment.
+    pub fn contains_positioned(&self) -> bool {
+        self.position != Position::Static || self.contain.layout || self.contain.paint
+    }
+
+    /// Whether the box is monolithic in the block direction (CSS Fragmentation 3,
+    /// section 4.1): with size containment.
+    pub fn monolithic(&self) -> bool {
+        self.contain.size
     }
 }

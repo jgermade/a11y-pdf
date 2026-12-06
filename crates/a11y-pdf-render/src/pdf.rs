@@ -623,24 +623,28 @@ impl Painter<'_, '_> {
                 }
             }
         }
-        // `overflow` other than `visible` clips the content to the padding box (the
-        // root's applies to the page, which clips anyway).
+        // `overflow` other than `visible` and paint containment clip the content to the
+        // padding box (the root's applies to the page, which clips anyway).
+        let (clip_x, clip_y) = (
+            s.overflow_x.clips() || s.contain.paint,
+            s.overflow_y.clips() || s.contain.paint,
+        );
         let clip = matches!(f.kind, FragmentKind::Box)
             && self.tree.root != Some(f.id)
             && b.parent
                 .is_some_and(|p| self.tree.root != Some(p) || b.kind != BoxKind::Block)
-            && (s.overflow_x.clips() || s.overflow_y.clips());
+            && (clip_x || clip_y);
         let clip = clip
             .then(|| {
                 let border = border_widths(s);
                 let r = f.rect;
                 let far = 1.0e6;
-                let (x, w) = if s.overflow_x.clips() {
+                let (x, w) = if clip_x {
                     (r.x + border.left, r.width - border.left - border.right)
                 } else {
                     (r.x - far, r.width + 2.0 * far)
                 };
-                let (y, h) = if s.overflow_y.clips() {
+                let (y, h) = if clip_y {
                     let top = if f.continues_before { 0.0 } else { border.top };
                     let bottom = if f.continues_after {
                         0.0
