@@ -990,16 +990,22 @@ pub fn render_html(html: &str, options: &RenderOptions) -> Result<RenderOutput, 
     // Decode every image once: their sizes are needed by layout.
     let mut images = HashMap::new();
     let mut unloaded_images = Vec::new();
-    for id in tree.root.map(|r| tree.descendants(r)).unwrap_or_default() {
-        if let BoxKind::Replaced(Replaced::Image { src: Some(src), .. }) = &tree.get(id).kind
-            && !images.contains_key(src)
-            && !unloaded_images.contains(src)
-        {
-            match load(src).and_then(decode_image) {
+    let in_tree = tree
+        .root
+        .map(|r| tree.descendants(r))
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|id| match &tree.get(id).kind {
+            BoxKind::Replaced(Replaced::Image { src: Some(src), .. }) => Some(src.clone()),
+            _ => None,
+        });
+    for src in in_tree.chain(margin_box_images(&doc)).collect::<Vec<_>>() {
+        if !images.contains_key(&src) && !unloaded_images.contains(&src) {
+            match load(&src).and_then(decode_image) {
                 Some(image) => {
-                    images.insert(src.clone(), image);
+                    images.insert(src, image);
                 }
-                None => unloaded_images.push(src.clone()),
+                None => unloaded_images.push(src),
             }
         }
     }
@@ -1065,6 +1071,32 @@ pub fn render_html(html: &str, options: &RenderOptions) -> Result<RenderOutput, 
         unloaded_images,
         unloaded_stylesheets: doc.diagnostics.unloaded_stylesheets.clone(),
     })
+}
+
+/// The images in the `content` of page-margin boxes (`url()`), which are only
+/// generated after layout.
+fn margin_box_images(doc: &StyledDocument) -> Vec<String> {
+    let mut out = Vec::new();
+    for rule in &doc.page_rules {
+        for (_, decls) in &rule.margin_boxes {
+            for d in decls
+                .iter()
+                .filter(|d| d.name.eq_ignore_ascii_case("content"))
+            {
+                let mut rest = d.value.as_str();
+                while let Some(i) = rest.find("url(") {
+                    rest = &rest[i + 4..];
+                    let Some(end) = rest.find(')') else { break };
+                    let url = rest[..end].trim().trim_matches(['"', '\'']);
+                    if !url.is_empty() && !out.iter().any(|u| u == url) {
+                        out.push(url.to_owned());
+                    }
+                    rest = &rest[end..];
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Decodes a PNG, JPEG, GIF or WebP image.

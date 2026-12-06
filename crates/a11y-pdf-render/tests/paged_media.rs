@@ -714,3 +714,14 @@ fn percentage_heights_resolve_against_the_page_area() {
     assert!((root.rect.height - 220.0).abs() < 0.01, "{:?}", root.rect);
     assert!((root.children[0].rect.height - 100.0).abs() < 0.01);
 }
+
+#[test]
+fn boxes_without_height_do_not_end_a_named_page() {
+    let (tree, layout) = run(
+        "",
+        r#"<p style="page: a">a</p><div style="page: b; height: 0">b</div>
+           <div style="page: c; height: 0">c</div><p style="page: d">d</p><p style="page: e">e</p>"#,
+    );
+    assert_eq!(layout.pages.len(), 3);
+    assert_eq!(flow_lines(&tree, &layout, 1), ["b", "c", "d"]);
+}

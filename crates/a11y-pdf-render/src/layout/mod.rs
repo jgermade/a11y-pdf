@@ -997,7 +997,11 @@ impl Flow {
         }
         self.next_name = name.clone();
         if self.placed {
-            self.pending_break.get_or_insert(BreakBetween::Page);
+            // Content that takes no room (boxes with zero height) does not make the page
+            // end: there is no progress to break after.
+            if self.y > self.geometry.area_top() + 0.01 {
+                self.pending_break.get_or_insert(BreakBetween::Page);
+            }
             return;
         }
         let index = self.pages.len();

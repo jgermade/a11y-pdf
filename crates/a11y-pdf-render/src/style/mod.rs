@@ -148,7 +148,7 @@ pub fn style_document(document: Document, options: &StyleOptions) -> StyledDocum
             author = collect_author_sheets(&document, &again, &mut diagnostics);
         }
     }
-    let (mut styles, mut pseudo) = cascade(&document, &author, media, &mut diagnostics);
+    let (mut styles, mut pseudo, mut custom) = cascade(&document, &author, media, &mut diagnostics);
     // The page context inherits from the root element (section 3.3): its `em` and
     // `rem` are known only now. The sheets are read and applied again if they change
     // the first page's area.
@@ -158,6 +158,8 @@ pub fn style_document(document: Document, options: &StyleOptions) -> StyledDocum
             .and_then(|r| styles[r.0].clone())
     {
         let name = start_page_name(&document, &styles);
+        let mut page_rules = page_rules;
+        substitute_page_vars(&mut page_rules, &custom);
         let (first, _) =
             crate::layout::page_context(&page_rules, 0, false, name.as_deref(), Some(&root));
         let area = MediaContext {
@@ -173,14 +175,15 @@ pub fn style_document(document: Document, options: &StyleOptions) -> StyledDocum
             };
             diagnostics = StyleDiagnostics::default();
             author = collect_author_sheets(&document, &again, &mut diagnostics);
-            (styles, pseudo) = cascade(&document, &author, media, &mut diagnostics);
+            (styles, pseudo, custom) = cascade(&document, &author, media, &mut diagnostics);
         }
     }
 
-    let page_rules = author
+    let mut page_rules: Vec<PageRule> = author
         .iter()
         .flat_map(|s| s.page_rules.iter().cloned())
         .collect();
+    substitute_page_vars(&mut page_rules, &custom);
     let font_faces = author
         .iter()
         .flat_map(|s| s.font_faces.iter().cloned())
@@ -192,6 +195,32 @@ pub fn style_document(document: Document, options: &StyleOptions) -> StyledDocum
         page_rules,
         font_faces,
         diagnostics,
+    }
+}
+
+/// Resolves `var()` in `@page` rules and their margin boxes against the custom
+/// properties of the root element, which the page context inherits (section 3.3); a
+/// reference that cannot be resolved drops the declaration.
+fn substitute_page_vars(rules: &mut [PageRule], custom: &HashMap<String, String>) {
+    let fix = |decls: &mut Vec<Declaration>| {
+        decls.retain_mut(|d| {
+            if !d.value.to_ascii_lowercase().contains("var(") {
+                return true;
+            }
+            match substitute_vars(&d.value, custom) {
+                Some(v) => {
+                    d.value = v;
+                    true
+                }
+                None => false,
+            }
+        });
+    };
+    for rule in rules {
+        fix(&mut rule.declarations);
+        for (_, decls) in &mut rule.margin_boxes {
+            fix(decls);
+        }
     }
 }
 
@@ -227,6 +256,7 @@ fn cascade(
 ) -> (
     Vec<Option<Arc<ComputedStyle>>>,
     HashMap<(NodeId, PseudoElement), Arc<ComputedStyle>>,
+    HashMap<String, String>,
 ) {
     let ua = Stylesheet::parse(USER_AGENT_CSS, &media);
 
@@ -268,8 +298,18 @@ fn cascade(
         diagnostics,
     };
     styler.run();
-    let Styler { styles, pseudo, .. } = styler;
-    (styles, pseudo)
+    let Styler {
+        styles,
+        pseudo,
+        customs,
+        ..
+    } = styler;
+    // The root element's custom properties, for the page context.
+    let custom = document
+        .document_element()
+        .and_then(|r| customs[r.0].as_deref().cloned())
+        .unwrap_or_default();
+    (styles, pseudo, custom)
 }
 
 /// The document's style sheets in order: `<style>` elements and stylesheet links, then
