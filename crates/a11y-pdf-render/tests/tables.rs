@@ -294,3 +294,51 @@ fn percentage_widths_of_inline_blocks_do_not_widen_auto_tables() {
     let div = rects(&layout, &s, &tree, "div");
     assert!((div[1].width - table[0].width).abs() < 0.01, "{div:?}");
 }
+
+#[test]
+fn rows_that_fit_a_page_split_inside_unless_they_avoid_it() {
+    // 260px of page area: "before" takes 200px, so 3 of the cell's 6 lines fit.
+    let lines: String = (0..6)
+        .map(|i| format!("<p style='margin:0'>line {i}</p>"))
+        .collect();
+    let html = |tr: &str| {
+        format!(
+            "<div style='height: 200px'></div><table><tr{tr}><td>a</td><td>{lines}</td></tr></table>"
+        )
+    };
+    let (s, tree, layout) = run(&html(""));
+    let p = find(&layout, &s, &tree, "p");
+    let per_page: Vec<usize> = (0..2)
+        .map(|i| p.iter().filter(|(page, _)| *page == i).count())
+        .collect();
+    assert_eq!(per_page, [3, 3]);
+    // The continuation starts at the top of the page area.
+    assert_eq!(p[3].1.rect.y, 20.0);
+    // With `break-inside: avoid`, the row moves to the next page whole.
+    let (s, tree, layout) = run(&html(" style='break-inside: avoid'"));
+    let p = find(&layout, &s, &tree, "p");
+    assert!(p.iter().all(|(page, _)| *page == 1));
+}
+
+#[test]
+fn content_moved_by_a_break_does_not_push_the_cells_beside_it() {
+    // 60px are left on the first page. The first cell's 70px block avoids breaks and
+    // moves to the next page; the second cell's paragraphs split where they are.
+    let lines: String = (0..4)
+        .map(|i| format!("<p style='margin:0'>line {i}</p>"))
+        .collect();
+    let (s, tree, layout) = run(&format!(
+        "<div style='height: 200px'></div><table><tr><td><div class=m style='height: 70px;
+         break-inside: avoid'></div></td><td>{lines}</td></tr></table>"
+    ));
+    let p = find(&layout, &s, &tree, "p");
+    let per_page: Vec<usize> = (0..2)
+        .map(|i| p.iter().filter(|(page, _)| *page == i).count())
+        .collect();
+    assert_eq!(per_page, [3, 1]);
+    assert_eq!(p[3].1.rect.y, 20.0);
+    let m = find(&layout, &s, &tree, "div");
+    let m: Vec<_> = m.iter().filter(|(_, f)| f.rect.height == 70.0).collect();
+    assert_eq!(m.len(), 1);
+    assert_eq!((m[0].0, m[0].1.rect.y), (1, 20.0));
+}

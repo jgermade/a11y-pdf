@@ -15,7 +15,9 @@ use crate::css::selector::{ElementRef, Impl, PseudoElement};
 use crate::css::{Declaration, MediaContext, Origin, PageRule, Stylesheet, parse_declaration_list};
 use crate::dom::{Document, NodeId};
 pub use properties::ComputedStyle;
-use properties::{BorderStyle, ComputeContext, Content, Display, Float, Position, TextAlign};
+use properties::{
+    BorderStyle, ComputeContext, Content, Display, Float, Overflow, Position, TextAlign,
+};
 use values::{LengthContext, substitute_vars};
 
 /// The user-agent style sheet for print.
@@ -119,8 +121,114 @@ fn rank(origin: Origin, important: bool) -> u8 {
 /// Collects the document's style sheets and computes the style of every element.
 pub fn style_document(document: Document, options: &StyleOptions) -> StyledDocument {
     let mut diagnostics = StyleDiagnostics::default();
-    let ua = Stylesheet::parse(USER_AGENT_CSS, &options.media);
-    let author = collect_author_sheets(&document, options, &mut diagnostics);
+    let mut author = collect_author_sheets(&document, options, &mut diagnostics);
+    // Viewport units and media features refer to the page area (CSS Paged Media 3,
+    // section 5.1, and Values 4: the initial containing block is the first page's page
+    // area). With `@page` rules, that is the area they give the first page; the style
+    // sheets are read again if it changes which of their `@media` rules apply.
+    let page_rules: Vec<PageRule> = author
+        .iter()
+        .flat_map(|s| s.page_rules.iter().cloned())
+        .collect();
+    let mut media = options.media;
+    if !page_rules.is_empty() {
+        let first = crate::layout::page_geometry(&page_rules, 0, false);
+        let area = MediaContext {
+            width: first.content_width(),
+            height: first.content_height(),
+        };
+        if area != media {
+            media = area;
+            let again = StyleOptions {
+                media,
+                stylesheets: options.stylesheets.clone(),
+                load: options.load,
+            };
+            diagnostics = StyleDiagnostics::default();
+            author = collect_author_sheets(&document, &again, &mut diagnostics);
+        }
+    }
+    let (mut styles, mut pseudo) = cascade(&document, &author, media, &mut diagnostics);
+    // The page context inherits from the root element (section 3.3): its `em` and
+    // `rem` are known only now. The sheets are read and applied again if they change
+    // the first page's area.
+    if !page_rules.is_empty()
+        && let Some(root) = document
+            .document_element()
+            .and_then(|r| styles[r.0].clone())
+    {
+        let name = start_page_name(&document, &styles);
+        let (first, _) =
+            crate::layout::page_context(&page_rules, 0, false, name.as_deref(), Some(&root));
+        let area = MediaContext {
+            width: first.content_width(),
+            height: first.content_height(),
+        };
+        if area != media {
+            media = area;
+            let again = StyleOptions {
+                media,
+                stylesheets: options.stylesheets.clone(),
+                load: options.load,
+            };
+            diagnostics = StyleDiagnostics::default();
+            author = collect_author_sheets(&document, &again, &mut diagnostics);
+            (styles, pseudo) = cascade(&document, &author, media, &mut diagnostics);
+        }
+    }
+
+    let page_rules = author
+        .iter()
+        .flat_map(|s| s.page_rules.iter().cloned())
+        .collect();
+    let font_faces = author
+        .iter()
+        .flat_map(|s| s.font_faces.iter().cloned())
+        .collect();
+    StyledDocument {
+        document,
+        styles,
+        pseudo,
+        page_rules,
+        font_faces,
+        diagnostics,
+    }
+}
+
+/// The page name of the first page (CSS Paged Media 3, section 4.4): the `page` of the
+/// root or, while it is `auto`, of the first in-flow child at each level.
+fn start_page_name(document: &Document, styles: &[Option<Arc<ComputedStyle>>]) -> Option<String> {
+    use properties::{Display, Float, Position};
+    let mut id = document.document_element()?;
+    loop {
+        let style = styles[id.0].as_ref()?;
+        if let Some(name) = &style.page {
+            return Some(name.clone());
+        }
+        id = document.children(id).find(|&c| {
+            document.element(c).is_some()
+                && styles[c.0].as_ref().is_some_and(|s| {
+                    s.display != Display::None
+                        && s.float == Float::None
+                        && !matches!(s.position, Position::Absolute | Position::Fixed)
+                })
+        })?;
+    }
+}
+
+/// The styles of the elements and pseudo-elements of `document`: the cascade of the
+/// user agent sheet and `author` for `media`.
+#[allow(clippy::type_complexity)]
+fn cascade(
+    document: &Document,
+    author: &[Stylesheet],
+    media: MediaContext,
+    diagnostics: &mut StyleDiagnostics,
+) -> (
+    Vec<Option<Arc<ComputedStyle>>>,
+    HashMap<(NodeId, PseudoElement), Arc<ComputedStyle>>,
+) {
+    let ua = Stylesheet::parse(USER_AGENT_CSS, &media);
 
     let mut rules = Vec::new();
     let mut order = 0;
@@ -140,7 +248,7 @@ pub fn style_document(document: Document, options: &StyleOptions) -> StyledDocum
             }
         }
     }
-    for sheet in &author {
+    for sheet in author {
         diagnostics
             .dropped_rules
             .extend(sheet.errors.iter().cloned());
@@ -148,36 +256,20 @@ pub fn style_document(document: Document, options: &StyleOptions) -> StyledDocum
 
     let index = RuleIndex::new(&rules);
     let mut styler = Styler {
-        doc: &document,
+        doc: document,
         rules: &rules,
         index: &index,
-        media: options.media,
+        media,
         caches: SelectorCaches::default(),
         styles: vec![None; document.len()],
         customs: vec![None; document.len()],
         pseudo: HashMap::new(),
         root_font_size: 16.0,
-        diagnostics: &mut diagnostics,
+        diagnostics,
     };
     styler.run();
     let Styler { styles, pseudo, .. } = styler;
-
-    let page_rules = author
-        .iter()
-        .flat_map(|s| s.page_rules.iter().cloned())
-        .collect();
-    let font_faces = author
-        .iter()
-        .flat_map(|s| s.font_faces.iter().cloned())
-        .collect();
-    StyledDocument {
-        document,
-        styles,
-        pseudo,
-        page_rules,
-        font_faces,
-        diagnostics,
-    }
+    (styles, pseudo)
 }
 
 /// The document's style sheets in order: `<style>` elements and stylesheet links, then
@@ -198,7 +290,8 @@ fn collect_author_sheets(
         if e.is_html("style") {
             let css_type = e.attr("type").unwrap_or("text/css").trim();
             if (css_type.is_empty() || css_type.eq_ignore_ascii_case("text/css")) && media_ok(e) {
-                let sheet = Stylesheet::parse(&doc.text_content(id), &options.media);
+                let text = doc.text_content(id);
+                let sheet = Stylesheet::parse(strip_cdata(&text), &options.media);
                 push_with_imports(sheet, options, diagnostics, &mut sheets, 0);
             }
         } else if e.is_html("link")
@@ -552,6 +645,16 @@ fn fixup(style: &mut ComputedStyle, parent: Option<&ComputedStyle>, is_root: boo
             style.display.blockify()
         };
     }
+    // `visible` and `clip` compute to `auto` and `hidden` next to a scrolling value.
+    if style.overflow_x.scrolls() || style.overflow_y.scrolls() {
+        for o in [&mut style.overflow_x, &mut style.overflow_y] {
+            *o = match *o {
+                Overflow::Visible => Overflow::Auto,
+                Overflow::Clip => Overflow::Hidden,
+                other => other,
+            };
+        }
+    }
     let color = style.color;
     for (width, bstyle, bcolor) in [
         (
@@ -856,5 +959,18 @@ impl RuleIndex {
         out.sort_unstable();
         out.dedup();
         out
+    }
+}
+
+/// The text of a `<style>` element without the CDATA section markers that XHTML
+/// documents wrap it in (`<![CDATA[ ... ]]>`), which an XML parser would remove.
+fn strip_cdata(text: &str) -> &str {
+    let trimmed = text.trim();
+    match trimmed
+        .strip_prefix("<![CDATA[")
+        .and_then(|t| t.strip_suffix("]]>"))
+    {
+        Some(inner) => inner,
+        None => text,
     }
 }

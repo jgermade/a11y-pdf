@@ -425,6 +425,50 @@ keywords! {
 }
 
 keywords! {
+    /// `column-fill`.
+    ColumnFill {
+        /// `balance`.
+        Balance = "balance",
+        /// `balance-all`.
+        BalanceAll = "balance-all",
+        /// `auto`.
+        Auto = "auto",
+    }
+}
+
+keywords! {
+    /// `column-wrap` (CSS Multi-column Layout 2).
+    ColumnWrap {
+        /// `auto`: `wrap` with a `column-height`, `nowrap` otherwise.
+        Auto = "auto",
+        /// `nowrap`.
+        Nowrap = "nowrap",
+        /// `wrap`.
+        Wrap = "wrap",
+    }
+}
+
+keywords! {
+    /// `column-span`.
+    ColumnSpan {
+        /// `none`.
+        None = "none",
+        /// `all`.
+        All = "all",
+    }
+}
+
+keywords! {
+    /// `box-decoration-break`.
+    BoxDecorationBreak {
+        /// `slice`.
+        Slice = "slice",
+        /// `clone`.
+        Clone = "clone",
+    }
+}
+
+keywords! {
     /// `border-collapse`.
     BorderCollapse {
         /// `separate`.
@@ -517,6 +561,35 @@ keywords! {
         Center = "center",
         /// `baseline`.
         Baseline = "baseline",
+    }
+}
+
+keywords! {
+    /// `overflow-x` and `overflow-y`.
+    Overflow {
+        /// `visible`.
+        Visible = "visible",
+        /// `hidden`.
+        Hidden = "hidden",
+        /// `clip`.
+        Clip = "clip",
+        /// `scroll`.
+        Scroll = "scroll",
+        /// `auto`.
+        Auto = "auto",
+    }
+}
+
+impl Overflow {
+    /// Whether the box clips its content (in paged media, every value but `visible`).
+    pub fn clips(self) -> bool {
+        self != Overflow::Visible
+    }
+
+    /// Whether the box is a scroll container (which establishes a block formatting
+    /// context): `hidden`, `scroll` and `auto`.
+    pub fn scrolls(self) -> bool {
+        matches!(self, Overflow::Hidden | Overflow::Scroll | Overflow::Auto)
     }
 }
 
@@ -719,6 +792,54 @@ fn text_decoration_line<'i>(
         word = input.try_parse(ident).ok();
     }
     Ok(d)
+}
+
+/// `contain` as flags (CSS Containment 2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Contain {
+    /// Size containment: the box is sized as if empty, and is monolithic.
+    pub size: bool,
+    /// Inline-size containment.
+    pub inline_size: bool,
+    /// Layout containment: an independent formatting context and the containing
+    /// block of positioned descendants.
+    pub layout: bool,
+    /// Paint containment: like layout containment, and descendants are clipped.
+    pub paint: bool,
+    /// Style containment.
+    pub style: bool,
+}
+
+fn contain<'i>(input: &mut Parser<'i>, _ctx: &ComputeContext) -> PResult<Contain> {
+    let mut c = Contain::default();
+    let first = ident(input)?;
+    match first.as_str() {
+        "none" => return Ok(c),
+        "strict" | "content" => {
+            c.size = first == "strict";
+            c.layout = true;
+            c.paint = true;
+            c.style = true;
+            return Ok(c);
+        }
+        _ => {}
+    }
+    let mut word = Some(first);
+    while let Some(w) = word {
+        match w.as_str() {
+            "size" => c.size = true,
+            "inline-size" => c.inline_size = true,
+            "layout" => c.layout = true,
+            "paint" => c.paint = true,
+            "style" => c.style = true,
+            _ => return err(),
+        }
+        word = input.try_parse(ident).ok();
+    }
+    if c.size && c.inline_size {
+        return err();
+    }
+    Ok(c)
 }
 
 /// `list-style-type`.
@@ -1136,6 +1257,42 @@ fn gap<'i>(input: &mut Parser<'i>, ctx: &ComputeContext) -> PResult<LengthPercen
     non_negative_lp(input, ctx)
 }
 
+/// `column-gap`: `normal` (`None`) is 0 in flex and grid containers and 1em in
+/// multi-column ones.
+fn column_gap<'i>(
+    input: &mut Parser<'i>,
+    ctx: &ComputeContext,
+) -> PResult<Option<LengthPercentage>> {
+    if input
+        .try_parse(|i| i.expect_ident_matching("normal"))
+        .is_ok()
+    {
+        return Ok(None);
+    }
+    non_negative_lp(input, ctx).map(Some)
+}
+
+/// `column-count`: `auto` or a positive integer.
+fn column_count<'i>(input: &mut Parser<'i>, ctx: &ComputeContext) -> PResult<Option<u32>> {
+    if input.try_parse(|i| i.expect_ident_matching("auto")).is_ok() {
+        return Ok(None);
+    }
+    positive_integer(input, ctx).map(Some)
+}
+
+/// `column-width` and `column-height`: `auto` or a non-negative length.
+fn column_width<'i>(input: &mut Parser<'i>, ctx: &ComputeContext) -> PResult<Option<f32>> {
+    if input.try_parse(|i| i.expect_ident_matching("auto")).is_ok() {
+        return Ok(None);
+    }
+    let v = non_negative_lp(input, ctx)?;
+    if v.has_percentage() {
+        err()
+    } else {
+        Ok(Some(v.px))
+    }
+}
+
 /// `justify-items`: `legacy` behaves as `normal` (it only matters for `text-align`
 /// values this engine does not have).
 fn justify_items<'i>(input: &mut Parser<'i>, ctx: &ComputeContext) -> PResult<ItemAlign> {
@@ -1257,6 +1414,8 @@ longhands! {
     "white-space" => white_space: WhiteSpace = WhiteSpace::Normal, true, WhiteSpace::parse;
     "letter-spacing" => letter_spacing: f32 = 0.0, true, spacing;
     "word-spacing" => word_spacing: f32 = 0.0, true, spacing;
+    "overflow-x" => overflow_x: Overflow = Overflow::Visible, false, Overflow::parse;
+    "overflow-y" => overflow_y: Overflow = Overflow::Visible, false, Overflow::parse;
     "overflow-wrap" => overflow_wrap: OverflowWrap = OverflowWrap::Normal, true, OverflowWrap::parse;
     "hyphens" => hyphens: Hyphens = Hyphens::Manual, true, Hyphens::parse;
     "vertical-align" => vertical_align: VerticalAlign = VerticalAlign::Keyword("baseline"), false, vertical_align;
@@ -1307,6 +1466,7 @@ longhands! {
     "break-before" => break_before: BreakBetween = BreakBetween::Auto, false, BreakBetween::parse;
     "break-after" => break_after: BreakBetween = BreakBetween::Auto, false, BreakBetween::parse;
     "break-inside" => break_inside: BreakInside = BreakInside::Auto, false, BreakInside::parse;
+    "contain" => contain: Contain = Contain::default(), false, contain;
     "orphans" => orphans: u32 = 2, true, positive_integer;
     "widows" => widows: u32 = 2, true, positive_integer;
     "page" => page: Option<String> = None, false, page_name;
@@ -1326,7 +1486,19 @@ longhands! {
     "align-items" => align_items: ItemAlign = ItemAlign::Normal, false, ItemAlign::parse;
     "align-self" => align_self: ItemAlign = ItemAlign::Normal, false, ItemAlign::parse;
     "row-gap" => row_gap: LengthPercentage = LengthPercentage::ZERO, false, gap;
-    "column-gap" => column_gap: LengthPercentage = LengthPercentage::ZERO, false, gap;
+    "column-gap" => column_gap: Option<LengthPercentage> = None, false, column_gap;
+    "column-count" => column_count: Option<u32> = None, false, column_count;
+    "column-width" => column_width: Option<f32> = None, false, column_width;
+    "column-height" => column_height: Option<f32> = None, false, column_width;
+    "column-wrap" => column_wrap: ColumnWrap = ColumnWrap::Auto, false, ColumnWrap::parse;
+    "column-fill" => column_fill: ColumnFill = ColumnFill::Balance, false, ColumnFill::parse;
+    "column-span" => column_span: ColumnSpan = ColumnSpan::None, false, ColumnSpan::parse;
+    "box-decoration-break" => box_decoration_break: BoxDecorationBreak = BoxDecorationBreak::Slice, false, BoxDecorationBreak::parse;
+    "column-rule-width" => column_rule_width: f32 = 3.0, false, border_width;
+    "column-rule-style" => column_rule_style: BorderStyle = BorderStyle::None, false, BorderStyle::parse;
+    "column-rule-color" => column_rule_color: Option<Rgba> = None, false, |i: &mut Parser, c: &ComputeContext| {
+        if i.try_parse(|i| i.expect_ident_matching("currentcolor")).is_ok() { Ok(None) } else { rgba(i, c).map(Some) }
+    };
     "justify-items" => justify_items: ItemAlign = ItemAlign::Normal, false, justify_items;
     "justify-self" => justify_self: ItemAlign = ItemAlign::Normal, false, ItemAlign::parse;
     "grid-template-columns" => grid_template_columns: TrackList = TrackList::default(), false, grid::track_list;
@@ -1355,5 +1527,17 @@ impl ComputedStyle {
             LineHeight::Number(n) => self.font_size * n,
             LineHeight::Length(l) => l,
         }
+    }
+
+    /// Whether the box is the containing block of its absolutely positioned
+    /// descendants: it is positioned, or has layout or paint containment.
+    pub fn contains_positioned(&self) -> bool {
+        self.position != Position::Static || self.contain.layout || self.contain.paint
+    }
+
+    /// Whether the box is monolithic in the block direction (CSS Fragmentation 3,
+    /// section 4.1): with size containment.
+    pub fn monolithic(&self) -> bool {
+        self.contain.size
     }
 }

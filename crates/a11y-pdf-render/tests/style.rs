@@ -239,7 +239,7 @@ fn shorthands() {
         "flex: 1 sets a basis of 0%"
     );
     assert_eq!(x.row_gap, LengthPercentage::px(4.0));
-    assert_eq!(x.column_gap, LengthPercentage::px(8.0));
+    assert_eq!(x.column_gap, Some(LengthPercentage::px(8.0)));
     // Flex items are blockified.
     assert_eq!(style(&s, "item").display, Display::Block);
 }
@@ -409,4 +409,43 @@ fn table_headers_center_unless_an_alignment_is_inherited() {
     assert_eq!(style(&s, "b").text_align, TextAlign::Right);
     assert_eq!(style(&s, "c").text_align, TextAlign::Left);
     assert_eq!(style(&s, "d").text_align, TextAlign::Right);
+}
+
+#[test]
+fn viewport_units_and_media_features_use_the_page_area_of_page_rules() {
+    // A 400×300 page with 50px margins: a 300×200 page area.
+    let s = styled(
+        "<!doctype html><style>@page { size: 400px 300px; margin: 50px }
+           #a { height: 50vh; width: 10vw }
+           @media (max-width: 300px) { #a { margin-top: 3px } }</style><div id=a></div>",
+    );
+    let a = style(&s, "a");
+    assert_eq!(a.height, px(100.0));
+    assert_eq!(a.width, px(30.0));
+    assert_eq!(a.margin_top, px(3.0));
+    // Without page rules, the default page area (A4 with 2 cm margins) applies.
+    let s = styled("<!doctype html><style>#a { height: 100vh }</style><div id=a></div>");
+    let LengthPercentageAuto::Value(h) = style(&s, "a").height else {
+        panic!("a length")
+    };
+    assert!((h.px - 257.0 * 96.0 / 25.4).abs() < 0.01);
+}
+
+#[test]
+fn style_sheets_in_cdata_sections_apply() {
+    // XHTML documents wrap style sheets in CDATA sections.
+    let s = styled("<style><![CDATA[ #a { width: 7px } ]]></style><div id=a></div>");
+    assert_eq!(style(&s, "a").width, px(7.0));
+}
+
+#[test]
+fn overflow_shorthand_and_computed_values() {
+    use a11y_pdf_render::style::properties::Overflow;
+    let s = styled(
+        "<div id=a style='overflow: hidden visible'></div><div id=b style='overflow: clip'></div>",
+    );
+    // `visible` next to a scrolling value computes to `auto`.
+    assert_eq!(style(&s, "a").overflow_x, Overflow::Hidden);
+    assert_eq!(style(&s, "a").overflow_y, Overflow::Auto);
+    assert_eq!(style(&s, "b").overflow_y, Overflow::Clip);
 }

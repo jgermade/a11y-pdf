@@ -1,0 +1,128 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Tables</title>
+<style>
+@page { size: A4; margin: 20mm }
+body { font: 11pt/1.45 serif }
+h1, h2, h3 { font-family: sans-serif; line-height: 1.2 }
+table { border-collapse: collapse; margin: 4mm 0 8mm; width: 100% }
+th, td { border: 1px solid #555; padding: 2px 6px; text-align: left }
+thead th { background: #e4e9f2 }
+caption { font-weight: bold; text-align: left; padding-bottom: 2mm }
+</style>
+</head>
+<body>
+<h1>Tables</h1>
+<table>
+<caption>Quarterly sales by region</caption>
+<thead><tr><th scope="col">Region</th><th scope="col">Q1</th><th scope="col">Q2</th><th scope="col">Q3</th><th scope="col">Q4</th></tr></thead>
+<tbody>
+<tr><th scope="row">North</th><td>120</td><td>135</td><td>150</td><td>160</td></tr>
+<tr><th scope="row">South</th><td>90</td><td>95</td><td>110</td><td>130</td></tr>
+<tr><th scope="row">East</th><td>70</td><td>80</td><td>85</td><td>100</td></tr>
+</tbody>
+<tfoot><tr><th scope="row">Total</th><td>280</td><td>310</td><td>345</td><td>390</td></tr></tfoot>
+</table>
+<h2>Spanning header cells</h2>
+<table>
+<caption>Opening hours</caption>
+<thead>
+<tr><th rowspan="2" scope="col">Shop</th><th colspan="2" scope="colgroup">Weekdays</th><th colspan="2" scope="colgroup">Weekend</th></tr>
+<tr><th scope="col">Opens</th><th scope="col">Closes</th><th scope="col">Opens</th><th scope="col">Closes</th></tr>
+</thead>
+<tbody>
+<tr><th scope="row">Centre</th><td>9:00</td><td>20:00</td><td>10:00</td><td>14:00</td></tr>
+<tr><th scope="row">Harbour</th><td>8:30</td><td>19:00</td><td colspan="2">Closed</td></tr>
+</tbody>
+</table>
+<h2>A table across pages</h2>
+<table>
+<caption>Inventory</caption>
+<thead><tr><th scope="col">Code</th><th scope="col">Item</th><th scope="col">Stock</th></tr></thead>
+<tbody>
+<tr><td>A-001</td><td>Item number 1</td><td>37</td></tr>
+<tr><td>A-002</td><td>Item number 2</td><td>74</td></tr>
+<tr><td>A-003</td><td>Item number 3</td><td>111</td></tr>
+<tr><td>A-004</td><td>Item number 4</td><td>148</td></tr>
+<tr><td>A-005</td><td>Item number 5</td><td>185</td></tr>
+<tr><td>A-006</td><td>Item number 6</td><td>22</td></tr>
+<tr><td>A-007</td><td>Item number 7</td><td>59</td></tr>
+<tr><td>A-008</td><td>Item number 8</td><td>96</td></tr>
+<tr><td>A-009</td><td>Item number 9</td><td>133</td></tr>
+<tr><td>A-010</td><td>Item number 10</td><td>170</td></tr>
+<tr><td>A-011</td><td>Item number 11</td><td>7</td></tr>
+<tr><td>A-012</td><td>Item number 12</td><td>44</td></tr>
+<tr><td>A-013</td><td>Item number 13</td><td>81</td></tr>
+<tr><td>A-014</td><td>Item number 14</td><td>118</td></tr>
+<tr><td>A-015</td><td>Item number 15</td><td>155</td></tr>
+<tr><td>A-016</td><td>Item number 16</td><td>192</td></tr>
+<tr><td>A-017</td><td>Item number 17</td><td>29</td></tr>
+<tr><td>A-018</td><td>Item number 18</td><td>66</td></tr>
+<tr><td>A-019</td><td>Item number 19</td><td>103</td></tr>
+<tr><td>A-020</td><td>Item number 20</td><td>140</td></tr>
+<tr><td>A-021</td><td>Item number 21</td><td>177</td></tr>
+<tr><td>A-022</td><td>Item number 22</td><td>14</td></tr>
+<tr><td>A-023</td><td>Item number 23</td><td>51</td></tr>
+<tr><td>A-024</td><td>Item number 24</td><td>88</td></tr>
+<tr><td>A-025</td><td>Item number 25</td><td>125</td></tr>
+<tr><td>A-026</td><td>Item number 26</td><td>162</td></tr>
+<tr><td>A-027</td><td>Item number 27</td><td>199</td></tr>
+<tr><td>A-028</td><td>Item number 28</td><td>36</td></tr>
+<tr><td>A-029</td><td>Item number 29</td><td>73</td></tr>
+<tr><td>A-030</td><td>Item number 30</td><td>110</td></tr>
+<tr><td>A-031</td><td>Item number 31</td><td>147</td></tr>
+<tr><td>A-032</td><td>Item number 32</td><td>184</td></tr>
+<tr><td>A-033</td><td>Item number 33</td><td>21</td></tr>
+<tr><td>A-034</td><td>Item number 34</td><td>58</td></tr>
+<tr><td>A-035</td><td>Item number 35</td><td>95</td></tr>
+<tr><td>A-036</td><td>Item number 36</td><td>132</td></tr>
+<tr><td>A-037</td><td>Item number 37</td><td>169</td></tr>
+<tr><td>A-038</td><td>Item number 38</td><td>6</td></tr>
+<tr><td>A-039</td><td>Item number 39</td><td>43</td></tr>
+<tr><td>A-040</td><td>Item number 40</td><td>80</td></tr>
+<tr><td>A-041</td><td>Item number 41</td><td>117</td></tr>
+<tr><td>A-042</td><td>Item number 42</td><td>154</td></tr>
+<tr><td>A-043</td><td>Item number 43</td><td>191</td></tr>
+<tr><td>A-044</td><td>Item number 44</td><td>28</td></tr>
+<tr><td>A-045</td><td>Item number 45</td><td>65</td></tr>
+<tr><td>A-046</td><td>Item number 46</td><td>102</td></tr>
+<tr><td>A-047</td><td>Item number 47</td><td>139</td></tr>
+<tr><td>A-048</td><td>Item number 48</td><td>176</td></tr>
+<tr><td>A-049</td><td>Item number 49</td><td>13</td></tr>
+<tr><td>A-050</td><td>Item number 50</td><td>50</td></tr>
+<tr><td>A-051</td><td>Item number 51</td><td>87</td></tr>
+<tr><td>A-052</td><td>Item number 52</td><td>124</td></tr>
+<tr><td>A-053</td><td>Item number 53</td><td>161</td></tr>
+<tr><td>A-054</td><td>Item number 54</td><td>198</td></tr>
+<tr><td>A-055</td><td>Item number 55</td><td>35</td></tr>
+<tr><td>A-056</td><td>Item number 56</td><td>72</td></tr>
+<tr><td>A-057</td><td>Item number 57</td><td>109</td></tr>
+<tr><td>A-058</td><td>Item number 58</td><td>146</td></tr>
+<tr><td>A-059</td><td>Item number 59</td><td>183</td></tr>
+<tr><td>A-060</td><td>Item number 60</td><td>20</td></tr>
+<tr><td>A-061</td><td>Item number 61</td><td>57</td></tr>
+<tr><td>A-062</td><td>Item number 62</td><td>94</td></tr>
+<tr><td>A-063</td><td>Item number 63</td><td>131</td></tr>
+<tr><td>A-064</td><td>Item number 64</td><td>168</td></tr>
+<tr><td>A-065</td><td>Item number 65</td><td>5</td></tr>
+<tr><td>A-066</td><td>Item number 66</td><td>42</td></tr>
+<tr><td>A-067</td><td>Item number 67</td><td>79</td></tr>
+<tr><td>A-068</td><td>Item number 68</td><td>116</td></tr>
+<tr><td>A-069</td><td>Item number 69</td><td>153</td></tr>
+<tr><td>A-070</td><td>Item number 70</td><td>190</td></tr>
+<tr><td>A-071</td><td>Item number 71</td><td>27</td></tr>
+<tr><td>A-072</td><td>Item number 72</td><td>64</td></tr>
+<tr><td>A-073</td><td>Item number 73</td><td>101</td></tr>
+<tr><td>A-074</td><td>Item number 74</td><td>138</td></tr>
+<tr><td>A-075</td><td>Item number 75</td><td>175</td></tr>
+<tr><td>A-076</td><td>Item number 76</td><td>12</td></tr>
+<tr><td>A-077</td><td>Item number 77</td><td>49</td></tr>
+<tr><td>A-078</td><td>Item number 78</td><td>86</td></tr>
+<tr><td>A-079</td><td>Item number 79</td><td>123</td></tr>
+<tr><td>A-080</td><td>Item number 80</td><td>160</td></tr>
+</tbody>
+</table>
+</body>
+</html>

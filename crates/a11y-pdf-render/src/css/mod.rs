@@ -413,7 +413,8 @@ impl<'i> AtRuleParser<'i> for PageBody {
         _input: &mut Parser<'i>,
     ) -> Result<String, ParseError<()>> {
         let name = name.to_ascii_lowercase();
-        if MARGIN_BOXES.contains(&name.as_str()) {
+        // `@footnote` (CSS GCPM 3, section 2.4) is kept with the margin boxes.
+        if MARGIN_BOXES.contains(&name.as_str()) || name == "footnote" {
             Ok(name)
         } else {
             Err(ParseError::custom(()))

@@ -372,3 +372,12 @@ fn no_placeholders_remain() {
         .is_empty()
     );
 }
+
+#[test]
+fn a_cleared_flow_root_takes_the_full_width_below_the_floats() {
+    let (_, _, l) = run(r#"<div style="float:left; width:100px; height:100px"></div>
+<div style="float:left; width:100px; height:100px"></div>
+<div id="r" style="display:flow-root; clear:both; height:10px"></div>"#);
+    let root = l.pages[0].fragments[0].children[0].children[2].rect;
+    assert_eq!((root.x, root.y, root.width), (20.0, 120.0, 360.0));
+}

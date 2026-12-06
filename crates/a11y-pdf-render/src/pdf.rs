@@ -32,9 +32,11 @@ use crate::layout::{
     Fragment, FragmentKind, LayoutOptions, PagedLayout, border_widths, layout_document,
     layout_margin_boxes, paddings, targets,
 };
-use crate::style::properties::{BorderCollapse, BorderStyle, Float, Position, Visibility};
+use crate::style::properties::{
+    BorderCollapse, BorderStyle, BoxDecorationBreak, Float, Position, Visibility,
+};
 use crate::style::values::Rgba;
-use crate::style::{StyleOptions, StyledDocument, style_document};
+use crate::style::{ComputedStyle, StyleOptions, StyledDocument, style_document};
 use crate::tagging::{AccessibilityIssue, Severity, Tagger};
 use crate::text::{FontDb, FontFaceDiagnostics, GlyphRun, LineItem, TextContext};
 
@@ -172,7 +174,15 @@ fn write(
     for (index, page) in layout.pages.iter().enumerate() {
         let g = &page.geometry;
         // Sizes are checked by the caller of `start_page_with`; fall back to A4.
-        let mut settings = PageSettings::from_wh(g.width * PT_PER_PX, g.height * PT_PER_PX)
+        let (w, h) = (g.width * PT_PER_PX, g.height * PT_PER_PX);
+        // `page-orientation` turns the page on the sheet (CSS Paged Media 3, section
+        // 6.4): the PDF page gets the turned size and the content a quarter turn.
+        let (sheet, rotation) = match g.rotation {
+            90 => ((h, w), Transform::from_row(0.0, 1.0, -1.0, 0.0, h, 0.0)),
+            270 => ((h, w), Transform::from_row(0.0, -1.0, 1.0, 0.0, 0.0, w)),
+            _ => ((w, h), Transform::identity()),
+        };
+        let mut settings = PageSettings::from_wh(sheet.0, sheet.1)
             .unwrap_or_else(|| PageSettings::from_wh(595.0, 842.0).unwrap());
         if labels {
             // Numbers below 1 have no decimal label: the page gets an empty one.
@@ -182,16 +192,20 @@ fn write(
             };
             settings = settings.with_page_label(label);
         }
-        painter.tagger.set_page(index);
+        painter.tagger.set_page(index, rotation);
         let mut pdf_page = document.start_page_with(settings);
         let mut surface = pdf_page.surface();
+        surface.push_transform(&rotation);
         surface.push_transform(&Transform::from_scale(PT_PER_PX, PT_PER_PX));
-        if let Some(color) = canvas {
-            Tagger::start_artifact(&mut surface);
-            fill_rect(&mut surface, 0.0, 0.0, g.width, g.height, color);
-            surface.end_tagged();
+        // A document whose root generates no box prints blank pages.
+        if tree.root.is_some() {
+            paint_page_box(&mut surface, g, canvas);
+        }
+        if let Some(area) = page.footnote_area {
+            paint_footnote_area(&mut surface, area, &g.footnote);
         }
         painter.paint_page(&mut surface, &page.fragments, g.width);
+        surface.pop();
         surface.pop();
         surface.finish();
         for (node, order, annotation) in painter.tagger.take_link_annotations() {
@@ -211,6 +225,90 @@ fn write(
     })
 }
 
+/// The footnote area's background and top border (the footnote separator), as an
+/// artifact: `area` is its border box.
+fn paint_footnote_area(
+    surface: &mut Surface,
+    area: crate::layout::Rect,
+    style: &crate::layout::FootnoteArea,
+) {
+    let border = style.border_top;
+    let has_border = border.width > 0.0 && border.color.a > 0.0;
+    if style.background.a <= 0.0 && !has_border {
+        return;
+    }
+    Tagger::start_artifact(surface);
+    fill_rect(
+        surface,
+        area.x,
+        area.y,
+        area.width,
+        area.height,
+        style.background,
+    );
+    if has_border {
+        let y = area.y + border.width / 2.0;
+        stroke_line(
+            surface,
+            (area.x, y),
+            (area.x + area.width, y),
+            border.width,
+            border.color,
+            border.style,
+        );
+    }
+    surface.end_tagged();
+}
+
+/// The page box (CSS Paged Media 3, section 3.1): its background over the whole page, the
+/// document canvas over its border box, then its border. All artifacts.
+fn paint_page_box(surface: &mut Surface, g: &crate::layout::PageGeometry, canvas: Option<Rgba>) {
+    let [top, right, bottom, left] = g.border;
+    let (x, y) = (g.margin_left, g.margin_top);
+    let w = g.width - g.margin_left - g.margin_right;
+    let h = g.height - g.margin_top - g.margin_bottom;
+    // `visibility: hidden` on the page hides its own background and border, not the
+    // document's.
+    let background = if g.visible {
+        g.background
+    } else {
+        Rgba::TRANSPARENT
+    };
+    let has_border = g.visible && g.border.iter().any(|b| b.width > 0.0 && b.color.a > 0.0);
+    if background.a <= 0.0 && canvas.is_none() && !has_border {
+        return;
+    }
+    Tagger::start_artifact(surface);
+    fill_rect(surface, 0.0, 0.0, g.width, g.height, background);
+    if let Some(color) = canvas {
+        fill_rect(surface, x, y, w, h, color);
+    }
+    let sides = [
+        (top, (x, y + top.width / 2.0), (x + w, y + top.width / 2.0)),
+        (
+            right,
+            (x + w - right.width / 2.0, y),
+            (x + w - right.width / 2.0, y + h),
+        ),
+        (
+            bottom,
+            (x, y + h - bottom.width / 2.0),
+            (x + w, y + h - bottom.width / 2.0),
+        ),
+        (
+            left,
+            (x + left.width / 2.0, y),
+            (x + left.width / 2.0, y + h),
+        ),
+    ];
+    for (b, from, to) in sides {
+        if has_border && b.width > 0.0 && b.color.a > 0.0 {
+            stroke_line(surface, from, to, b.width, b.color, b.style);
+        }
+    }
+    surface.end_tagged();
+}
+
 /// The document title (`<title>`) and language (`lang` of the root element).
 fn metadata(doc: &StyledDocument, lang: Option<&str>) -> Metadata {
     let d = &doc.document;
@@ -227,7 +325,8 @@ fn metadata(doc: &StyledDocument, lang: Option<&str>) -> Metadata {
     }
     m
 }
-/// The root's background (or the body's, when the root has none) covers the page.
+/// The root's background (or the body's, when the root has none): the document canvas,
+/// painted on the page area of every page.
 fn canvas_background(doc: &StyledDocument, tree: &BoxTree) -> Option<Rgba> {
     let root = tree.root?;
     let root_bg = tree.get(root).style.background_color;
@@ -459,6 +558,22 @@ impl Painter<'_, '_> {
             }
             // Replaced by the positioned box after layout.
             FragmentKind::Placeholder => {}
+            FragmentKind::ColumnRule { color, style } => {
+                if visible {
+                    let r = f.rect;
+                    let x = r.x + r.width / 2.0;
+                    self.start_artifact(surface);
+                    stroke_line(
+                        surface,
+                        (x, r.y),
+                        (x, r.y + r.height),
+                        r.width,
+                        *color,
+                        *style,
+                    );
+                    surface.end_tagged();
+                }
+            }
             FragmentKind::Box => {
                 let r = f.rect;
                 let is_root = self.tree.root == Some(f.id);
@@ -510,10 +625,61 @@ impl Painter<'_, '_> {
                 }
             }
         }
+        // `overflow` other than `visible` and paint containment clip the content to the
+        // padding box (the root's applies to the page, which clips anyway).
+        let (clip_x, clip_y) = (
+            s.overflow_x.clips() || s.contain.paint,
+            s.overflow_y.clips() || s.contain.paint,
+        );
+        let clip = matches!(f.kind, FragmentKind::Box)
+            && self.tree.root != Some(f.id)
+            && b.parent
+                .is_some_and(|p| self.tree.root != Some(p) || b.kind != BoxKind::Block)
+            && (clip_x || clip_y);
+        let clip = clip
+            .then(|| {
+                let border = border_widths(s);
+                let r = f.rect;
+                let far = 1.0e6;
+                let (x, w) = if clip_x {
+                    (r.x + border.left, r.width - border.left - border.right)
+                } else {
+                    (r.x - far, r.width + 2.0 * far)
+                };
+                let (y, h) = if clip_y {
+                    let clone = cloned(s, f);
+                    let top = if f.continues_before && !clone {
+                        0.0
+                    } else {
+                        border.top
+                    };
+                    let bottom = if f.continues_after && !clone {
+                        0.0
+                    } else {
+                        border.bottom
+                    };
+                    (r.y + top, r.height - top - bottom)
+                } else {
+                    (r.y - far, r.height + 2.0 * far)
+                };
+                // An empty box still paints its content, clipped away: text hidden this
+                // way (visually hidden text for screen readers) stays in the tagged
+                // content.
+                let mut pb = PathBuilder::new();
+                pb.push_rect(KRect::from_xywh(x, y, w.max(0.001), h.max(0.001))?);
+                pb.finish()
+            })
+            .flatten();
+        if let Some(path) = &clip {
+            surface.push_clip_path(path, &krilla::paint::FillRule::NonZero);
+        }
         for c in &f.children {
             if self.layer(c).is_none() {
                 self.paint(surface, c, f.rect.width);
             }
+        }
+        if clip.is_some() {
+            surface.pop();
         }
         if matches!(f.kind, FragmentKind::Box)
             && !self.artifact
@@ -579,9 +745,18 @@ impl Painter<'_, '_> {
         let w = border_widths(s);
         let r = f.rect;
         let color = |c: Option<Rgba>| c.unwrap_or(s.color);
-        // Sliced boxes have no border where they continue.
-        let top = if f.continues_before { 0.0 } else { w.top };
-        let bottom = if f.continues_after { 0.0 } else { w.bottom };
+        // Sliced boxes have no border where they continue; cloned ones repeat it.
+        let clone = cloned(s, f);
+        let top = if f.continues_before && !clone {
+            0.0
+        } else {
+            w.top
+        };
+        let bottom = if f.continues_after && !clone {
+            0.0
+        } else {
+            w.bottom
+        };
         let sides = [
             (
                 top,
@@ -839,7 +1014,14 @@ pub fn render_html(html: &str, options: &RenderOptions) -> Result<RenderOutput, 
     let mut layout = layout_document(&doc, &tree, &mut text, &layout_options);
     // `target-counter()` needs the pages of its targets: lay out again with the pages
     // found, until they no longer change (the numbers can move line and page breaks).
-    if tree.uses_targets {
+    // So does a footnote counter reset by `@page` rules (per-page numbering).
+    let footnote_resets = doc.page_rules.iter().any(|r| {
+        r.declarations.iter().any(|d| {
+            d.name.eq_ignore_ascii_case("counter-reset")
+                && d.value.to_ascii_lowercase().contains("footnote")
+        })
+    });
+    if tree.uses_targets || footnote_resets {
         let mut known = crate::boxes::Targets::default();
         for _ in 0..3 {
             let found = targets(&doc, &tree, &layout);
@@ -1042,6 +1224,12 @@ fn percent_decode(s: &str) -> Vec<u8> {
         }
     }
     out
+}
+
+/// Whether a fragment repeats its box's edges (`box-decoration-break: clone`); an
+/// empty continuation (overflow alone) has none.
+fn cloned(s: &ComputedStyle, f: &Fragment) -> bool {
+    s.box_decoration_break == BoxDecorationBreak::Clone && f.rect.height > 0.0
 }
 
 #[cfg(test)]

@@ -1,0 +1,36 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Text structure</title>
+<style>
+@page { size: A4; margin: 20mm }
+body { font: 11pt/1.45 serif }
+h1, h2, h3 { font-family: sans-serif; line-height: 1.2 }
+
+</style>
+</head>
+<body>
+<main>
+<h1>Text structure</h1>
+<p>An introduction with <em>emphasis</em>, <strong>strong importance</strong>, <code>inline code</code>,
+an abbreviation (<abbr title="World Wide Web Consortium">W3C</abbr>), a quotation: <q>quoted words</q>,
+and a word in another language: <span lang="fr">bonjour</span>.</p>
+<h2>Lists</h2>
+<ul><li>First item</li><li>Second item with a nested list
+  <ol><li>Nested one</li><li>Nested two</li></ol></li><li>Third item</li></ul>
+<ol start="5"><li>Five</li><li>Six</li></ol>
+<dl><dt>Term</dt><dd>Its definition.</dd><dt>Another term</dt><dd>Another definition.</dd></dl>
+<h2>Quotations and code</h2>
+<blockquote><p>Lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do eiusmod tempor incididunt ut labore et dolore magna aliqua. Ut enim ad minim veniam, quis nostrud exercitation ullamco laboris nisi ut aliquip ex ea commodo consequat.</p></blockquote>
+<pre><code>fn main() {
+    println!("Hello, PDF/UA");
+}</code></pre>
+<h3>A third-level heading</h3>
+<p>Lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do eiusmod tempor incididunt ut labore et dolore magna aliqua. Ut enim ad minim veniam, quis nostrud exercitation ullamco laboris nisi ut aliquip ex ea commodo consequat.</p>
+<p>Links: <a href="https://www.w3.org/WAI/">the WAI home page</a> and
+<a href="#end">the end of this document</a>.</p>
+<p id="end">The end.</p>
+</main>
+</body>
+</html>

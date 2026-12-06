@@ -13,7 +13,7 @@ use std::num::{NonZeroU16, NonZeroU32};
 use krilla::action::{Action, LinkAction};
 use krilla::annotation::{Annotation, LinkAnnotation, Target};
 use krilla::destination::XyzDestination;
-use krilla::geom::{Point, Quadrilateral, Rect as KRect};
+use krilla::geom::{Point, Quadrilateral, Rect as KRect, Transform};
 use krilla::outline::{Outline, OutlineNode};
 use krilla::surface::Surface;
 use krilla::tagging::{
@@ -168,6 +168,8 @@ pub(crate) struct Tagger<'a> {
     positions: HashMap<BoxId, (usize, f32, f32)>,
     links: Vec<LinkArea>,
     page: usize,
+    /// From the page's points to the PDF page's: a rotation for `page-orientation`.
+    page_transform: Transform,
     /// The first box of each node, in document order.
     first_box: HashMap<NodeId, BoxId>,
     /// Elements by `id` (and `<a name>`), for internal links.
@@ -300,6 +302,7 @@ impl<'a> Tagger<'a> {
             positions,
             links: Vec::new(),
             page: 0,
+            page_transform: Transform::identity(),
             first_box,
             anchors,
             header_ids: HashMap::new(),
@@ -908,7 +911,7 @@ impl<'a> Tagger<'a> {
                 let order = self.next_order(id);
                 self.nodes[n].leaves.push((order, identifier));
                 if self.nodes[n].role == Role::Figure {
-                    let pt = scale(rect);
+                    let pt = self.to_page(rect);
                     let bbox = match self.nodes[n].bbox {
                         Some((page, r)) if page == self.page => (page, union(r, pt)),
                         _ => (self.page, pt),
@@ -918,7 +921,7 @@ impl<'a> Tagger<'a> {
                 if let Some(link) = self.link_ancestor(n) {
                     self.links.push(LinkArea {
                         node: link,
-                        rect: scale(rect),
+                        rect: self.to_page(rect),
                         order,
                     });
                 }
@@ -961,9 +964,17 @@ impl<'a> Tagger<'a> {
         None
     }
 
-    /// Sets the index of the page being painted.
-    pub(crate) fn set_page(&mut self, page: usize) {
+    /// Sets the index of the page being painted, and the transform from its points to
+    /// those of the PDF page.
+    pub(crate) fn set_page(&mut self, page: usize, transform: Transform) {
         self.page = page;
+        self.page_transform = transform;
+    }
+
+    /// A rectangle in CSS pixels of the page, in points of the PDF page.
+    fn to_page(&self, rect: KRect) -> KRect {
+        let r = scale(rect);
+        r.transform(self.page_transform).unwrap_or(r)
     }
 
     /// The link annotations of the page just painted, with the structure element each

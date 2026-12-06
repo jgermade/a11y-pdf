@@ -22,7 +22,7 @@ use taffy::{
 use super::pieces::Piece;
 use super::{
     BreakBetween, BreakInside, Engine, Flow, Fragment, FragmentKind, Open, Rect, border_widths,
-    lpa, paddings,
+    cloned_edges, lpa, paddings,
 };
 use crate::boxes::{BoxId, BoxKind};
 use crate::style::grid::{GridLine, Repeat, TrackBreadth, TrackList, TrackListItem, TrackSize};
@@ -55,6 +55,9 @@ struct Tree<'e, 'a> {
     calcs: Vec<LengthPercentage>,
     /// Leaf items laid out at a border-box width.
     laid: HashMap<(BoxId, u32), Fragment>,
+    /// The rows of the outermost container when it is a grid: start and end of each
+    /// track, from its border box.
+    grid_rows: Option<Vec<(f32, f32)>>,
 }
 
 fn calc_handle(index: usize) -> CalcHandle {
@@ -110,6 +113,7 @@ impl<'e, 'a> Tree<'e, 'a> {
             nodes: Vec::new(),
             calcs: Vec::new(),
             laid: HashMap::new(),
+            grid_rows: None,
         }
     }
 
@@ -308,7 +312,7 @@ impl<'e, 'a> Tree<'e, 'a> {
             t.align_content = content_align(s.align_content);
             t.justify_content = content_align(s.justify_content);
             t.gap = taffy::Size {
-                width: self.lp(s.column_gap),
+                width: self.lp(s.column_gap.unwrap_or(LengthPercentage::ZERO)),
                 height: self.lp(s.row_gap),
             };
             t.flex_direction = match s.flex_direction {
@@ -672,6 +676,18 @@ impl LayoutGridContainer for Tree<'_, '_> {
     fn get_grid_child_style(&self, node: NodeId) -> Self::GridItemStyle<'_> {
         &self.nodes[usize::from(node)].style
     }
+
+    fn set_detailed_grid_info(&mut self, node: NodeId, info: taffy::DetailedGridInfo) {
+        if usize::from(node) == 0 {
+            self.grid_rows = Some(
+                info.rows
+                    .positions
+                    .iter()
+                    .map(|l| (l.start, l.end))
+                    .collect(),
+            );
+        }
+    }
 }
 
 /// Groups items into pieces: items whose vertical extents overlap share a piece.
@@ -699,8 +715,79 @@ fn pieces(mut items: Vec<Fragment>, head: f32) -> (Vec<Piece>, f32) {
             gap_before: (top - previous).max(0.0),
             height: bottom - top,
             fragments: group,
+            break_before: None,
         });
         previous = previous.max(bottom);
+    }
+    (result, previous)
+}
+
+/// Groups grid items into pieces by rows (`rows`: start and end of each track): rows
+/// joined by items that span them share a piece, and empty rows make pieces of their
+/// own; the gaps between pieces are the gutters. `head` is the container's top border
+/// and padding.
+fn grid_pieces(mut items: Vec<Fragment>, rows: &[(f32, f32)], head: f32) -> (Vec<Piece>, f32) {
+    // The row an edge falls in: the last one starting at or above it.
+    let row_of = |y: f32| {
+        rows.iter()
+            .rposition(|&(start, _)| start <= y + 0.01)
+            .unwrap_or(0)
+    };
+    let n = rows.len();
+    // How far the rows joined with each row by spanning items reach.
+    let mut reach: Vec<usize> = (0..n).collect();
+    let spans: Vec<(usize, usize)> = items
+        .iter()
+        .map(|f| {
+            let first = row_of(f.rect.y);
+            // The last row the item reaches into.
+            let bottom = f.rect.y + f.rect.height;
+            let last = rows
+                .iter()
+                .rposition(|&(start, _)| start < bottom - 0.01)
+                .unwrap_or(0)
+                .max(first);
+            (first, last)
+        })
+        .collect();
+    for &(first, last) in &spans {
+        reach[first] = reach[first].max(last);
+    }
+    let mut groups: Vec<(usize, usize)> = Vec::new();
+    let mut r = 0;
+    while r < n {
+        let mut end = reach[r];
+        let mut k = r;
+        while k <= end {
+            end = end.max(reach[k]);
+            k += 1;
+        }
+        groups.push((r, end));
+        r = end + 1;
+    }
+    let mut buckets: Vec<Vec<Fragment>> = vec![Vec::new(); groups.len()];
+    for (f, (first, _)) in items.drain(..).zip(spans) {
+        let g = groups
+            .iter()
+            .position(|&(a, b)| (a..=b).contains(&first))
+            .unwrap_or(0);
+        buckets[g].push(f);
+    }
+    let mut previous = head;
+    let mut result = Vec::with_capacity(groups.len());
+    for (&(a, b), mut group) in groups.iter().zip(buckets) {
+        let top = rows[a].0;
+        let bottom = rows[b].1.max(super::pieces::bottom_of(&group));
+        for f in &mut group {
+            f.translate(0.0, -top);
+        }
+        result.push(Piece {
+            gap_before: (top - previous).max(0.0),
+            height: (bottom - top).max(0.0),
+            fragments: group,
+            break_before: None,
+        });
+        previous = previous.max(rows[b].1);
     }
     (result, previous)
 }
@@ -723,6 +810,33 @@ impl Engine<'_> {
         (min, max.max(min))
     }
 
+    /// A forced break before (or after) a laid-out flex or grid item: its own, or one
+    /// of the items in the first (or last) row of a flex or grid container it is.
+    fn item_break(&self, flow: &Flow, f: &Fragment, after: bool) -> Option<BreakBetween> {
+        if let Some(b) = self.edge_break(flow, f.id, after) {
+            return Some(b);
+        }
+        if !matches!(self.tree.get(f.id).kind, BoxKind::Flex | BoxKind::Grid) {
+            return None;
+        }
+        let edge = |c: &Fragment| {
+            if after {
+                c.rect.y + c.rect.height
+            } else {
+                -c.rect.y
+            }
+        };
+        let extreme = f
+            .children
+            .iter()
+            .map(edge)
+            .fold(f32::NEG_INFINITY, f32::max);
+        f.children
+            .iter()
+            .filter(|c| (edge(c) - extreme).abs() < 0.01)
+            .find_map(|c| self.item_break(flow, c, after))
+    }
+
     /// Lays out a flex or grid container into the flow.
     pub(super) fn layout_flex_grid(
         &mut self,
@@ -740,7 +854,7 @@ impl Engine<'_> {
         let width = h.border_box();
         let head = h.border.top + h.padding.top;
 
-        let (items, height) = {
+        let (items, height, rows) = {
             let mut tree = Tree::new(self);
             tree.build(id);
             let out = tree.run(
@@ -749,24 +863,41 @@ impl Engine<'_> {
                 Some(cb_width),
                 RunMode::PerformLayout,
             );
-            (tree.items(0, x, 0.0), out.size.height)
+            let rows = tree.grid_rows.take();
+            (tree.items(0, x, 0.0), out.size.height, rows)
         };
 
-        if matches!(
-            s.break_before,
-            BreakBetween::Page
-                | BreakBetween::Left
-                | BreakBetween::Right
-                | BreakBetween::Recto
-                | BreakBetween::Verso
-        ) {
-            flow.pending_break = Some(s.break_before);
+        // Forced breaks before and after items apply between the pieces (flex lines,
+        // grid rows) they start and end; those of the first piece apply before the
+        // container (CSS Flexbox 1, section 12).
+        let (mut pieces, bottom) = match rows {
+            Some(rows) if !rows.is_empty() => grid_pieces(items, &rows, head),
+            _ => pieces(items, head),
+        };
+        let mut after = None;
+        for piece in &mut pieces {
+            piece.break_before = piece
+                .fragments
+                .iter()
+                .find_map(|f| self.item_break(flow, f, false))
+                .or(after);
+            after = piece
+                .fragments
+                .iter()
+                .find_map(|f| self.item_break(flow, f, true));
+        }
+        let before = pieces
+            .first_mut()
+            .and_then(|p| p.break_before.take())
+            .filter(|_| !flow.forces(s.break_before))
+            .unwrap_or(s.break_before);
+        if flow.forces(before) {
+            flow.pending_break = Some(before);
         }
         flow.apply_pending_break(self.page_rules);
         flow.margin.add(lpa(&s.margin_top, cb_width).unwrap_or(0.0));
         self.clear_floats(flow, &s);
 
-        let (pieces, bottom) = pieces(items, head);
         if flow.fragmentable && flow.placed {
             let avoid_inside = !matches!(s.break_inside, BreakInside::Auto);
             let avoid_after =
@@ -774,9 +905,10 @@ impl Engine<'_> {
             let mut needed = if avoid_inside {
                 height
             } else {
-                pieces
-                    .first()
-                    .map_or(height, |p| head + p.gap_before + p.height)
+                // The start of the first line: items split inside.
+                pieces.first().map_or(height, |p| {
+                    head + p.gap_before + self.piece_start(flow, p, s.line_height_px())
+                })
             };
             if avoid_after && let Some(n) = next {
                 needed = height + self.tree.get(n).style.line_height_px();
@@ -786,7 +918,8 @@ impl Engine<'_> {
                 flow.page_break(self.page_rules);
             }
         }
-        flow.stack.push(Open {
+        let clone = cloned_edges(&s, &h);
+        flow.push_open(Open {
             id,
             x,
             width,
@@ -794,6 +927,9 @@ impl Engine<'_> {
             consumed: 0.0,
             continues_before: false,
             children: Vec::new(),
+            resize: None,
+            clone,
+            breaks: 0,
         });
         flow.resolve_margin();
         flow.y += head;
@@ -801,15 +937,30 @@ impl Engine<'_> {
         self.place_pieces(flow, pieces, &[], &[], head);
 
         // The rest of the container: free space at the end, padding and border.
-        let mut tail = (height - bottom).max(0.0);
-        while flow.fragmentable && tail > 0.0 && flow.y + tail > flow.limit {
+        // A cloned bottom edge has its room kept on every page.
+        let kept = clone.map_or(0.0, |c| c.1);
+        let mut tail = (height - bottom - kept).max(0.0);
+        while flow.fragmentable && tail > 0.0 && flow.y + tail > flow.limit + 0.01 {
             tail -= flow.remaining();
             flow.y = flow.limit;
             flow.page_break(self.page_rules);
         }
-        flow.y += tail;
+        flow.y += tail + kept;
+        // Content pushed down by breaks makes the container taller, unless its height
+        // is fixed (`height` or `max-height`): then the content overflows it.
+        let fixed = !matches!(s.height, LengthPercentageAuto::Auto)
+            || !matches!(s.max_height, MaxSize::None);
+        if let Some(open) = flow.stack.last()
+            && fixed
+            && let Some(start) = open.start
+        {
+            let used = open.consumed + (flow.y - start);
+            if used > height + 0.01 {
+                flow.y = (flow.y - (used - height)).max(start);
+            }
+        }
 
-        let open = flow.stack.pop().expect("open container");
+        let open = flow.pop_open();
         let start = open.start.unwrap_or(flow.y);
         flow.push_fragment(Fragment {
             id,
@@ -827,6 +978,11 @@ impl Engine<'_> {
         });
         flow.margin
             .add(lpa(&s.margin_bottom, cb_width).unwrap_or(0.0));
-        self.after_break(flow, &s);
+        let after = after.filter(|_| !flow.forces(s.break_after));
+        if let Some(b) = after {
+            flow.pending_break = Some(b);
+        } else {
+            self.after_break(flow, &s);
+        }
     }
 }
