@@ -30,7 +30,7 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 
 pub use margin::{MARGIN_BOXES, layout_margin_boxes, targets};
-pub use page::{PageGeometry, page_geometry, page_geometry_named};
+pub use page::{PageBorder, PageGeometry, page_geometry, page_geometry_named};
 
 use crate::boxes::{BoxId, BoxKind, BoxTree, Replaced, inline_svg_key};
 use crate::css::PageRule;
@@ -171,16 +171,16 @@ pub fn layout_document(
     flow.name = name.clone();
     flow.next_name = name;
     if let Some(root) = tree.root {
-        let x = geometry.margin_left;
+        let x = geometry.area_left();
         engine.layout_block(&mut flow, root, x, geometry.content_width(), true, None);
     }
     let mut pages = flow.finish();
     // The flow is laid out at the first page's left margin: content on a page whose left
     // margin differs (mirrored `:left` / `:right` margins) moves to it. Positioned boxes
     // are placed afterwards, from the moved content.
-    let x0 = geometry.margin_left;
+    let x0 = geometry.area_left();
     for page in &mut pages {
-        let dx = page.geometry.margin_left - x0;
+        let dx = page.geometry.area_left() - x0;
         if dx != 0.0 {
             for f in &mut page.fragments {
                 f.translate(dx, 0.0);
@@ -386,11 +386,11 @@ impl Flow {
             name: None,
             next_name: None,
             limit: if fragmentable {
-                geometry.margin_top + geometry.content_height()
+                geometry.area_top() + geometry.content_height()
             } else {
                 f32::INFINITY
             },
-            y: geometry.margin_top,
+            y: geometry.area_top(),
             margin: Margin::default(),
             stack: Vec::new(),
             roots: Vec::new(),
@@ -400,14 +400,14 @@ impl Flow {
             bfc: 0,
             bfcs: 0,
             footnotes: Vec::new(),
-            footnote_x: geometry.margin_left,
+            footnote_x: geometry.area_left(),
             footnote_width: geometry.content_width(),
         }
     }
 
     /// Bottom of the page area.
     fn area_bottom(&self) -> f32 {
-        self.geometry.margin_top + self.geometry.content_height()
+        self.geometry.area_top() + self.geometry.content_height()
     }
 
     /// Height of the footnote area of the current page.
@@ -598,8 +598,8 @@ impl Flow {
         self.name = self.next_name.clone();
         self.geometry = page_geometry_named(page_rules, index + 1, false, self.name.as_deref());
         self.blank = false;
-        self.limit = self.geometry.margin_top + self.geometry.content_height();
-        self.y = self.geometry.margin_top;
+        self.limit = self.geometry.area_top() + self.geometry.content_height();
+        self.y = self.geometry.area_top();
         self.margin = Margin::default();
         self.placed = false;
         // Floats are monolithic: they stay on the page they were placed on.
@@ -688,11 +688,11 @@ impl Flow {
             return;
         }
         let index = self.pages.len();
-        let old_top = self.geometry.margin_top;
+        let old_top = self.geometry.area_top();
         self.name = name;
         self.geometry = page_geometry_named(page_rules, index, self.blank, self.name.as_deref());
         self.limit = self.area_bottom() - self.footnote_height();
-        let dy = self.geometry.margin_top - old_top;
+        let dy = self.geometry.area_top() - old_top;
         self.y += dy;
         for open in &mut self.stack {
             if let Some(start) = &mut open.start {

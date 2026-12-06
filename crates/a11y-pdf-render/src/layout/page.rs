@@ -1,13 +1,38 @@
 //! Page boxes: `@page` size and margins (CSS Paged Media 3).
 
 use crate::css::{Declaration, PageRule};
+use crate::style::ComputedStyle;
+use crate::style::properties::{BorderStyle, ComputeContext, Visibility};
 use crate::style::shorthands;
-use crate::style::values::{LengthContext, length_percentage, parse_all};
+use crate::style::values::{
+    LengthContext, LengthPercentageAuto, Rgba, length_percentage, parse_all,
+};
 
 /// CSS pixels per millimetre.
 const PX_PER_MM: f32 = 96.0 / 25.4;
 
-/// The size and margins of one page, in CSS pixels.
+/// A side of the page box's border: width, style and color.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PageBorder {
+    /// Width (0 when the style is `none` or `hidden`).
+    pub width: f32,
+    /// Style.
+    pub style: BorderStyle,
+    /// Color.
+    pub color: Rgba,
+}
+
+impl Default for PageBorder {
+    fn default() -> Self {
+        PageBorder {
+            width: 0.0,
+            style: BorderStyle::None,
+            color: Rgba::TRANSPARENT,
+        }
+    }
+}
+
+/// The size, margins and decoration of one page box, in CSS pixels.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PageGeometry {
     /// Page width.
@@ -22,6 +47,14 @@ pub struct PageGeometry {
     pub margin_bottom: f32,
     /// Left margin.
     pub margin_left: f32,
+    /// Border of the page box: top, right, bottom, left.
+    pub border: [PageBorder; 4],
+    /// Padding of the page box: top, right, bottom, left.
+    pub padding: [f32; 4],
+    /// Background color of the page box (painted over the whole page).
+    pub background: Rgba,
+    /// Whether the page box's own background and border are painted (`visibility`).
+    pub visible: bool,
 }
 
 impl Default for PageGeometry {
@@ -35,19 +68,39 @@ impl Default for PageGeometry {
             margin_right: margin,
             margin_bottom: margin,
             margin_left: margin,
+            border: [PageBorder::default(); 4],
+            padding: [0.0; 4],
+            background: Rgba::TRANSPARENT,
+            visible: true,
         }
     }
 }
 
 impl PageGeometry {
+    /// Left edge of the page area: inside the margin, border and padding.
+    pub fn area_left(&self) -> f32 {
+        self.margin_left + self.border[3].width + self.padding[3]
+    }
+
+    /// Top edge of the page area.
+    pub fn area_top(&self) -> f32 {
+        self.margin_top + self.border[0].width + self.padding[0]
+    }
+
     /// Width of the page area.
     pub fn content_width(&self) -> f32 {
-        (self.width - self.margin_left - self.margin_right).max(0.0)
+        (self.width - self.area_left() - self.margin_right - self.border[1].width - self.padding[1])
+            .max(0.0)
     }
 
     /// Height of the page area.
     pub fn content_height(&self) -> f32 {
-        (self.height - self.margin_top - self.margin_bottom).max(0.0)
+        (self.height
+            - self.area_top()
+            - self.margin_bottom
+            - self.border[2].width
+            - self.padding[2])
+            .max(0.0)
     }
 }
 
@@ -127,12 +180,28 @@ pub fn page_geometry_named(
 
     let mut geometry = PageGeometry::default();
     let mut margins: [Option<String>; 4] = Default::default();
+    // The other properties of the page context, computed as for an element.
+    let mut style = ComputedStyle::initial();
+    let mut ctx = ComputeContext {
+        lengths: LengthContext {
+            em: style.font_size,
+            rem: style.font_size,
+            vw: geometry.width,
+            vh: geometry.height,
+        },
+        parent_font_size: style.font_size,
+        parent_font_weight: style.font_weight,
+        color: style.color,
+    };
+    let mut longhands = Vec::new();
+    let mut sized = false;
     for (_, _, _, d) in matching {
         let name = d.name.to_ascii_lowercase();
         if name == "size" {
             if let Some((w, h)) = parse_size(&d.value) {
                 geometry.width = w;
                 geometry.height = h;
+                sized = !d.value.trim().eq_ignore_ascii_case("auto");
             }
             continue;
         }
@@ -144,13 +213,34 @@ pub fn page_geometry_named(
                 "margin-right" => 1,
                 "margin-bottom" => 2,
                 "margin-left" => 3,
-                _ => continue,
+                _ => {
+                    longhands.push((longhand, value));
+                    continue;
+                }
             };
             margins[side] = Some(value);
         }
     }
+    // The font first: `em` in the other properties refers to it.
+    for (name, value) in &longhands {
+        if name.starts_with("font") {
+            style.set_property(name, value, &ctx);
+        }
+    }
+    ctx.lengths.em = style.font_size;
+    for (name, value) in &longhands {
+        if name == "color" {
+            style.set_property(name, value, &ctx);
+        }
+    }
+    ctx.color = style.color;
+    for (name, value) in &longhands {
+        if !name.starts_with("font") && name != "color" {
+            style.set_property(name, value, &ctx);
+        }
+    }
     let ctx = LengthContext {
-        em: 16.0,
+        em: style.font_size,
         rem: 16.0,
         vw: geometry.width,
         vh: geometry.height,
@@ -166,6 +256,61 @@ pub fn page_geometry_named(
     geometry.margin_right = resolve(&margins[1], geometry.width, m);
     geometry.margin_bottom = resolve(&margins[2], geometry.height, m);
     geometry.margin_left = resolve(&margins[3], geometry.width, m);
+
+    let widths = super::border_widths(&style);
+    let side = |width: f32, style_: BorderStyle, color: Option<Rgba>| PageBorder {
+        width,
+        style: style_,
+        color: color.unwrap_or(style.color),
+    };
+    geometry.border = [
+        side(widths.top, style.border_top_style, style.border_top_color),
+        side(
+            widths.right,
+            style.border_right_style,
+            style.border_right_color,
+        ),
+        side(
+            widths.bottom,
+            style.border_bottom_style,
+            style.border_bottom_color,
+        ),
+        side(
+            widths.left,
+            style.border_left_style,
+            style.border_left_color,
+        ),
+    ];
+    let padding = super::paddings(&style, geometry.width);
+    geometry.padding = [padding.top, padding.right, padding.bottom, padding.left];
+    geometry.background = style.background_color;
+    geometry.visible = style.visibility == Visibility::Visible;
+    // Without a `size`, `width` and `height` give the page area (as Chromium does): the
+    // page is the area with its padding, border and margins.
+    if !sized {
+        let fixed = |v: &LengthPercentageAuto| match v {
+            LengthPercentageAuto::Value(l) if !l.has_percentage() && l.px >= 0.0 => Some(l.px),
+            _ => None,
+        };
+        if let Some(w) = fixed(&style.width) {
+            geometry.width = geometry.margin_left
+                + geometry.margin_right
+                + geometry.border[1].width
+                + geometry.border[3].width
+                + geometry.padding[1]
+                + geometry.padding[3]
+                + w;
+        }
+        if let Some(h) = fixed(&style.height) {
+            geometry.height = geometry.margin_top
+                + geometry.margin_bottom
+                + geometry.border[0].width
+                + geometry.border[2].width
+                + geometry.padding[0]
+                + geometry.padding[2]
+                + h;
+        }
+    }
     geometry
 }
 
@@ -345,6 +490,31 @@ mod tests {
         let g = page_geometry(&rules, 0, false);
         assert!((g.width - 793.7).abs() < 0.1 && (g.height - 559.4).abs() < 0.1);
         assert_eq!(parse_size("100px"), Some((100.0, 100.0)));
+    }
+
+    #[test]
+    fn page_box_border_padding_background_and_area_size() {
+        let rules = pages(
+            "@page { margin: 10px 20px; border: 5px solid green; padding: 1em 2px;
+                     background: yellow; width: 300px; height: 200px; font-size: 10px }",
+        );
+        let g = page_geometry(&rules, 0, false);
+        // Without `size`, the page is the area with its padding, border and margins.
+        assert_eq!(
+            (g.width, g.height),
+            (300.0 + 4.0 + 10.0 + 40.0, 200.0 + 20.0 + 10.0 + 20.0)
+        );
+        assert_eq!((g.area_left(), g.area_top()), (27.0, 25.0));
+        assert_eq!((g.content_width(), g.content_height()), (300.0, 200.0));
+        assert_eq!(g.border[0].width, 5.0);
+        assert_eq!(g.border[0].style, BorderStyle::Solid);
+        assert!(g.background.a > 0.0 && g.visible);
+        // With `size`, `width` and `height` do not change the page.
+        let rules =
+            pages("@page { size: 400px 300px; margin: 0; width: 10px; visibility: hidden }");
+        let g = page_geometry(&rules, 0, false);
+        assert_eq!((g.width, g.content_width()), (400.0, 400.0));
+        assert!(!g.visible);
         assert_eq!(parse_size("10%"), None);
     }
 }

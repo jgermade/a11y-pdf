@@ -186,19 +186,9 @@ fn write(
         let mut pdf_page = document.start_page_with(settings);
         let mut surface = pdf_page.surface();
         surface.push_transform(&Transform::from_scale(PT_PER_PX, PT_PER_PX));
-        if let Some(color) = canvas {
-            Tagger::start_artifact(&mut surface);
-            // The document canvas covers the page box's border box: the page area,
-            // not the page margins (CSS Paged Media 3, section 3.1).
-            fill_rect(
-                &mut surface,
-                g.margin_left,
-                g.margin_top,
-                g.content_width(),
-                g.content_height(),
-                color,
-            );
-            surface.end_tagged();
+        // A document whose root generates no box prints blank pages.
+        if tree.root.is_some() {
+            paint_page_box(&mut surface, g, canvas);
         }
         painter.paint_page(&mut surface, &page.fragments, g.width);
         surface.pop();
@@ -218,6 +208,55 @@ fn write(
         pdf_ua,
         issues: tagger.issues,
     })
+}
+
+/// The page box (CSS Paged Media 3, section 3.1): its background over the whole page, the
+/// document canvas over its border box, then its border. All artifacts.
+fn paint_page_box(surface: &mut Surface, g: &crate::layout::PageGeometry, canvas: Option<Rgba>) {
+    let [top, right, bottom, left] = g.border;
+    let (x, y) = (g.margin_left, g.margin_top);
+    let w = g.width - g.margin_left - g.margin_right;
+    let h = g.height - g.margin_top - g.margin_bottom;
+    // `visibility: hidden` on the page hides its own background and border, not the
+    // document's.
+    let background = if g.visible {
+        g.background
+    } else {
+        Rgba::TRANSPARENT
+    };
+    let has_border = g.visible && g.border.iter().any(|b| b.width > 0.0 && b.color.a > 0.0);
+    if background.a <= 0.0 && canvas.is_none() && !has_border {
+        return;
+    }
+    Tagger::start_artifact(surface);
+    fill_rect(surface, 0.0, 0.0, g.width, g.height, background);
+    if let Some(color) = canvas {
+        fill_rect(surface, x, y, w, h, color);
+    }
+    let sides = [
+        (top, (x, y + top.width / 2.0), (x + w, y + top.width / 2.0)),
+        (
+            right,
+            (x + w - right.width / 2.0, y),
+            (x + w - right.width / 2.0, y + h),
+        ),
+        (
+            bottom,
+            (x, y + h - bottom.width / 2.0),
+            (x + w, y + h - bottom.width / 2.0),
+        ),
+        (
+            left,
+            (x + left.width / 2.0, y),
+            (x + left.width / 2.0, y + h),
+        ),
+    ];
+    for (b, from, to) in sides {
+        if has_border && b.width > 0.0 && b.color.a > 0.0 {
+            stroke_line(surface, from, to, b.width, b.color, b.style);
+        }
+    }
+    surface.end_tagged();
 }
 
 /// The document title (`<title>`) and language (`lang` of the root element).

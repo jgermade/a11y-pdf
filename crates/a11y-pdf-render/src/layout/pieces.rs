@@ -163,7 +163,7 @@ impl Engine<'_> {
                 let page = flow.geometry.content_height();
                 let fits_page = head + header_h + piece.height + footer_h <= page;
                 let fresh =
-                    !body_on_page && flow.y <= flow.geometry.margin_top + head + header_h + 0.01;
+                    !body_on_page && flow.y <= flow.geometry.area_top() + head + header_h + 0.01;
                 let next_page = |engine: &Self, flow: &mut Flow| {
                     // Next page, with the footer and header repeated.
                     for p in footer {
