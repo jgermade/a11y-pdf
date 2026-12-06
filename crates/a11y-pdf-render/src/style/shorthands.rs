@@ -33,6 +33,21 @@ pub fn expand(name: &str, value: &str) -> Option<Vec<(String, String)>> {
             border_side(name, &parts, global, value)?
         }
         "columns" => columns(&parts, global, value)?,
+        "overflow" => match parts.as_slice() {
+            _ if global => vec![
+                ("overflow-x".into(), value.to_owned()),
+                ("overflow-y".into(), value.to_owned()),
+            ],
+            [x] => vec![
+                ("overflow-x".into(), x.clone()),
+                ("overflow-y".into(), x.clone()),
+            ],
+            [x, y] => vec![
+                ("overflow-x".into(), x.clone()),
+                ("overflow-y".into(), y.clone()),
+            ],
+            _ => Vec::new(),
+        },
         "border-block" | "border-inline" => {
             let sides = if name == "border-block" {
                 ["top", "bottom"]

@@ -623,10 +623,52 @@ impl Painter<'_, '_> {
                 }
             }
         }
+        // `overflow` other than `visible` clips the content to the padding box (the
+        // root's applies to the page, which clips anyway).
+        let clip = matches!(f.kind, FragmentKind::Box)
+            && self.tree.root != Some(f.id)
+            && b.parent
+                .is_some_and(|p| self.tree.root != Some(p) || b.kind != BoxKind::Block)
+            && (s.overflow_x.clips() || s.overflow_y.clips());
+        let clip = clip
+            .then(|| {
+                let border = border_widths(s);
+                let r = f.rect;
+                let far = 1.0e6;
+                let (x, w) = if s.overflow_x.clips() {
+                    (r.x + border.left, r.width - border.left - border.right)
+                } else {
+                    (r.x - far, r.width + 2.0 * far)
+                };
+                let (y, h) = if s.overflow_y.clips() {
+                    let top = if f.continues_before { 0.0 } else { border.top };
+                    let bottom = if f.continues_after {
+                        0.0
+                    } else {
+                        border.bottom
+                    };
+                    (r.y + top, r.height - top - bottom)
+                } else {
+                    (r.y - far, r.height + 2.0 * far)
+                };
+                // An empty box still paints its content, clipped away: text hidden this
+                // way (visually hidden text for screen readers) stays in the tagged
+                // content.
+                let mut pb = PathBuilder::new();
+                pb.push_rect(KRect::from_xywh(x, y, w.max(0.001), h.max(0.001))?);
+                pb.finish()
+            })
+            .flatten();
+        if let Some(path) = &clip {
+            surface.push_clip_path(path, &krilla::paint::FillRule::NonZero);
+        }
         for c in &f.children {
             if self.layer(c).is_none() {
                 self.paint(surface, c, f.rect.width);
             }
+        }
+        if clip.is_some() {
+            surface.pop();
         }
         if matches!(f.kind, FragmentKind::Box)
             && !self.artifact

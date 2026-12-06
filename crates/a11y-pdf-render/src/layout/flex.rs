@@ -813,7 +813,7 @@ impl Engine<'_> {
 
         // The rest of the container: free space at the end, padding and border.
         let mut tail = (height - bottom).max(0.0);
-        while flow.fragmentable && tail > 0.0 && flow.y + tail > flow.limit {
+        while flow.fragmentable && tail > 0.0 && flow.y + tail > flow.limit + 0.01 {
             tail -= flow.remaining();
             flow.y = flow.limit;
             flow.page_break(self.page_rules);

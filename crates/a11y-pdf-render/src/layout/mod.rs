@@ -178,6 +178,7 @@ pub fn layout_document(
         options,
         page_rules: &doc.page_rules,
         forced_width: HashMap::new(),
+        slices: HashMap::new(),
     };
     // The first page takes the start page name of the root (section 4.4).
     let name = tree.root.and_then(|r| start_page_name(tree, r));
@@ -331,6 +332,7 @@ fn is_bfc_root(b: &crate::boxes::LayoutBox) -> bool {
         BoxKind::Table | BoxKind::Flex | BoxKind::Grid | BoxKind::TableCell
     ) || b.style.display == Display::FlowRoot
         || multicol::is_multicol(&b.style)
+        || b.style.overflow_x.scrolls()
 }
 
 /// The used page name of a box: its `page` value, or its parent's (`auto`).
@@ -408,6 +410,10 @@ struct Resize {
     content_x: f32,
     content_width: f32,
 }
+
+/// The most pages (or columns) a flow breaks into: past it, content that would need
+/// more (boxes millions of pixels tall) stays on the last one.
+const MAX_FRAGMENTAINERS: usize = 5000;
 
 /// The fragmentainer state: pages being filled.
 struct Flow {
@@ -806,7 +812,12 @@ impl Flow {
         self.name = self.next_name.clone();
         self.geometry = self.page_geometry(page_rules, index + 1, false);
         self.blank = false;
-        self.limit = self.geometry.area_top() + self.geometry.content_height();
+        self.limit = if self.pages.len() < MAX_FRAGMENTAINERS {
+            self.geometry.area_top() + self.geometry.content_height()
+        } else {
+            // Enough pages: the rest of the content goes on this one.
+            f32::INFINITY
+        };
         self.y = self.geometry.area_top();
         self.margin = Margin::default();
         self.placed = false;
@@ -1008,6 +1019,8 @@ struct Engine<'a> {
     page_rules: &'a [PageRule],
     /// Border-box widths imposed on boxes (table cells get their column widths).
     forced_width: HashMap<BoxId, f32>,
+    /// Boxes split around spanners, in the column set being laid out.
+    slices: HashMap<BoxId, multicol::Slice>,
 }
 
 impl Engine<'_> {
@@ -1458,9 +1471,13 @@ impl Engine<'_> {
         let s = b.style.clone();
         // Atomic inlines, floats and positioned boxes shrink to fit.
         let shrink = b.is_inline_level() || b.is_out_of_flow();
+        // A part of a box split around spanners: only the first part has the top edge,
+        // only the last the bottom edge.
+        let slice = self.slices.get(&id).cloned();
+        let (first, last) = slice.as_ref().map_or((true, true), |s| (s.first, s.last));
 
         // Breaks before the box.
-        if flow.forces(s.break_before) {
+        if first && flow.forces(s.break_before) {
             flow.pending_break = Some(s.break_before);
         }
         flow.apply_pending_break(self.page_rules);
@@ -1489,10 +1506,12 @@ impl Engine<'_> {
         let h = self.horizontal(id, cb_width, shrink);
         let x = cb_x + h.margin_left;
         let border_box_width = h.border_box();
-        flow.margin.add(lpa(&s.margin_top, cb_width).unwrap_or(0.0));
-        self.clear_floats(flow, &s);
+        if first {
+            flow.margin.add(lpa(&s.margin_top, cb_width).unwrap_or(0.0));
+            self.clear_floats(flow, &s);
+        }
 
-        if flow.fragmentable && flow.placed {
+        if flow.fragmentable && flow.placed && slice.is_none() {
             let avoid_inside = !matches!(s.break_inside, BreakInside::Auto);
             let avoid_after =
                 matches!(s.break_after, BreakBetween::Avoid | BreakBetween::AvoidPage);
@@ -1534,7 +1553,11 @@ impl Engine<'_> {
             return;
         }
 
-        let top_edge = h.border.top + h.padding.top;
+        let top_edge = if first {
+            h.border.top + h.padding.top
+        } else {
+            0.0
+        };
         let content_x = x + h.border.left + h.padding.left;
         flow.stack.push(Open {
             id,
@@ -1542,7 +1565,7 @@ impl Engine<'_> {
             width: border_box_width,
             start: None,
             consumed: 0.0,
-            continues_before: false,
+            continues_before: !first,
             children: Vec::new(),
             resize: (!self.forced_width.contains_key(&id)).then_some(Resize {
                 cb_x,
@@ -1571,7 +1594,9 @@ impl Engine<'_> {
         } else if self.has_inline_content(id) {
             self.layout_lines(flow, id, content_x, h.content);
         } else {
-            let children: Vec<BoxId> = b.children.clone();
+            let children: Vec<BoxId> = slice
+                .as_ref()
+                .map_or_else(|| b.children.clone(), |s| s.children.clone());
             for (i, &c) in children.iter().enumerate() {
                 // On a page with another width, the box takes the width it has there.
                 self.refresh_widths(flow);
@@ -1608,12 +1633,21 @@ impl Engine<'_> {
         }
 
         // The bottom edge.
-        let bottom_edge = h.border.bottom + h.padding.bottom;
-        let height = definite_height(&s.height).map(|v| match s.box_sizing {
-            BoxSizing::ContentBox => v,
-            BoxSizing::BorderBox => (v - top_edge - bottom_edge).max(0.0),
-        });
-        let min_height = definite_height(&s.min_height).unwrap_or(0.0);
+        let bottom_edge = if last {
+            h.border.bottom + h.padding.bottom
+        } else {
+            0.0
+        };
+        // A box split around spanners takes its height in its last part.
+        let height = definite_height(&s.height)
+            .filter(|_| last)
+            .map(|v| match s.box_sizing {
+                BoxSizing::ContentBox => v,
+                BoxSizing::BorderBox => (v - top_edge - bottom_edge).max(0.0),
+            });
+        let min_height = definite_height(&s.min_height)
+            .filter(|_| last)
+            .unwrap_or(0.0);
         let max_height = match &s.max_height {
             MaxSize::Value(l) if !l.has_percentage() => l.px,
             _ => f32::INFINITY,
@@ -1645,7 +1679,7 @@ impl Engine<'_> {
                 flow.y += extra;
                 extra = 0.0;
             }
-            while flow.fragmentable && extra > 0.0 && flow.y + extra > flow.limit {
+            while flow.fragmentable && extra > 0.0 && flow.y + extra > flow.limit + 0.01 {
                 extra -= flow.remaining();
                 flow.y = flow.limit;
                 flow.page_break(self.page_rules);
@@ -1674,12 +1708,14 @@ impl Engine<'_> {
             kind: FragmentKind::Box,
             children: open.children,
             continues_before: open.continues_before,
-            continues_after: false,
+            continues_after: !last,
             repeated: false,
         });
-        flow.margin
-            .add(lpa(&s.margin_bottom, cb_width).unwrap_or(0.0));
-        self.after_break(flow, &s);
+        if last {
+            flow.margin
+                .add(lpa(&s.margin_bottom, cb_width).unwrap_or(0.0));
+            self.after_break(flow, &s);
+        }
     }
 
     /// Resolves the widths of the open block boxes again when the page area has another

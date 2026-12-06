@@ -190,8 +190,10 @@ impl Engine<'_> {
         cb: Rect,
         f: Fragment,
     ) -> Vec<(usize, Fragment)> {
-        // The innermost multi-column container around the containing block.
-        let mut cur = self.containing_box(id);
+        // The innermost multi-column container around the containing block (a box
+        // whose containing block is the container itself is not in its columns).
+        let cb_box = self.containing_box(id);
+        let mut cur = cb_box.and_then(|c| self.tree.get(c).parent);
         let container = loop {
             let Some(c) = cur else {
                 return vec![(page, f)];

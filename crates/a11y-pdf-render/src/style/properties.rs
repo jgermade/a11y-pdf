@@ -437,6 +437,18 @@ keywords! {
 }
 
 keywords! {
+    /// `column-wrap` (CSS Multi-column Layout 2).
+    ColumnWrap {
+        /// `auto`: `wrap` with a `column-height`, `nowrap` otherwise.
+        Auto = "auto",
+        /// `nowrap`.
+        Nowrap = "nowrap",
+        /// `wrap`.
+        Wrap = "wrap",
+    }
+}
+
+keywords! {
     /// `column-span`.
     ColumnSpan {
         /// `none`.
@@ -539,6 +551,35 @@ keywords! {
         Center = "center",
         /// `baseline`.
         Baseline = "baseline",
+    }
+}
+
+keywords! {
+    /// `overflow-x` and `overflow-y`.
+    Overflow {
+        /// `visible`.
+        Visible = "visible",
+        /// `hidden`.
+        Hidden = "hidden",
+        /// `clip`.
+        Clip = "clip",
+        /// `scroll`.
+        Scroll = "scroll",
+        /// `auto`.
+        Auto = "auto",
+    }
+}
+
+impl Overflow {
+    /// Whether the box clips its content (in paged media, every value but `visible`).
+    pub fn clips(self) -> bool {
+        self != Overflow::Visible
+    }
+
+    /// Whether the box is a scroll container (which establishes a block formatting
+    /// context): `hidden`, `scroll` and `auto`.
+    pub fn scrolls(self) -> bool {
+        matches!(self, Overflow::Hidden | Overflow::Scroll | Overflow::Auto)
     }
 }
 
@@ -1181,7 +1222,7 @@ fn column_count<'i>(input: &mut Parser<'i>, ctx: &ComputeContext) -> PResult<Opt
     positive_integer(input, ctx).map(Some)
 }
 
-/// `column-width`: `auto` or a non-negative length.
+/// `column-width` and `column-height`: `auto` or a non-negative length.
 fn column_width<'i>(input: &mut Parser<'i>, ctx: &ComputeContext) -> PResult<Option<f32>> {
     if input.try_parse(|i| i.expect_ident_matching("auto")).is_ok() {
         return Ok(None);
@@ -1315,6 +1356,8 @@ longhands! {
     "white-space" => white_space: WhiteSpace = WhiteSpace::Normal, true, WhiteSpace::parse;
     "letter-spacing" => letter_spacing: f32 = 0.0, true, spacing;
     "word-spacing" => word_spacing: f32 = 0.0, true, spacing;
+    "overflow-x" => overflow_x: Overflow = Overflow::Visible, false, Overflow::parse;
+    "overflow-y" => overflow_y: Overflow = Overflow::Visible, false, Overflow::parse;
     "overflow-wrap" => overflow_wrap: OverflowWrap = OverflowWrap::Normal, true, OverflowWrap::parse;
     "hyphens" => hyphens: Hyphens = Hyphens::Manual, true, Hyphens::parse;
     "vertical-align" => vertical_align: VerticalAlign = VerticalAlign::Keyword("baseline"), false, vertical_align;
@@ -1387,6 +1430,8 @@ longhands! {
     "column-gap" => column_gap: Option<LengthPercentage> = None, false, column_gap;
     "column-count" => column_count: Option<u32> = None, false, column_count;
     "column-width" => column_width: Option<f32> = None, false, column_width;
+    "column-height" => column_height: Option<f32> = None, false, column_width;
+    "column-wrap" => column_wrap: ColumnWrap = ColumnWrap::Auto, false, ColumnWrap::parse;
     "column-fill" => column_fill: ColumnFill = ColumnFill::Balance, false, ColumnFill::parse;
     "column-span" => column_span: ColumnSpan = ColumnSpan::None, false, ColumnSpan::parse;
     "column-rule-width" => column_rule_width: f32 = 3.0, false, border_width;

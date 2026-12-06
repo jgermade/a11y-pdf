@@ -437,3 +437,15 @@ fn style_sheets_in_cdata_sections_apply() {
     let s = styled("<style><![CDATA[ #a { width: 7px } ]]></style><div id=a></div>");
     assert_eq!(style(&s, "a").width, px(7.0));
 }
+
+#[test]
+fn overflow_shorthand_and_computed_values() {
+    use a11y_pdf_render::style::properties::Overflow;
+    let s = styled(
+        "<div id=a style='overflow: hidden visible'></div><div id=b style='overflow: clip'></div>",
+    );
+    // `visible` next to a scrolling value computes to `auto`.
+    assert_eq!(style(&s, "a").overflow_x, Overflow::Hidden);
+    assert_eq!(style(&s, "a").overflow_y, Overflow::Auto);
+    assert_eq!(style(&s, "b").overflow_y, Overflow::Clip);
+}

@@ -4,18 +4,26 @@
 //! are then placed side by side, in rows that continue on the next pages when the content
 //! does not fit on the current one.
 
+use std::collections::HashMap;
+
 use super::{BoxId, Engine, Flow, Fragment, FragmentKind, Page, PageGeometry, Rect};
+use crate::boxes::BoxKind;
 use crate::style::ComputedStyle;
-use crate::style::properties::{BorderStyle, BoxSizing, ColumnFill, Display};
+use crate::style::properties::{
+    BorderStyle, BoxSizing, ColumnFill, ColumnSpan, ColumnWrap, Display,
+};
+use crate::style::values::Rgba;
 
 /// The columns of a multi-column flow: their width, and the height of the columns of the
-/// first row and of the rows after it.
+/// first row, of the rows after it and of a balanced last row.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Columns {
     pub width: f32,
     pub count: usize,
     pub first: f32,
     pub rest: f32,
+    /// The height of the columns from this index on (a balanced last row).
+    pub last: Option<(usize, f32)>,
 }
 
 impl Columns {
@@ -23,7 +31,11 @@ impl Columns {
     pub fn geometry(&self, index: usize) -> PageGeometry {
         PageGeometry {
             width: self.width,
-            height: if index < self.count {
+            height: if let Some((k, h)) = self.last
+                && index >= k
+            {
+                h
+            } else if index < self.count {
                 self.first
             } else {
                 self.rest
@@ -62,12 +74,15 @@ struct ColumnFlow {
 
 /// Whether a style makes a block container a multi-column container.
 pub(super) fn is_multicol(s: &ComputedStyle) -> bool {
-    (s.column_count.is_some() || s.column_width.is_some())
+    (s.column_count.is_some() || s.column_width.is_some() || s.column_height.is_some())
         && matches!(
             s.display,
             Display::Block | Display::FlowRoot | Display::ListItem | Display::InlineBlock
         )
 }
+
+/// The most columns in a row, as browsers limit them.
+const MAX_COLUMNS: usize = 1000;
 
 /// The number and width of the columns (section 3.4): `available` is the container's
 /// content width.
@@ -77,20 +92,79 @@ pub(super) fn column_box(
     gap: f32,
     available: f32,
 ) -> (usize, f32) {
-    let fit = |w: f32| ((available + gap) / (w + gap)).floor().max(1.0) as usize;
+    // A column is at least 1px wide (section 3.1); there are at most `MAX_COLUMNS`.
+    let fit = |w: f32| {
+        ((available + gap) / (w.max(1.0) + gap))
+            .floor()
+            .clamp(1.0, MAX_COLUMNS as f32) as usize
+    };
     let n = match (count, width) {
         (Some(n), None) => n.max(1) as usize,
         (None, Some(w)) => fit(w),
         (Some(n), Some(w)) => (n.max(1) as usize).min(fit(w)),
         (None, None) => 1,
-    };
+    }
+    .min(MAX_COLUMNS);
     let w = ((available + gap) / n as f32 - gap).max(0.0);
     (n, w)
 }
 
+/// What a column set lays out: the inline content of the container, or a run of its
+/// children.
+#[derive(Clone, Copy)]
+enum Content<'a> {
+    Inline,
+    Blocks(&'a [BoxId]),
+}
+
+/// A part of a box split around spanners: the children it lays out, and whether it
+/// has the box's top and bottom edges.
+#[derive(Debug, Clone)]
+pub(super) struct Slice {
+    pub children: Vec<BoxId>,
+    pub first: bool,
+    pub last: bool,
+}
+
+/// The content of a multi-column container in document order, for finding spanners.
+enum Token {
+    /// A box with a spanner among its descendants: its children follow, then `Close`.
+    Open(BoxId),
+    Close(BoxId),
+    Leaf(BoxId),
+    Spanner(BoxId),
+}
+
+/// A column set (its children, and the slices of the boxes split around spanners), or a
+/// spanner.
+enum Part {
+    Set(Vec<BoxId>, HashMap<BoxId, Slice>),
+    Spanner(BoxId),
+}
+
+/// The columns of a multi-column container, shared by its column sets.
+struct ColumnSet {
+    id: BoxId,
+    content_x: f32,
+    width: f32,
+    gap: f32,
+    count: usize,
+    /// The fixed or maximum content height.
+    limit: Option<f32>,
+    /// The fixed content height.
+    fixed: Option<f32>,
+    rule: Option<(f32, BorderStyle, Rgba)>,
+    /// `column-height`, and whether rows of columns wrap inside the container
+    /// (`column-wrap`), `row-gap` apart.
+    column_height: Option<f32>,
+    wrap: bool,
+    row_gap: f32,
+}
+
 impl Engine<'_> {
     /// Lays out the content of multi-column container `id` (its content box at
-    /// `content_x`, `content_width` wide) at the current position of `flow`.
+    /// `content_x`, `content_width` wide) at the current position of `flow`: column sets,
+    /// separated by the children that span all the columns (`column-span: all`).
     pub(super) fn layout_multicol(
         &mut self,
         flow: &mut Flow,
@@ -103,7 +177,6 @@ impl Engine<'_> {
             .column_gap
             .map_or(s.font_size, |g| g.resolve(content_width));
         let (count, width) = column_box(s.column_count, s.column_width, gap, content_width);
-        flow.resolve_margin();
         // The content height the container may have, if it is fixed.
         let edges = |s: &ComputedStyle| {
             let b = super::border_widths(s);
@@ -124,6 +197,216 @@ impl Engine<'_> {
             _ => None,
         };
         let limit = fixed.map_or(max, |f| Some(max.map_or(f, |m| f.min(m))));
+        let rule = (s.column_rule_style != BorderStyle::None
+            && s.column_rule_style != BorderStyle::Hidden
+            && s.column_rule_width > 0.0)
+            .then(|| {
+                (
+                    s.column_rule_width,
+                    s.column_rule_style,
+                    s.column_rule_color.unwrap_or(s.color),
+                )
+            });
+        let mut set = ColumnSet {
+            id,
+            content_x,
+            width,
+            gap,
+            count,
+            limit,
+            fixed,
+            rule,
+            // Wrapping rows without a `column-height` are as tall as the container.
+            column_height: s.column_height.or(if s.column_wrap == ColumnWrap::Wrap {
+                limit
+            } else {
+                None
+            }),
+            wrap: match s.column_wrap {
+                ColumnWrap::Wrap => true,
+                ColumnWrap::Nowrap => false,
+                ColumnWrap::Auto => s.column_height.is_some(),
+            },
+            row_gap: s.row_gap.resolve(content_width),
+        };
+        // `column-fill: auto` fills the columns in turn, also with an auto height: the
+        // columns are then as tall as the room left on the page (or unbounded).
+        let balance = s.column_fill != ColumnFill::Auto;
+        let mut start = 0.0;
+        if self.has_inline_content(id) {
+            self.column_set(flow, &set, Content::Inline, balance, &mut start);
+            return;
+        }
+        let parts = self.column_parts(id);
+        if let [Part::Set(items, slices)] = parts.as_slice()
+            && slices.is_empty()
+        {
+            self.column_set(flow, &set, Content::Blocks(items), balance, &mut start);
+            return;
+        }
+        // With spanners, the column sets take the height of their content; those before
+        // a spanner are balanced (section 7.1).
+        set.limit = None;
+        set.fixed = None;
+        let n = parts.len();
+        for (i, part) in parts.into_iter().enumerate() {
+            match part {
+                Part::Set(items, slices) => {
+                    let keys: Vec<BoxId> = slices.keys().copied().collect();
+                    self.slices.extend(slices);
+                    let balance = balance || i + 1 < n;
+                    self.column_set(flow, &set, Content::Blocks(&items), balance, &mut start);
+                    for k in keys {
+                        self.slices.remove(&k);
+                    }
+                }
+                Part::Spanner(c) => {
+                    self.layout_block(flow, c, content_x, content_width, true, None);
+                }
+            }
+        }
+    }
+
+    /// Whether `c` spans all the columns of the multi-column container it is in.
+    fn is_spanner(&self, c: BoxId) -> bool {
+        let b = self.tree.get(c);
+        !b.is_out_of_flow() && !b.is_inline_level() && b.style.column_span == ColumnSpan::All
+    }
+
+    /// Whether block `c` has a spanner among its descendants in the same block
+    /// formatting context.
+    fn holds_spanner(&self, c: BoxId) -> bool {
+        let b = self.tree.get(c);
+        b.kind == BoxKind::Block
+            && !b.is_out_of_flow()
+            && !b.is_inline_level()
+            && !super::is_bfc_root(b)
+            && !self.has_inline_content(c)
+            && b.children
+                .iter()
+                .any(|&k| self.is_spanner(k) || self.holds_spanner(k))
+    }
+
+    fn span_tokens(&self, c: BoxId, out: &mut Vec<Token>) {
+        if self.is_spanner(c) {
+            out.push(Token::Spanner(c));
+        } else if self.holds_spanner(c) {
+            out.push(Token::Open(c));
+            for &k in &self.tree.get(c).children {
+                self.span_tokens(k, out);
+            }
+            out.push(Token::Close(c));
+        } else {
+            out.push(Token::Leaf(c));
+        }
+    }
+
+    /// The content of multi-column container `id` (with block children) as column sets
+    /// and spanners. A box with a spanner among its descendants is split around it: each
+    /// part lays out some of its children ([`Slice`]).
+    fn column_parts(&self, id: BoxId) -> Vec<Part> {
+        let mut tokens = Vec::new();
+        for &c in &self.tree.get(id).children {
+            self.span_tokens(c, &mut tokens);
+        }
+        fn add(
+            open: &[BoxId],
+            items: &mut Vec<BoxId>,
+            slices: &mut HashMap<BoxId, Slice>,
+            b: BoxId,
+        ) {
+            match open.last() {
+                Some(p) => slices.get_mut(p).expect("open slice").children.push(b),
+                None => items.push(b),
+            }
+        }
+        let mut parts = Vec::new();
+        let mut open: Vec<BoxId> = Vec::new();
+        let mut items = Vec::new();
+        let mut slices: HashMap<BoxId, Slice> = HashMap::new();
+        let mut content = false;
+        for token in tokens {
+            match token {
+                Token::Open(b) => {
+                    add(&open, &mut items, &mut slices, b);
+                    slices.insert(
+                        b,
+                        Slice {
+                            children: Vec::new(),
+                            first: true,
+                            last: false,
+                        },
+                    );
+                    open.push(b);
+                    content = true;
+                }
+                Token::Leaf(c) => {
+                    add(&open, &mut items, &mut slices, c);
+                    content = true;
+                }
+                Token::Close(b) => {
+                    if let Some(s) = slices.get_mut(&b) {
+                        s.last = true;
+                    }
+                    open.pop();
+                    content = true;
+                }
+                Token::Spanner(c) => {
+                    if content {
+                        parts.push(Part::Set(
+                            std::mem::take(&mut items),
+                            std::mem::take(&mut slices),
+                        ));
+                    }
+                    items.clear();
+                    slices.clear();
+                    parts.push(Part::Spanner(c));
+                    content = false;
+                    // The boxes around the spanner continue after it.
+                    for d in 0..open.len() {
+                        add(&open[..d], &mut items, &mut slices, open[d]);
+                        slices.insert(
+                            open[d],
+                            Slice {
+                                children: Vec::new(),
+                                first: false,
+                                last: false,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+        if content {
+            parts.push(Part::Set(items, slices));
+        }
+        parts
+    }
+
+    /// Lays out one column set at the current position of `flow`. `start` is the offset
+    /// of its content in the container's content laid out as one column.
+    fn column_set(
+        &mut self,
+        flow: &mut Flow,
+        set: &ColumnSet,
+        content: Content,
+        balance: bool,
+        start: &mut f32,
+    ) {
+        let ColumnSet {
+            id,
+            content_x,
+            width,
+            gap,
+            count,
+            limit,
+            fixed,
+            rule,
+            column_height,
+            wrap,
+            row_gap,
+        } = *set;
+        flow.resolve_margin();
         // The room left on this page, and on the pages after it.
         let (room, page) = if flow.fragmentable && flow.columns.is_none() {
             (
@@ -136,15 +419,25 @@ impl Engine<'_> {
             (f32::INFINITY, f32::INFINITY)
         };
         let first = limit.map_or(room, |l| l.min(room));
-        // `column-fill: auto` fills the columns in turn, also with an auto height: the
-        // columns are then as tall as the room left on the page (or unbounded).
-        let balance = s.column_fill != ColumnFill::Auto;
         // With a fixed height that fits on the page, the columns that do not fit in the
         // row overflow to the side, all as tall as the first; otherwise, rows continue
         // on the next pages.
         let one_row =
             limit.is_some() && first <= room && flow.columns.is_none() || !flow.fragmentable;
         let page = if one_row { first } else { page };
+        // With a `column-height`, every column has it (at most a page); the rows wrap
+        // inside the container or overflow to the side.
+        let column_height = column_height.map(|h| {
+            if flow.fragmentable {
+                h.min(page.max(1.0))
+            } else {
+                h
+            }
+        });
+        let (first, page, one_row) = match column_height {
+            Some(h) => (h, h, !wrap),
+            None => (first, page, one_row),
+        };
 
         // Columns of the height `first`, then `page`.
         let mut columns = Columns {
@@ -152,17 +445,25 @@ impl Engine<'_> {
             count,
             first,
             rest: page,
+            last: None,
         };
         let ColumnFlow {
             mut pages,
             violations,
             mut regions,
-        } = self.column_pages(id, columns);
-        if balance && pages.len() <= count {
-            // Balancing: the lowest height at which the content still fits in the
-            // columns of the row.
-            let tallest = if first.is_finite() {
-                first
+        } = self.column_pages(id, content, columns);
+        if balance && (pages.len() <= count || !one_row) {
+            // Balancing the last row (the only one, or the one on the last page): the
+            // lowest height at which its content still fits in its columns. The rows
+            // before it are full.
+            let k = if pages.len() <= count {
+                0
+            } else {
+                (pages.len() - 1) / count * count
+            };
+            let tallest = columns.geometry(k).height;
+            let tallest = if tallest.is_finite() {
+                tallest
             } else {
                 // Unconstrained: one column holds everything.
                 let one = Columns {
@@ -170,7 +471,20 @@ impl Engine<'_> {
                     first: f32::INFINITY,
                     ..columns
                 };
-                content_bottom(&self.column_pages(id, one).pages)
+                content_bottom(&self.column_pages(id, content, one).pages)
+            };
+            let with = |h: f32| {
+                if k == 0 {
+                    Columns {
+                        first: h,
+                        ..columns
+                    }
+                } else {
+                    Columns {
+                        last: Some((k, h)),
+                        ..columns
+                    }
+                }
             };
             let (mut lo, mut hi) = (0.0f32, tallest);
             // Close enough that the boxes that end at the balanced height are not split.
@@ -179,35 +493,21 @@ impl Engine<'_> {
                     break;
                 }
                 let mid = (lo + hi) / 2.0;
-                let trial = Columns {
-                    first: mid,
-                    ..columns
-                };
                 // Shorter columns must not break more lines against `orphans`
                 // and `widows` than the tallest.
-                let trial = self.column_pages(id, trial);
-                if trial.pages.len() <= count && trial.violations <= violations {
+                let trial = self.column_pages(id, content, with(mid));
+                if trial.pages.len() <= k + count && trial.violations <= violations {
                     hi = mid;
                 } else {
                     lo = mid;
                 }
             }
-            columns.first = hi;
-            let laid = self.column_pages(id, columns);
+            columns = with(hi);
+            let laid = self.column_pages(id, content, columns);
             pages = laid.pages;
             regions = laid.regions;
         }
 
-        let rule = (s.column_rule_style != BorderStyle::None
-            && s.column_rule_style != BorderStyle::Hidden
-            && s.column_rule_width > 0.0)
-            .then(|| {
-                (
-                    s.column_rule_width,
-                    s.column_rule_style,
-                    s.column_rule_color.unwrap_or(s.color),
-                )
-            });
         let rows: Vec<Vec<Page>> = if one_row {
             vec![pages]
         } else {
@@ -219,22 +519,34 @@ impl Engine<'_> {
             rows
         };
         let last = rows.len().saturating_sub(1);
-        let mut start = 0.0;
         let mut index = 0;
         for (r, row) in rows.into_iter().enumerate() {
-            if r > 0 {
+            if let Some(h) = column_height {
+                // Rows wrap inside the container, on the next page when they do not fit.
+                if r > 0 {
+                    flow.y += row_gap;
+                }
+                if flow.fragmentable
+                    && flow.y + h > flow.limit + 0.01
+                    && (r > 0 || flow.y > flow.geometry.area_top() + 0.01)
+                {
+                    flow.y = flow.limit;
+                    flow.page_break(self.page_rules);
+                }
+            } else if r > 0 {
                 flow.y = flow.limit;
                 flow.page_break(self.page_rules);
             }
             let top = flow.y;
             // The last row is as tall as its tallest column (a fixed height is applied
             // by the container); the others fill their page.
-            let height = if r == last {
+            // With a `column-height`, every row has it.
+            let height = if let Some(h) = column_height {
+                h
+            } else if r == last {
                 content_bottom(&row)
-            } else if r == 0 {
-                columns.first
             } else {
-                columns.rest
+                columns.geometry(r * count).height
             };
             let rule_height = match fixed {
                 Some(f) if r == 0 && r == last => height.max(f),
@@ -270,9 +582,9 @@ impl Engine<'_> {
                         width,
                         height: tall,
                     },
-                    start,
+                    start: *start,
                 });
-                start += tall;
+                *start += tall;
             }
             if let Some((w, style, color)) = rule {
                 // Between columns that both have content.
@@ -299,31 +611,30 @@ impl Engine<'_> {
         }
     }
 
-    /// The columns of the content of `id`: its children laid out in a flow whose pages
-    /// are columns of `columns`, and the number of breaks that violated `orphans` or
-    /// `widows`.
-    fn column_pages(&mut self, id: BoxId, columns: Columns) -> ColumnFlow {
+    /// The columns of `content` of `id`: laid out in a flow whose pages are columns of
+    /// `columns`, with the number of breaks that violated `orphans` or `widows`.
+    fn column_pages(&mut self, id: BoxId, content: Content, columns: Columns) -> ColumnFlow {
         let mut flow = Flow::new(columns.geometry(0), true);
         flow.columns = Some(columns);
         let width = columns.width;
-        if self.has_inline_content(id) {
-            self.layout_lines(&mut flow, id, 0.0, width);
-        } else {
-            let children = self.tree.get(id).children.clone();
-            for (i, &c) in children.iter().enumerate() {
-                let child = self.tree.get(c);
-                if child.is_out_of_flow() {
-                    self.layout_out_of_flow(&mut flow, c, 0.0, width);
-                    continue;
+        match content {
+            Content::Inline => self.layout_lines(&mut flow, id, 0.0, width),
+            Content::Blocks(children) => {
+                for (i, &c) in children.iter().enumerate() {
+                    let child = self.tree.get(c);
+                    if child.is_out_of_flow() {
+                        self.layout_out_of_flow(&mut flow, c, 0.0, width);
+                        continue;
+                    }
+                    let root = super::is_bfc_root(child);
+                    let (cx, cw) = if root {
+                        flow.beside_floats(0.0, width, child.style.clear)
+                    } else {
+                        (0.0, width)
+                    };
+                    let next = children.get(i + 1).copied();
+                    self.layout_block(&mut flow, c, cx, cw, root, next);
                 }
-                let root = super::is_bfc_root(child);
-                let (cx, cw) = if root {
-                    flow.beside_floats(0.0, width, child.style.clear)
-                } else {
-                    (0.0, width)
-                };
-                let next = children.get(i + 1).copied();
-                self.layout_block(&mut flow, c, cx, cw, root, next);
             }
         }
         flow.resolve_margin();

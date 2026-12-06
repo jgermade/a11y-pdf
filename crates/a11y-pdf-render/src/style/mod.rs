@@ -15,7 +15,9 @@ use crate::css::selector::{ElementRef, Impl, PseudoElement};
 use crate::css::{Declaration, MediaContext, Origin, PageRule, Stylesheet, parse_declaration_list};
 use crate::dom::{Document, NodeId};
 pub use properties::ComputedStyle;
-use properties::{BorderStyle, ComputeContext, Content, Display, Float, Position, TextAlign};
+use properties::{
+    BorderStyle, ComputeContext, Content, Display, Float, Overflow, Position, TextAlign,
+};
 use values::{LengthContext, substitute_vars};
 
 /// The user-agent style sheet for print.
@@ -642,6 +644,16 @@ fn fixup(style: &mut ComputedStyle, parent: Option<&ComputedStyle>, is_root: boo
         } else {
             style.display.blockify()
         };
+    }
+    // `visible` and `clip` compute to `auto` and `hidden` next to a scrolling value.
+    if style.overflow_x.scrolls() || style.overflow_y.scrolls() {
+        for o in [&mut style.overflow_x, &mut style.overflow_y] {
+            *o = match *o {
+                Overflow::Visible => Overflow::Auto,
+                Overflow::Clip => Overflow::Hidden,
+                other => other,
+            };
+        }
     }
     let color = style.color;
     for (width, bstyle, bcolor) in [

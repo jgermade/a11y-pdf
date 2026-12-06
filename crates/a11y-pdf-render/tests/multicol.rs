@@ -114,6 +114,8 @@ fn columns_continue_on_the_next_page() {
     assert_eq!((p[9].1, p[9].2, p[9].3), (0, 50.0, 230.0));
     assert_eq!((p[10].1, p[10].2, p[10].3), (0, 150.0, 50.0));
     assert_eq!((p[20].1, p[20].2, p[20].3), (1, 50.0, 50.0));
+    // The last row is balanced: three and two.
+    assert_eq!((p[23].1, p[23].2, p[23].3), (1, 150.0, 50.0));
 }
 
 #[test]
@@ -178,4 +180,62 @@ fn a_table_is_at_least_as_tall_as_its_height() {
     let t = boxes(html, "t");
     // `box-sizing: content-box`: the height of the content, without the borders.
     assert_eq!(t[0].5, 110.0, "{t:?}");
+}
+
+#[test]
+fn a_spanner_splits_the_columns_in_two_sets() {
+    let html = r#"<div style="columns: 2; column-gap: 0; width: 200px">
+        <p id="p1">x</p><p id="p2">x</p>
+        <h2 id="s" style="column-span: all; margin: 0; height: 30px"></h2>
+        <p id="p3">x</p><p id="p4">x</p></div>"#;
+    let s = boxes(html, "s");
+    assert_eq!((s[0].2, s[0].3, s[0].4), (50.0, 70.0, 200.0), "{s:?}");
+    let at: Vec<(f32, f32)> = boxes(html, "p").iter().map(|b| (b.2, b.3)).collect();
+    assert_eq!(
+        at,
+        [(50.0, 50.0), (150.0, 50.0), (50.0, 100.0), (150.0, 100.0)]
+    );
+}
+
+#[test]
+fn a_box_around_a_spanner_is_split_around_it() {
+    let html = r#"<div style="columns: 2; column-gap: 0; width: 200px">
+        <section id="w" style="border: 5px solid">
+          <p>x</p><p>x</p>
+          <h2 id="s" style="column-span: all; margin: 0; height: 30px"></h2>
+          <p>x</p><p>x</p>
+        </section></div>"#;
+    let s = boxes(html, "s");
+    assert_eq!((s[0].2, s[0].4), (50.0, 200.0), "{s:?}");
+    // The section: one fragment per column on each side of the spanner; the first ones
+    // have the top border, the last ones the bottom border.
+    let w = boxes(html, "w");
+    assert_eq!(w.len(), 4, "{w:?}");
+    assert!(w[3].3 > s[0].3, "{w:?}");
+}
+
+#[test]
+fn column_height_wraps_rows_inside_the_container() {
+    let html = r#"<div id="m" style="columns: 2; column-gap: 0; row-gap: 10px; column-height: 40px;
+        column-fill: auto; width: 200px">
+        <p id="p1">x</p><p id="p2">x</p><p id="p3">x</p><p id="p4">x</p><p id="p5">x</p></div>"#;
+    let at: Vec<(f32, f32)> = boxes(html, "p").iter().map(|b| (b.2, b.3)).collect();
+    assert_eq!(
+        at,
+        [
+            (50.0, 50.0),
+            (50.0, 70.0),
+            (150.0, 50.0),
+            (150.0, 70.0),
+            (50.0, 100.0)
+        ]
+    );
+    assert_eq!(boxes(html, "m")[0].5, 90.0);
+}
+
+#[test]
+fn overflow_hidden_contains_floats() {
+    let html = r#"<div id="o" style="overflow: hidden">
+        <div style="float: left; width: 10px; height: 50px"></div></div>"#;
+    assert_eq!(boxes(html, "o")[0].5, 50.0);
 }
