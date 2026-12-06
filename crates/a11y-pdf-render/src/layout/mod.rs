@@ -413,6 +413,12 @@ struct PlacedFloat {
 /// context, and the depth of the open box it belongs to.
 struct FloatRest {
     parts: std::collections::VecDeque<Vec<Fragment>>,
+    /// Whether it is a float, which content wraps around; otherwise overflow, which
+    /// takes no room.
+    exclusion: bool,
+    /// Whether the whole float moved to the next fragmentainer: the floats after it
+    /// follow it there.
+    pushed: bool,
     left: bool,
     x0: f32,
     x1: f32,
@@ -935,19 +941,31 @@ impl Flow {
             let Some(mut part) = rest.parts.pop_front() else {
                 continue;
             };
-            let top = self.y;
+            // A float pushed whole goes below the floats already placed beside it.
+            let top = if rest.pushed {
+                self.floats
+                    .iter()
+                    .filter(|f| f.bfc == rest.bfc && f.x0 < rest.x1 - 0.01 && f.x1 > rest.x0 + 0.01)
+                    .map(|f| f.bottom)
+                    .fold(self.y, f32::max)
+            } else {
+                self.y
+            };
             for f in &mut part {
                 f.translate(0.0, top);
             }
             let bottom = pieces::bottom_of(&part).max(top);
-            self.floats.push(PlacedFloat {
-                left: rest.left,
-                x0: rest.x0,
-                x1: rest.x1,
-                top,
-                bottom,
-                bfc: rest.bfc,
-            });
+            if rest.exclusion {
+                self.floats.push(PlacedFloat {
+                    left: rest.left,
+                    x0: rest.x0,
+                    x1: rest.x1,
+                    top,
+                    bottom,
+                    bfc: rest.bfc,
+                });
+                self.placed = true;
+            }
             match rest
                 .depth
                 .checked_sub(1)
@@ -956,8 +974,8 @@ impl Flow {
                 Some(open) => open.children.extend(part),
                 None => self.roots.extend(part),
             }
-            self.placed = true;
             if !rest.parts.is_empty() {
+                rest.pushed = false;
                 self.float_rests.push(rest);
             }
         }
@@ -1624,21 +1642,91 @@ impl Engine<'_> {
         let whole = s.monolithic()
             || !matches!(s.break_inside, BreakInside::Auto)
             || matches!(self.tree.get(id).kind, BoxKind::Replaced(_));
-        if !fits(flow, y) && flow.placed {
+        // A float after one pushed to the next fragmentainer goes there too, as does one
+        // that clears a float continuing there.
+        let clears = |left: bool| match s.clear {
+            Clear::None => false,
+            Clear::Left => left,
+            Clear::Right => !left,
+            Clear::Both => true,
+        };
+        let behind = flow
+            .float_rests
+            .iter()
+            .any(|r| r.bfc == flow.bfc && (r.pushed || (r.exclusion && clears(r.left))));
+        // With no room left beside the floats for the content after it, the
+        // fragmentainer ends here and the float starts the next one.
+        let room_left = |flow: &Flow| {
+            let mut top = flow.y + flow.margin.collapsed();
+            loop {
+                let (l, r, next) = flow.band(top, 1.0, cb_x, x1);
+                match next {
+                    Some(next) if r - l < 1.0 && next > top => top = next,
+                    _ => return top < flow.limit - 0.01,
+                }
+            }
+        };
+        if flow.fragmentable
+            && flow.limit.is_finite()
+            && !behind
+            && !fits(flow, y)
+            && flow.placed
+            && !room_left(flow)
+        {
+            flow.page_break(self.page_rules);
+            (x, y) = place(flow);
+        }
+        if flow.fragmentable && flow.limit.is_finite() && (behind || !fits(flow, y) && flow.placed)
+        {
             // A float that cannot start here (nothing of it fits, or it does not
-            // break inside) moves to the next fragmentainer.
+            // break inside) moves to the top of the next fragmentainer; the content
+            // after it goes on here (CSS Fragmentation 3, section 4.1).
             let mut f = fragment.clone();
             f.translate(x, y);
             let (first, rest) = splitter(flow).split(vec![f], flow.limit);
             let sp = splitter(flow);
             // (Only its bottom margin or its overflow past the break: it moves too.)
-            if whole
+            if behind
+                || whole
                 || first.is_empty()
                 || first.iter().all(|f| !f.continues_after)
                 || (!sp.has_leaf(&first) && sp.has_leaf(&rest))
             {
-                flow.page_break(self.page_rules);
-                (x, y) = place(flow);
+                let page = flow.next_page_height(self.page_rules);
+                fragment.translate(x, -fragment.rect.y);
+                let mut parts = std::collections::VecDeque::new();
+                let mut rest = vec![fragment];
+                let mut guard = 0;
+                while !whole && h > page + 0.01 && page > 0.0 && guard < MAX_FRAGMENTAINERS {
+                    guard += 1;
+                    let (a, mut b) = pieces::Splitter {
+                        page,
+                        full: page,
+                        at_top: true,
+                        ..sp
+                    }
+                    .split(rest, page);
+                    parts.push_back(a);
+                    sp.normalize_rest(&mut b, page);
+                    rest = b;
+                    if rest.is_empty() || pieces::bottom_of(&rest) <= page + 0.01 {
+                        break;
+                    }
+                }
+                if !rest.is_empty() {
+                    parts.push_back(rest);
+                }
+                flow.float_rests.push(FloatRest {
+                    parts,
+                    exclusion: true,
+                    pushed: true,
+                    left,
+                    x0: x,
+                    x1: x + w,
+                    bfc: flow.bfc,
+                    depth: flow.stack.len(),
+                });
+                return;
             }
         }
         fragment.translate(x, y);
@@ -1691,6 +1779,8 @@ impl Engine<'_> {
         if !parts.is_empty() {
             flow.float_rests.push(FloatRest {
                 parts,
+                exclusion: true,
+                pushed: false,
                 left,
                 x0: x,
                 x1: x + w,
@@ -1759,6 +1849,97 @@ impl Engine<'_> {
             .map(|f| f.rect.height)
             .next()
             .unwrap_or(0.0)
+    }
+
+    /// A box of fixed height that fits in the current fragmentainer, but whose content
+    /// overflows it past the fragmentainer's end: laid out in one piece, its overflow
+    /// continuing in the next fragmentainers, and the content after it starting where
+    /// it ends, in this one (CSS Fragmentation 3, section 4.4). Whether it was placed.
+    #[allow(clippy::too_many_arguments)]
+    fn overflows_past_break(
+        &mut self,
+        flow: &mut Flow,
+        id: BoxId,
+        x: f32,
+        cb_width: f32,
+        bfc_root: bool,
+        cap: f32,
+        h: &Horizontal,
+    ) -> bool {
+        let edges = h.border.top + h.padding.top + h.border.bottom + h.padding.bottom;
+        let top = flow.y + flow.margin.collapsed();
+        // (Lines break with `orphans` and `widows` in the flow.)
+        if top + cap + edges > flow.limit + 0.01 || self.has_inline_content(id) {
+            return false;
+        }
+        let mut trial = Flow::unfragmented();
+        self.layout_block(&mut trial, id, 0.0, cb_width, bfc_root, None);
+        let Some(mut fragment) = trial
+            .finish()
+            .into_iter()
+            .flat_map(|p| p.fragments)
+            .find(|f| f.id == id)
+        else {
+            return false;
+        };
+        let reach = pieces::extent(&fragment) - fragment.rect.y;
+        if (fragment.rect.height - cap - edges).abs() > 0.01 || top + reach <= flow.limit + 0.01 {
+            return false;
+        }
+        flow.resolve_margin();
+        let top = flow.y;
+        fragment.translate(x - fragment.rect.x, top - fragment.rect.y);
+        let page = flow.next_page_height(self.page_rules);
+        let splitter = pieces::Splitter {
+            tree: self.tree,
+            page,
+            full: page,
+            strict: true,
+            slice_tall: flow.columns.is_none(),
+            at_top: false,
+        };
+        let mut cut = flow.limit;
+        let (first, mut rest) = splitter.split(vec![fragment], cut);
+        let mut parts = std::collections::VecDeque::new();
+        let mut guard = 0;
+        while !rest.is_empty() && guard < MAX_FRAGMENTAINERS {
+            guard += 1;
+            splitter.normalize_rest(&mut rest, cut);
+            cut = page;
+            if pieces::extent_of(&rest) <= cut + 0.01 || page <= 0.0 {
+                parts.push_back(rest);
+                break;
+            }
+            let (a, b) = pieces::Splitter {
+                at_top: true,
+                ..splitter
+            }
+            .split(rest, cut);
+            parts.push_back(a);
+            rest = b;
+        }
+        for f in first {
+            flow.push_fragment(f);
+        }
+        flow.y = top + cap + edges;
+        flow.placed = true;
+        if !parts.is_empty() {
+            flow.float_rests.push(FloatRest {
+                parts,
+                exclusion: false,
+                pushed: false,
+                left: true,
+                x0: x,
+                x1: x,
+                bfc: flow.bfc,
+                depth: flow.stack.len(),
+            });
+        }
+        let s = self.tree.get(id).style.clone();
+        flow.margin
+            .add(lpa(&s.margin_bottom, cb_width).unwrap_or(0.0));
+        self.after_break(flow, &s);
+        true
     }
 
     /// Lays out a block-level box (and its subtree) into the flow. `bfc_root` boxes
@@ -1923,6 +2104,15 @@ impl Engine<'_> {
                 }
             })
             .flatten();
+        if let Some(cap) = cap
+            && flow.fragmentable
+            && first
+            && slice.is_none()
+            && flow.limit.is_finite()
+            && self.overflows_past_break(flow, id, x, cb_width, bfc_root, cap, &h)
+        {
+            return;
+        }
         flow.push_open(Open {
             id,
             x,
@@ -2001,6 +2191,21 @@ impl Engine<'_> {
 
         // A block formatting context root contains its floats.
         if let Some(outer) = outer_bfc {
+            // Floats of the context that continue in (or moved to) the next
+            // fragmentainers: the box goes on there to contain them.
+            let mut guard = 0;
+            while flow.fragmentable
+                && flow
+                    .float_rests
+                    .iter()
+                    .any(|r| r.exclusion && r.bfc == flow.bfc)
+                && guard < MAX_FRAGMENTAINERS
+            {
+                guard += 1;
+                flow.resolve_margin();
+                flow.y = flow.limit;
+                flow.page_break(self.page_rules);
+            }
             if let Some(bottom) = flow.active_floats().map(|f| f.bottom).reduce(f32::max) {
                 flow.resolve_margin();
                 if bottom > flow.y {
@@ -2174,6 +2379,22 @@ impl Engine<'_> {
         {
             return;
         }
+        // Floats that continue in (or moved to) the next fragmentainer: the box clears
+        // them there.
+        let side = |left: bool| match s.clear {
+            Clear::None => false,
+            Clear::Left => left,
+            Clear::Right => !left,
+            Clear::Both => true,
+        };
+        if flow
+            .float_rests
+            .iter()
+            .any(|r| r.exclusion && r.bfc == flow.bfc && side(r.left))
+        {
+            flow.y = flow.limit;
+            flow.page_break(self.page_rules);
+        }
         if let Some(bottom) = flow.clearance(s.clear)
             && bottom > flow.y + flow.margin.collapsed()
         {
@@ -2248,17 +2469,20 @@ impl Engine<'_> {
             let flow_ref = &*flow;
             let bands = &mut bands;
             let mut space = |top: f32, height: f32| {
-                let (left, right, next) = flow_ref.band(origin + top, height, x, x + width);
-                let band = LineBand {
-                    x: left - x,
-                    width: right - left,
-                    top,
-                    next: next.map(|n| n - origin),
-                };
-                // No room at all: go below the floats.
-                let band = match band.next {
-                    Some(next) if band.width < 1.0 => LineBand { top: next, ..band },
-                    _ => band,
+                // No room at all: go below the floats, band after band.
+                let mut top = top;
+                let band = loop {
+                    let (left, right, next) = flow_ref.band(origin + top, height, x, x + width);
+                    let band = LineBand {
+                        x: left - x,
+                        width: right - left,
+                        top,
+                        next: next.map(|n| n - origin),
+                    };
+                    match band.next {
+                        Some(next) if band.width < 1.0 && next > top => top = next,
+                        _ => break band,
+                    }
                 };
                 bands.push((top, band));
                 band

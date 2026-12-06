@@ -251,8 +251,9 @@ fn a_float_that_does_not_fit_moves_to_the_next_page() {
     let f = find(&layout, &s, &tree, "f");
     assert_eq!(f.len(), 1);
     assert_eq!((f[0].0, f[0].1.rect.y), (1, 20.0));
-    // The content after the float follows it on the next page.
-    assert_eq!(find(&layout, &s, &tree, "after")[0].0, 1);
+    // The content after the float goes on where it was, on the first page
+    // (CSS Fragmentation 3, section 4.1).
+    assert_eq!(find(&layout, &s, &tree, "after")[0].0, 0);
 }
 
 #[test]

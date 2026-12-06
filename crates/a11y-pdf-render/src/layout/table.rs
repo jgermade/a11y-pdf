@@ -451,6 +451,26 @@ impl Engine<'_> {
         f
     }
 
+    /// Whether a break between rows `a` and `b` is avoided: by `break-after` on `a` or
+    /// a cell of it, or `break-before` on `b`, a cell of it, or the row group it starts.
+    fn rows_avoid_break(&self, a: BoxId, b: BoxId) -> bool {
+        let avoid = |v: BreakBetween| matches!(v, BreakBetween::Avoid | BreakBetween::AvoidPage);
+        let cells = |r: BoxId| self.tree.get(r).children.clone();
+        let tree = self.tree;
+        let after = std::iter::once(a)
+            .chain(cells(a))
+            .any(|c| avoid(tree.get(c).style.break_after));
+        let group_start = tree
+            .get(b)
+            .parent
+            .filter(|&g| tree.get(g).children.first() == Some(&b) && tree.get(a).parent != Some(g));
+        let before = std::iter::once(b)
+            .chain(cells(b))
+            .chain(group_start)
+            .any(|c| avoid(tree.get(c).style.break_before));
+        after || before
+    }
+
     /// The break before (or after) table `id`: its own, or a forced break of its first
     /// (last) row, of a cell of that row or of the first (last) box in a cell, which
     /// propagates to the table (CSS Fragmentation 3, section 3.1).
@@ -830,6 +850,9 @@ impl Engine<'_> {
                 f.translate(0.0, -top);
             }
             let height = row_top[end + 1] - top;
+            // A break avoided after the row before or before this one, by the rows or
+            // their cells.
+            let avoid_before = r > 0 && self.rows_avoid_break(grid.rows[r - 1], grid.rows[r]);
             pieces.push((
                 grid.sections[r],
                 Piece {
@@ -837,6 +860,7 @@ impl Engine<'_> {
                     height: height.max(bottom_of(&fragments)),
                     fragments,
                     break_before: None,
+                    avoid_before,
                 },
             ));
             r = end + 1;

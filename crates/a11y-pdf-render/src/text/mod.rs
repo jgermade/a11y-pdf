@@ -208,8 +208,8 @@ fn collect(tree: &BoxTree, block: BoxId) -> Collected {
         collect_box(tree, child, decoration, &mut out);
     }
     // A forced break that ends the block opens no line after it (as browsers do with a
-    // preserved newline or a `<br>` at the end); alone, it still makes one empty line.
-    if out.text.len() > 1 && out.text.ends_with('\n') {
+    // preserved newline or a `<br>` at the end); alone, it makes one empty line.
+    if !out.text.is_empty() && out.text.ends_with('\n') {
         let end = out.text.len() - 1;
         out.text.truncate(end);
         for span in &mut out.spans {

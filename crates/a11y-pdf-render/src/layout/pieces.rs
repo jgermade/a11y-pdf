@@ -17,6 +17,8 @@ pub(super) struct Piece {
     pub fragments: Vec<Fragment>,
     /// A forced break before the piece, propagated from its items.
     pub break_before: Option<BreakBetween>,
+    /// Whether a break between the previous piece and this one is avoided.
+    pub avoid_before: bool,
 }
 
 /// The border box of a fragment list: its height from 0.
@@ -161,6 +163,18 @@ impl Splitter<'_> {
             return (Some(upper), Some(lower));
         }
         let (mut a, mut b) = self.split_in(f.children.clone(), self.line_cut(&f, cut), at_top);
+        // Nothing of a box with no top edge stays above the cut: it starts below it,
+        // as a box with nothing placed starts on the next page.
+        if self.strict
+            && !at_top
+            && a.is_empty()
+            && matches!(f.kind, FragmentKind::Box)
+            && f.children
+                .first()
+                .is_some_and(|c| c.rect.y <= f.rect.y + 0.01)
+        {
+            return (None, Some(f));
+        }
         if self.strict && !self.has_leaf(&b) && self.has_leaf(&a) && self.only_end_below(&f, cut) {
             // Only the end of the box (its bottom padding and border) is below the cut:
             // its last lines go along, as `orphans` allows, or the whole box.
@@ -242,8 +256,13 @@ impl Splitter<'_> {
     }
 }
 
+/// The bottom of fragments and everything in them.
+pub(super) fn extent_of(fragments: &[Fragment]) -> f32 {
+    fragments.iter().map(extent).fold(0.0, f32::max)
+}
+
 /// The bottom of a fragment and everything in it.
-fn extent(f: &Fragment) -> f32 {
+pub(super) fn extent(f: &Fragment) -> f32 {
     f.children
         .iter()
         .map(extent)
@@ -385,9 +404,35 @@ impl Engine<'_> {
         let mut body_on_page = false;
         // Whether the pieces broke across pages.
         let mut broke = false;
-        for piece in body {
+        let all = body;
+        for (index, piece) in all.iter().cloned().enumerate() {
             let mut piece = piece;
             let mut gap = piece.gap_before;
+            // Pieces kept together by avoided breaks between them go to the next page
+            // together when they do not fit here but fit there.
+            if flow.fragmentable
+                && body_on_page
+                && piece.break_before.is_none()
+                && all.get(index + 1).is_some_and(|p| p.avoid_before)
+            {
+                let mut run = gap + piece.height;
+                for p in all[index + 1..].iter().take_while(|p| p.avoid_before) {
+                    run += p.gap_before + p.height;
+                }
+                let page = flow.geometry.content_height() - head - header_h - footer_h;
+                if flow.y + run + footer_h > flow.limit + 0.01 && run <= page + 0.01 {
+                    for p in footer {
+                        place(flow, p, true);
+                    }
+                    flow.page_break(self.page_rules);
+                    for p in header {
+                        place(flow, p, true);
+                    }
+                    body_on_page = false;
+                    broke = true;
+                    gap = 0.0;
+                }
+            }
             if let Some(b) = piece.break_before
                 && flow.fragmentable
                 && body_on_page
@@ -476,6 +521,7 @@ impl Engine<'_> {
                         height: cut,
                         fragments: first,
                         break_before: None,
+                        avoid_before: false,
                     },
                     false,
                 );
@@ -493,6 +539,7 @@ impl Engine<'_> {
                     height: bottom_of(&rest).max(piece.height - cut),
                     fragments: rest,
                     break_before: None,
+                    avoid_before: false,
                 };
                 next_page(self, flow);
                 body_on_page = false;

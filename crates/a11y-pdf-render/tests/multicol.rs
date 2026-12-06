@@ -286,3 +286,49 @@ fn overflow_hidden_contains_floats() {
         <div style="float: left; width: 10px; height: 50px"></div></div>"#;
     assert_eq!(boxes(html, "o")[0].5, 50.0);
 }
+
+#[test]
+fn a_float_pushed_to_the_next_column_lets_the_content_after_it_stay() {
+    let html = r#"<div style="columns: 2; column-fill: auto; gap: 0; width: 200px; height: 100px">
+        <div style="height: 60px"></div>
+        <div id="f" style="float: left; width: 50px; height: 80px; break-inside: avoid"></div>
+        <div id="after" style="height: 20px"></div></div>"#;
+    let f = boxes(html, "f");
+    // (The page margin is 50px.)
+    assert_eq!((f[0].2, f[0].3), (150.0, 50.0), "{f:?}");
+    let a = boxes(html, "after");
+    assert_eq!((a[0].2, a[0].3), (50.0, 110.0), "{a:?}");
+}
+
+#[test]
+fn the_overflow_of_a_box_of_fixed_height_continues_in_the_next_column() {
+    // The 50px box fits in the first column; what overflows it goes on in the second.
+    let html = r#"<div style="columns: 2; column-fill: auto; gap: 0; width: 200px; height: 100px">
+        <div style="height: 30px"></div>
+        <div id="box" style="height: 50px"><div id="in" style="height: 150px"></div></div></div>"#;
+    let b: Vec<(f32, f32, f32)> = boxes(html, "in").iter().map(|b| (b.2, b.3, b.5)).collect();
+    // (The page margin is 50px.)
+    assert_eq!(b, [(50.0, 80.0, 70.0), (150.0, 50.0, 80.0)], "{b:?}");
+}
+
+#[test]
+fn a_row_that_avoids_a_break_before_it_moves_with_the_row_before() {
+    let html = r#"<div style="columns: 2; column-fill: auto; gap: 0; width: 200px; height: 100px">
+        <table style="border-spacing: 0">
+          <tr id="r1" style="height: 40px"><td></td></tr>
+          <tr id="r2" style="height: 40px"><td></td></tr>
+          <tr id="r3" style="height: 40px; break-before: avoid"><td></td></tr></table></div>"#;
+    let r: Vec<(String, f32)> = boxes(html, "r")
+        .iter()
+        .map(|b| (b.0.clone(), b.2))
+        .collect();
+    // (The page margin is 50px: the second column starts at 150px.)
+    assert_eq!(r[1], ("r2".to_string(), 150.0), "{r:?}");
+}
+
+#[test]
+fn a_line_break_alone_makes_one_line() {
+    let html = r#"<div id="b"><br></div>"#;
+    let one = boxes(r#"<div id="b">x</div>"#, "b")[0].5;
+    assert_eq!(boxes(html, "b")[0].5, one);
+}

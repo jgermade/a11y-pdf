@@ -716,6 +716,7 @@ fn pieces(mut items: Vec<Fragment>, head: f32) -> (Vec<Piece>, f32) {
             height: bottom - top,
             fragments: group,
             break_before: None,
+            avoid_before: false,
         });
         previous = previous.max(bottom);
     }
@@ -786,6 +787,7 @@ fn grid_pieces(mut items: Vec<Fragment>, rows: &[(f32, f32)], head: f32) -> (Vec
             height: (bottom - top).max(0.0),
             fragments: group,
             break_before: None,
+            avoid_before: false,
         });
         previous = previous.max(rows[b].1);
     }
@@ -1002,12 +1004,20 @@ impl Engine<'_> {
             _ => pieces(items, head),
         };
         let mut after = None;
+        let mut previous: Vec<BoxId> = Vec::new();
         for piece in &mut pieces {
             piece.break_before = piece
                 .fragments
                 .iter()
                 .find_map(|f| self.item_break(flow, f, false))
                 .or(after);
+            // A break avoided between an item of the previous line (row) and one of
+            // this one.
+            piece.avoid_before = piece
+                .fragments
+                .iter()
+                .any(|f| previous.iter().any(|&p| self.avoids_break_between(p, f.id)));
+            previous = piece.fragments.iter().map(|f| f.id).collect();
             after = piece
                 .fragments
                 .iter()
