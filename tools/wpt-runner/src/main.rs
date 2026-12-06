@@ -506,7 +506,53 @@ fn render_pages(root: &Path, path: &str, print: bool) -> Result<Vec<Pixmap>, Str
         ..RenderOptions::default()
     };
     let out = render_html(&html, &options)?;
-    rasterize(out.pdf)
+    let pages = rasterize(out.pdf)?;
+    // `<meta name="reftest-pages">` picks the pages to compare.
+    let selected = tags(&html, "meta").into_iter().find_map(|tag| {
+        attr(tag, "name")
+            .is_some_and(|n| n.eq_ignore_ascii_case("reftest-pages"))
+            .then(|| attr(tag, "content"))
+            .flatten()
+    });
+    Ok(match selected {
+        Some(list) => select_pages(pages, &list),
+        None => pages,
+    })
+}
+
+/// The pages listed in a `reftest-pages` value: page numbers (from 1) and ranges
+/// (`1-3`, `-2`, `3-`), separated by commas. Pages that do not exist are left out.
+fn select_pages<T>(pages: Vec<T>, list: &str) -> Vec<T> {
+    let count = pages.len();
+    let mut wanted = vec![false; count];
+    for item in list.split(',').map(str::trim).filter(|i| !i.is_empty()) {
+        let number = |s: &str| s.trim().parse::<usize>().ok();
+        let (first, last) = match item.split_once('-') {
+            Some((a, b)) => (
+                if a.trim().is_empty() {
+                    Some(1)
+                } else {
+                    number(a)
+                },
+                if b.trim().is_empty() {
+                    Some(count)
+                } else {
+                    number(b)
+                },
+            ),
+            None => (number(item), number(item)),
+        };
+        if let (Some(first), Some(last)) = (first, last) {
+            for n in first.max(1)..=last.min(count) {
+                wanted[n - 1] = true;
+            }
+        }
+    }
+    pages
+        .into_iter()
+        .zip(wanted)
+        .filter_map(|(p, w)| w.then_some(p))
+        .collect()
 }
 
 /// The WPT page: the print reftest page, or the size of the viewport of the other tests.
@@ -778,6 +824,15 @@ mod tests {
             ("x/y.html", false, false)
         );
         assert!(reftest("a/b.html", "<link rel=stylesheet href=s.css>").is_none());
+    }
+
+    #[test]
+    fn reftest_pages() {
+        let pages = || vec![1, 2, 3, 4, 5];
+        assert_eq!(select_pages(pages(), "2"), vec![2]);
+        assert_eq!(select_pages(pages(), "1, 3-4"), vec![1, 3, 4]);
+        assert_eq!(select_pages(pages(), "-2,5-"), vec![1, 2, 5]);
+        assert_eq!(select_pages(pages(), "4-9"), vec![4, 5]);
     }
 
     #[test]

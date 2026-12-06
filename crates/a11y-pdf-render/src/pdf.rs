@@ -172,7 +172,15 @@ fn write(
     for (index, page) in layout.pages.iter().enumerate() {
         let g = &page.geometry;
         // Sizes are checked by the caller of `start_page_with`; fall back to A4.
-        let mut settings = PageSettings::from_wh(g.width * PT_PER_PX, g.height * PT_PER_PX)
+        let (w, h) = (g.width * PT_PER_PX, g.height * PT_PER_PX);
+        // `page-orientation` turns the page on the sheet (CSS Paged Media 3, section
+        // 6.4): the PDF page gets the turned size and the content a quarter turn.
+        let (sheet, rotation) = match g.rotation {
+            90 => ((h, w), Transform::from_row(0.0, 1.0, -1.0, 0.0, h, 0.0)),
+            270 => ((h, w), Transform::from_row(0.0, -1.0, 1.0, 0.0, 0.0, w)),
+            _ => ((w, h), Transform::identity()),
+        };
+        let mut settings = PageSettings::from_wh(sheet.0, sheet.1)
             .unwrap_or_else(|| PageSettings::from_wh(595.0, 842.0).unwrap());
         if labels {
             // Numbers below 1 have no decimal label: the page gets an empty one.
@@ -182,15 +190,17 @@ fn write(
             };
             settings = settings.with_page_label(label);
         }
-        painter.tagger.set_page(index);
+        painter.tagger.set_page(index, rotation);
         let mut pdf_page = document.start_page_with(settings);
         let mut surface = pdf_page.surface();
+        surface.push_transform(&rotation);
         surface.push_transform(&Transform::from_scale(PT_PER_PX, PT_PER_PX));
         // A document whose root generates no box prints blank pages.
         if tree.root.is_some() {
             paint_page_box(&mut surface, g, canvas);
         }
         painter.paint_page(&mut surface, &page.fragments, g.width);
+        surface.pop();
         surface.pop();
         surface.finish();
         for (node, order, annotation) in painter.tagger.take_link_annotations() {

@@ -55,6 +55,9 @@ pub struct PageGeometry {
     pub background: Rgba,
     /// Whether the page box's own background and border are painted (`visibility`).
     pub visible: bool,
+    /// `page-orientation`: a clockwise quarter turn of the page on the sheet, in
+    /// degrees (0, 90 or 270).
+    pub rotation: u16,
 }
 
 impl Default for PageGeometry {
@@ -72,6 +75,7 @@ impl Default for PageGeometry {
             padding: [0.0; 4],
             background: Rgba::TRANSPARENT,
             visible: true,
+            rotation: 0,
         }
     }
 }
@@ -219,6 +223,15 @@ pub fn page_context(
                 geometry.width = w;
                 geometry.height = h;
                 size_at = (!d.value.trim().eq_ignore_ascii_case("auto")).then_some(at);
+            }
+            continue;
+        }
+        if name == "page-orientation" {
+            match d.value.trim().to_ascii_lowercase().as_str() {
+                "upright" => geometry.rotation = 0,
+                "rotate-right" => geometry.rotation = 90,
+                "rotate-left" => geometry.rotation = 270,
+                _ => {}
             }
             continue;
         }
@@ -529,6 +542,25 @@ mod tests {
         let g = page_geometry(&rules, 0, false);
         assert!((g.width - 793.7).abs() < 0.1 && (g.height - 559.4).abs() < 0.1);
         assert_eq!(parse_size("100px"), Some((100.0, 100.0)));
+    }
+
+    #[test]
+    fn page_orientation_and_root_inheritance() {
+        let rules = pages(
+            "@page { size: 300px 200px; margin: 2em } @page :first { page-orientation: rotate-left }
+             @page :right { page-orientation: rotate-right } @page :left { color: inherit }",
+        );
+        assert_eq!(page_geometry(&rules, 0, false).rotation, 270);
+        assert_eq!(page_geometry(&rules, 2, false).rotation, 90);
+        assert_eq!(page_geometry(&rules, 1, false).rotation, 0);
+        // `em` in the page context refers to the root's font size.
+        let mut root = ComputedStyle::initial();
+        root.font_size = 10.0;
+        root.color = Rgba::BLACK;
+        let (g, style) = page_context(&rules, 1, false, None, Some(&root));
+        assert_eq!(g.margin_top, 20.0);
+        assert_eq!(style.color, Rgba::BLACK);
+        assert_eq!(page_geometry(&rules, 1, false).margin_top, 32.0);
     }
 
     #[test]
