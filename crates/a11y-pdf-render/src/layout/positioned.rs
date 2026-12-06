@@ -23,6 +23,7 @@ use super::{
 use crate::boxes::{BoxId, BoxKind};
 use crate::style::properties::{BreakBetween, Position};
 use crate::style::values::LengthPercentageAuto;
+use crate::text::LineItem;
 
 /// An absolutely positioned or fixed box waiting to be placed.
 struct Pending {
@@ -220,10 +221,59 @@ impl Engine<'_> {
                 }
             }
         }
+        // Relatively positioned inline boxes move the text and atomic inlines in them
+        // (CSS 2.1 section 9.4.3).
+        if let FragmentKind::Line { line, .. } = &mut f.kind {
+            let block = f.id;
+            for item in &mut line.items {
+                if let LineItem::Glyphs(run) = item {
+                    let (dx, dy) = self.inline_offset(run.id, block, cb_width, cb_height);
+                    if dx != 0.0 || dy != 0.0 {
+                        for g in &mut run.glyphs {
+                            g.x += dx;
+                        }
+                        run.baseline += dy;
+                    }
+                }
+            }
+            for c in &mut f.children {
+                let parent = self.tree.get(c.id).parent;
+                if let Some(p) = parent {
+                    let (dx, dy) = self.inline_offset(p, block, cb_width, cb_height);
+                    if dx != 0.0 || dy != 0.0 {
+                        c.translate(dx, dy);
+                    }
+                }
+            }
+        }
         let (w, h) = (f.rect.width, f.rect.height);
         for c in &mut f.children {
             self.offset_relative(c, w, h);
         }
+    }
+
+    /// The sum of the relative offsets of the inline boxes from `id` up to `block`.
+    fn inline_offset(&self, id: BoxId, block: BoxId, cb_width: f32, cb_height: f32) -> (f32, f32) {
+        let (mut dx, mut dy) = (0.0, 0.0);
+        let mut cur = Some(id);
+        while let Some(c) = cur
+            && c != block
+        {
+            let b = self.tree.get(c);
+            if b.kind == BoxKind::Inline
+                && matches!(b.style.position, Position::Relative | Position::Sticky)
+            {
+                let s = &b.style;
+                dx += lpa(&s.left, cb_width)
+                    .or_else(|| lpa(&s.right, cb_width).map(|r| -r))
+                    .unwrap_or(0.0);
+                dy += lpa(&s.top, cb_height)
+                    .or_else(|| lpa(&s.bottom, cb_height).map(|b| -b))
+                    .unwrap_or(0.0);
+            }
+            cur = b.parent;
+        }
+        (dx, dy)
     }
 
     /// An absolutely positioned box whose containing block (`cb`, on `page`) is in the

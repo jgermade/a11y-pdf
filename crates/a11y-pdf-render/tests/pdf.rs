@@ -104,3 +104,20 @@ fn background_images_and_gradients_are_artifacts() {
     assert!(out.pdf_ua, "{:?}", out.accessibility);
     assert!(report.passed(), "{}", report.to_text());
 }
+
+#[test]
+fn sliced_content_is_tagged_once() {
+    let html = format!(
+        "<!doctype html><html lang=en><title>Slices</title><style>@page {{ size: 300px 200px;
+         margin: 20px }}</style><p>Before</p><img src='{PNG_1X1}' alt='A tall dot'
+         style='display: block; width: 50px; height: 500px'>
+         <p style='line-height: 400px'>Tall line</p><p>After</p>"
+    );
+    let out = render(&html);
+    assert!(out.pages >= 5, "{}", out.pages);
+    let doc = a11y_pdf_model::Document::load(out.pdf).expect("our model reads it");
+    let report = a11y_pdf_check::check(&doc);
+    assert!(out.pdf_ua, "{:?}", out.accessibility);
+    assert!(out.accessibility.is_empty(), "{:?}", out.accessibility);
+    assert!(report.passed(), "{}", report.to_text());
+}

@@ -771,3 +771,94 @@ fn a_margin_box_of_max_content_height_is_as_tall_as_its_content() {
         .unwrap();
     assert_eq!(f.rect.height, 20.0);
 }
+
+/// The slices on a page (outside margin boxes): (y, height, repeated) and what they hold
+/// (line text, or "box" for a box).
+fn slices(layout: &PagedLayout, page: usize) -> Vec<(f32, f32, bool, String)> {
+    fn walk(f: &Fragment, out: &mut Vec<(f32, f32, bool, String)>) {
+        if let FragmentKind::Slice = f.kind {
+            let what = match &f.children[0].kind {
+                FragmentKind::Line { text, .. } => text.clone(),
+                _ => "box".to_owned(),
+            };
+            out.push((f.rect.y, f.rect.height, f.repeated, what));
+            return;
+        }
+        for c in &f.children {
+            walk(c, out);
+        }
+    }
+    let mut out = Vec::new();
+    for f in &layout.pages[page].fragments {
+        walk(f, &mut out);
+    }
+    out
+}
+
+/// The top of the line with `text` on a page.
+fn line_top(layout: &PagedLayout, page: usize, text: &str) -> Option<f32> {
+    fn walk(f: &Fragment, text: &str) -> Option<f32> {
+        if let FragmentKind::Line { text: t, .. } = &f.kind
+            && t == text
+        {
+            return Some(f.rect.y);
+        }
+        f.children.iter().find_map(|c| walk(c, text))
+    }
+    layout.pages[page]
+        .fragments
+        .iter()
+        .find_map(|f| walk(f, text))
+}
+
+#[test]
+fn lines_taller_than_a_page_are_sliced() {
+    // A 500px line: 220px on the first page, 220 on the second, 60 on the third, where
+    // the next line follows it.
+    let (_, layout) = run("", "<p style='line-height: 500px'>tall</p><p>after</p>");
+    assert_eq!(layout.pages.len(), 3);
+    assert_eq!(slices(&layout, 0), [(40.0, 220.0, false, "tall".into())]);
+    assert_eq!(slices(&layout, 1), [(40.0, 220.0, true, "tall".into())]);
+    assert_eq!(slices(&layout, 2), [(40.0, 60.0, true, "tall".into())]);
+    assert_eq!(line_top(&layout, 2, "after"), Some(100.0));
+}
+
+#[test]
+fn images_taller_than_a_page_are_sliced() {
+    // After a line, the image starts on a new page and runs on to the next one.
+    let (_, layout) = run(
+        "",
+        "<p>before</p><img style='display: block' width=50 height=300><p>after</p>",
+    );
+    assert_eq!(layout.pages.len(), 3);
+    assert_eq!(slices(&layout, 1), [(40.0, 220.0, false, "box".into())]);
+    assert_eq!(slices(&layout, 2), [(40.0, 80.0, true, "box".into())]);
+    assert_eq!(line_top(&layout, 2, "after"), Some(120.0));
+}
+
+#[test]
+fn relatively_positioned_inline_boxes_move_their_text() {
+    let glyph_start = |body: &str| {
+        let (_, layout) = run("", body);
+        fn walk(f: &Fragment) -> Option<(f32, f32)> {
+            if let FragmentKind::Line { line, .. } = &f.kind {
+                return line.items.iter().find_map(|i| match i {
+                    a11y_pdf_render::text::LineItem::Glyphs(r) => {
+                        Some((f.rect.x + r.glyphs[0].x, f.rect.y + r.baseline))
+                    }
+                    _ => None,
+                });
+            }
+            f.children.iter().find_map(walk)
+        }
+        layout.pages[0]
+            .fragments
+            .iter()
+            .find_map(walk)
+            .expect("a line")
+    };
+    let (x, y) = glyph_start("<p><span>x</span></p>");
+    let (rx, ry) =
+        glyph_start("<p><span style='position: relative; left: 30px; top: 5px'>x</span></p>");
+    assert_eq!((rx - x, ry - y), (30.0, 5.0));
+}

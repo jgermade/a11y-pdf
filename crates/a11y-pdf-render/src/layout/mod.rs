@@ -87,6 +87,10 @@ pub enum FragmentKind {
     /// The static position of an absolutely positioned or fixed box, replaced by the
     /// box's fragments once layout is done (never present in a finished layout).
     Placeholder,
+    /// A slice of content taller than a page (CSS Fragmentation 3, section 4.4): its
+    /// children are drawn where they would be unbroken, clipped to the rectangle. The
+    /// slices after the first are repeated copies.
+    Slice,
     /// A column rule of a multi-column container (`column-rule`): a vertical line down
     /// the middle of the rectangle.
     ColumnRule {
@@ -1940,6 +1944,69 @@ impl Engine<'_> {
         true
     }
 
+    /// Places a fragment taller than a page at the flow's position, sliced across pages:
+    /// the slices after the first are repeated copies moved up by what the earlier
+    /// pages showed, and the flow continues below the fragment. Content overflowing
+    /// the fragment runs on in later pages, taking no room there.
+    fn slice_tall(&mut self, flow: &mut Flow, fragment: Fragment) {
+        let (x, top, width) = (fragment.rect.x, fragment.rect.y, fragment.rect.width);
+        let height = fragment.rect.height;
+        let reach = (pieces::extent(&fragment) - top).max(height);
+        let slice = |y: f32, h: f32, shown: f32, repeated: bool| {
+            let mut child = fragment.clone();
+            child.translate(0.0, y - shown - child.rect.y);
+            Fragment {
+                id: child.id,
+                rect: Rect {
+                    x,
+                    y,
+                    width,
+                    height: h,
+                },
+                kind: FragmentKind::Slice,
+                children: vec![child],
+                continues_before: repeated,
+                continues_after: shown + h < reach - 0.01,
+                repeated,
+            }
+        };
+        let room = (flow.limit - top).max(0.0);
+        flow.push_fragment(slice(top, room.min(reach), 0.0, false));
+        let mut shown = room;
+        flow.y = top + height.min(room);
+        let mut guard = 0;
+        while shown < height - 0.01 && guard < MAX_FRAGMENTAINERS {
+            guard += 1;
+            flow.page_break(self.page_rules);
+            let page_top = flow.y;
+            let room = (flow.limit - page_top).max(1.0);
+            flow.push_fragment(slice(page_top, (reach - shown).min(room), shown, true));
+            flow.y = page_top + (height - shown).min(room);
+            shown += room;
+            flow.placed = true;
+        }
+        // The overflow below the fragment, on the next pages.
+        let mut parts = std::collections::VecDeque::new();
+        let page = flow.next_page_height(self.page_rules).max(1.0);
+        while shown < reach - 0.01 && guard < MAX_FRAGMENTAINERS {
+            guard += 1;
+            parts.push_back(vec![slice(0.0, (reach - shown).min(page), shown, true)]);
+            shown += page;
+        }
+        if !parts.is_empty() {
+            flow.float_rests.push(FloatRest {
+                parts,
+                exclusion: false,
+                pushed: false,
+                left: true,
+                x0: x,
+                x1: x,
+                bfc: flow.bfc,
+                depth: flow.stack.len(),
+            });
+        }
+    }
+
     /// Pushes fragments whose content reaches past the fragmentainer end: what is
     /// above the break stays, what overflows continues in the next fragmentainers,
     /// taking no room there.
@@ -2086,12 +2153,11 @@ impl Engine<'_> {
             let (_, height) = self.replaced_size(id, cb_width);
             let border_box_height =
                 height + h.border.top + h.border.bottom + h.padding.top + h.padding.bottom;
-            let top = flow.place_monolithic(border_box_height, self.page_rules);
-            flow.push_fragment(Fragment {
+            let fragment = |y: f32| Fragment {
                 id,
                 rect: Rect {
                     x,
-                    y: top,
+                    y,
                     width: border_box_width,
                     height: border_box_height,
                 },
@@ -2100,7 +2166,24 @@ impl Engine<'_> {
                 continues_before: false,
                 continues_after: false,
                 repeated: false,
-            });
+            };
+            if flow.fragmentable
+                && flow.columns.is_none()
+                && border_box_height > flow.geometry.content_height() + 0.01
+            {
+                // Taller than a page: it starts on a new page and runs on through the
+                // next ones.
+                if flow.placed {
+                    flow.page_break(self.page_rules);
+                }
+                flow.resolve_margin();
+                let top = flow.y;
+                self.slice_tall(flow, fragment(top));
+                flow.placed = true;
+            } else {
+                let top = flow.place_monolithic(border_box_height, self.page_rules);
+                flow.push_fragment(fragment(top));
+            }
             flow.margin
                 .add(lpa(&s.margin_bottom, cb_width).unwrap_or(0.0));
             self.after_break(flow, &s);
@@ -2114,7 +2197,19 @@ impl Engine<'_> {
             let (_, mut fragment) = self.layout_atomic(id, cb_width);
             let sliced = flow.columns.is_none()
                 && fragment.rect.height > flow.geometry.content_height() + 0.01;
-            if !sliced {
+            if sliced {
+                // Taller than a page: sliced as it is, from where it starts.
+                flow.resolve_margin();
+                let top = flow.y;
+                fragment.translate(x - fragment.rect.x, top - fragment.rect.y);
+                self.slice_tall(flow, fragment);
+                flow.placed = true;
+                flow.margin
+                    .add(lpa(&s.margin_bottom, cb_width).unwrap_or(0.0));
+                self.after_break(flow, &s);
+                return;
+            }
+            {
                 let top = flow.place_monolithic(fragment.rect.height, self.page_rules);
                 fragment.translate(x - fragment.rect.x, top - fragment.rect.y);
                 flow.push_fragment(fragment);
@@ -2651,6 +2746,7 @@ impl Engine<'_> {
         let mut first = true;
         // Whether the next line starts a page (its gap is dropped).
         let mut fresh = false;
+        let mut sliced = false;
         while i < n {
             flow.apply_pending_break(self.page_rules);
             if !flow.fragmentable {
@@ -2815,8 +2911,8 @@ impl Engine<'_> {
                     anchors.pop();
                     flow.push_placeholder(c, x, y);
                 }
-                flow.y += line.height;
-                flow.push_fragment(Fragment {
+                let height = line.height;
+                let fragment = Fragment {
                     id,
                     rect,
                     kind: FragmentKind::Line { line, text },
@@ -2824,11 +2920,27 @@ impl Engine<'_> {
                     continues_before: false,
                     continues_after: false,
                     repeated: false,
-                });
+                };
+                if flow.fragmentable
+                    && flow.columns.is_none()
+                    && y + height > flow.limit + 0.01
+                    && height > flow.geometry.content_height() + 0.01
+                {
+                    // A line taller than a page is sliced across pages, and the
+                    // content after it starts where it ends.
+                    self.slice_tall(flow, fragment);
+                    sliced = true;
+                } else {
+                    flow.y += height;
+                    flow.push_fragment(fragment);
+                }
                 flow.placed = true;
             }
             i += count;
             fresh = false;
+            if i < n && std::mem::take(&mut sliced) {
+                continue;
+            }
             if i < n {
                 flow.page_break(self.page_rules);
                 fresh = true;
@@ -3001,6 +3113,9 @@ fn dump_fragment(
         }
         FragmentKind::ColumnRule { .. } => {
             let _ = write!(out, "ColumnRule");
+        }
+        FragmentKind::Slice => {
+            let _ = write!(out, "Slice");
         }
         FragmentKind::Box => {
             let b = tree.get(f.id);

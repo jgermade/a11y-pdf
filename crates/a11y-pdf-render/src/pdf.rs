@@ -878,6 +878,10 @@ impl Painter<'_, '_> {
     /// Paints a fragment and its descendants, except layers (painted on their own);
     /// `cb_width` is the containing block width (for percentage paddings).
     fn paint(&mut self, surface: &mut Surface, f: &Fragment, cb_width: f32) {
+        if matches!(f.kind, FragmentKind::Slice) {
+            self.paint_slice(surface, f, cb_width);
+            return;
+        }
         let b = self.tree.get(f.id);
         let s = &b.style;
         let opacity = s.opacity.clamp(0.0, 1.0);
@@ -910,8 +914,8 @@ impl Painter<'_, '_> {
                     }
                 }
             }
-            // Replaced by the positioned box after layout.
-            FragmentKind::Placeholder => {}
+            // Replaced by the positioned box after layout; slices are painted apart.
+            FragmentKind::Placeholder | FragmentKind::Slice => {}
             FragmentKind::ColumnRule { color, style } => {
                 if visible {
                     let r = f.rect;
@@ -1094,6 +1098,29 @@ impl Painter<'_, '_> {
             }
             self.paint_table_parts(surface, c, borders);
         }
+    }
+
+    /// A slice of content taller than a page: its children clipped to its rectangle.
+    fn paint_slice(&mut self, surface: &mut Surface, f: &Fragment, cb_width: f32) {
+        let r = f.rect;
+        let Some(rect) = KRect::from_xywh(r.x - 1.0e5, r.y, 2.0e5, r.height.max(0.001)) else {
+            return;
+        };
+        let mut pb = PathBuilder::new();
+        pb.push_rect(rect);
+        let Some(path) = pb.finish() else {
+            return;
+        };
+        let saved = self.artifact;
+        self.artifact |= f.repeated;
+        surface.push_clip_path(&path, &FillRule::NonZero);
+        for c in &f.children {
+            if self.layer(c).is_none() {
+                self.paint(surface, c, cb_width);
+            }
+        }
+        surface.pop();
+        self.artifact = saved;
     }
 
     /// The background image of a box fragment: positioned in the padding box (of the

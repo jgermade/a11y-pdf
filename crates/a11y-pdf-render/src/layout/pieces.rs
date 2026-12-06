@@ -142,6 +142,37 @@ impl Splitter<'_> {
         if f.rect.y >= cut - 0.01 && bottom > cut + 0.01 {
             return (None, Some(f));
         }
+        // A slice is cut in two: both show the same content, clipped.
+        if matches!(f.kind, FragmentKind::Slice) {
+            if bottom <= cut + 0.01 {
+                return (Some(f), None);
+            }
+            return (
+                Some(slice(
+                    f.rect.y,
+                    cut - f.rect.y,
+                    f.children.clone(),
+                    f.repeated,
+                    true,
+                )),
+                Some(slice(cut, bottom - cut, f.children, true, false)),
+            );
+        }
+        // Monolithic content taller than a fragmentainer is sliced: it runs on in the
+        // next one as it is.
+        if self.slice_tall
+            && matches!(f.kind, FragmentKind::Box)
+            && matches!(self.tree.get(f.id).kind, BoxKind::Replaced(_))
+            && f.rect.height > self.full + 0.01
+            && f.rect.y < cut - 0.01
+            && bottom > cut + 0.01
+        {
+            let (y, repeated) = (f.rect.y, f.repeated);
+            return (
+                Some(slice(y, cut - y, vec![f.clone()], repeated, true)),
+                Some(slice(cut, bottom - cut, vec![f], true, false)),
+            );
+        }
         // Monolithic content that fits, but whose overflow reaches past the cut, is
         // sliced on pages: the overflow continues below.
         let overflows = self.slice_tall && bottom <= cut + 0.01 && extent(&f) > cut + 0.01;
@@ -277,6 +308,31 @@ impl Splitter<'_> {
             above = 0;
         }
         lines[above].rect.y.min(cut)
+    }
+}
+
+/// A slice of `children` (all of one box) from `y`, `height` tall.
+fn slice(
+    y: f32,
+    height: f32,
+    children: Vec<Fragment>,
+    repeated: bool,
+    continues_after: bool,
+) -> Fragment {
+    let first = &children[0];
+    Fragment {
+        id: first.id,
+        rect: Rect {
+            x: first.rect.x,
+            y,
+            width: first.rect.width,
+            height,
+        },
+        kind: FragmentKind::Slice,
+        children,
+        continues_before: repeated,
+        continues_after,
+        repeated,
     }
 }
 
