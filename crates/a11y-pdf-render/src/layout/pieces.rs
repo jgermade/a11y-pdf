@@ -21,6 +21,16 @@ pub(super) struct Piece {
     pub avoid_before: bool,
 }
 
+/// The box pieces are placed in: the space above the header at its top (border and
+/// padding), the space below the last piece (bottom border and padding), and whether
+/// pieces grow with content pushed down by a break.
+#[derive(Clone, Copy)]
+pub(super) struct Container {
+    pub head: f32,
+    pub foot: f32,
+    pub grow: bool,
+}
+
 /// The border box of a fragment list: its height from 0.
 pub(super) fn bottom_of(fragments: &[Fragment]) -> f32 {
     fragments
@@ -146,8 +156,22 @@ impl Splitter<'_> {
             if extent(&f) <= cut + 0.01 {
                 return (Some(f), None);
             }
-            // Its overflow continues in the next fragmentainer.
-            let (a, b) = self.split_in(f.children.clone(), cut, false);
+            // Its overflow continues in the next fragmentainer. Monolithic content at
+            // its top that straddles the cut stays, overflowing, and the content after
+            // it continues from where it ends.
+            let keep = f
+                .children
+                .first()
+                .is_some_and(|c| matches!(c.kind, FragmentKind::Box) && self.whole(c));
+            let (a, mut b) = self.split_in(f.children.clone(), cut, keep);
+            let used = a
+                .iter()
+                .filter(|c| !c.continues_after)
+                .map(|c| c.rect.y + c.rect.height)
+                .fold(cut, f32::max);
+            for c in &mut b {
+                c.translate(0.0, cut - used);
+            }
             let lower = Fragment {
                 rect: Rect {
                     y: cut,
@@ -379,16 +403,17 @@ impl Engine<'_> {
     /// is split between its lines, starting on the current page. `head` is the space
     /// above the header at the top of the box (its border and padding); `foot` the
     /// space below the last piece (its bottom border and padding), which does not
-    /// break away from it.
+    /// break away from it. Without `grow` (grid rows of a container of fixed height),
+    /// content pushed down by a break overflows its piece instead of making it taller.
     pub(super) fn place_pieces(
         &mut self,
         flow: &mut Flow,
         body: Vec<Piece>,
         header: &[Piece],
         footer: &[Piece],
-        head: f32,
-        foot: f32,
+        container: Container,
     ) {
+        let Container { head, foot, grow } = container;
         let header_h: f32 = header.iter().map(|p| p.height).sum();
         let footer_h: f32 = footer.iter().map(|p| p.height).sum();
         let place = |flow: &mut Flow, piece: &Piece, repeated: bool| {
@@ -581,11 +606,34 @@ impl Engine<'_> {
                     body_on_page = false;
                     break;
                 }
+                let ends: Vec<f32> = rest
+                    .iter()
+                    .map(|f| f.rect.y + f.rect.height - cut)
+                    .collect();
                 splitter.normalize_rest(&mut rest, cut);
+                // Content pushed down makes the piece taller: the items that were as
+                // tall as it (stretched) grow with it.
+                let end = piece.height - cut;
+                let grown = bottom_of(&rest);
+                if !grow {
+                    for (f, e) in rest.iter_mut().zip(ends) {
+                        f.rect.height = (e - f.rect.y).max(0.0);
+                    }
+                } else if grown > end + 0.01 {
+                    for f in &mut rest {
+                        if (f.rect.y + f.rect.height - end).abs() < 0.01 {
+                            f.rect.height = grown - f.rect.y;
+                        }
+                    }
+                }
                 piece = Piece {
                     gap_before: 0.0,
                     // The rest of the piece, or more when content was pushed down.
-                    height: bottom_of(&rest).max(piece.height - cut),
+                    height: if grow {
+                        bottom_of(&rest).max(piece.height - cut)
+                    } else {
+                        piece.height - cut
+                    },
                     fragments: rest,
                     break_before: None,
                     avoid_before: false,

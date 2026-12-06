@@ -965,7 +965,35 @@ impl Engine<'_> {
             .last()
             .and_then(|o| o.clone)
             .map_or(head, |c| c.0);
-        self.place_pieces(flow, body, &header, &footer, page_head.max(head), 0.0);
+        self.place_pieces(
+            flow,
+            body,
+            &header,
+            &footer,
+            super::pieces::Container {
+                head: page_head.max(head),
+                foot: 0.0,
+                grow: true,
+            },
+        );
+        // A definite height with no rows to grow: the empty grid takes it, across
+        // fragmentainers.
+        if rows == 0
+            && let Some(height) = definite_height(&s.height)
+        {
+            let edges = border.top + border.bottom + padding.top + padding.bottom;
+            let mut extra = match s.box_sizing {
+                BoxSizing::ContentBox if !collapse => height,
+                _ => height - edges,
+            }
+            .max(0.0);
+            while flow.fragmentable && extra > 0.0 && flow.y + extra > flow.limit + 0.01 {
+                extra -= flow.remaining();
+                flow.y = flow.limit;
+                flow.page_break(self.page_rules);
+            }
+            flow.y += extra.max(0.0);
+        }
         flow.y += tail;
 
         let open = flow.pop_open();

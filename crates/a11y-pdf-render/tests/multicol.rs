@@ -379,3 +379,61 @@ fn a_marker_before_blocks_goes_on_their_first_line() {
         item(r#"<ul><li id="li">one</li></ul>"#)
     );
 }
+
+#[test]
+fn an_empty_table_of_fixed_height_spreads_over_the_columns() {
+    let html = r#"<div style="columns: 4; gap: 0; column-fill: auto; width: 100px; height: 100px">
+        <div id="t" style="display: table; height: 400px; width: 100%"></div></div>"#;
+    let h: Vec<f32> = boxes(html, "t").iter().map(|b| b.5).collect();
+    assert_eq!(h, [100.0, 100.0, 100.0, 100.0]);
+}
+
+#[test]
+fn a_stretched_grid_item_grows_with_its_row_after_a_break() {
+    // The second item's 100px line moves to the next column: the row grows by 20px,
+    // and the empty item stretched to it too.
+    let html = r#"<div style="columns: 2; gap: 0; column-fill: auto; width: 100px; height: 100px">
+        <div style="display: grid; grid-template-columns: 25px 25px">
+          <div id="a"></div>
+          <div style="line-height: 0">
+            <div style="display: inline-block; width: 25px; height: 80px"></div>
+            <div style="display: inline-block; width: 25px; height: 100px"></div>
+          </div></div></div>"#;
+    let total: f32 = boxes(html, "a").iter().map(|b| b.5).sum();
+    assert_eq!(total, 200.0);
+}
+
+#[test]
+fn the_rows_of_a_grid_of_fixed_height_do_not_grow_after_a_break() {
+    let html = r#"<div style="columns: 2; gap: 0; column-fill: auto; width: 100px; height: 100px">
+        <div style="display: grid; height: 200px; grid-template-rows: minmax(0, auto)">
+          <div id="i" style="line-height: 0">
+            <div style="display: inline-block; width: 50px; height: 50px"></div>
+            <div style="display: inline-block; width: 50px; height: 100px"></div>
+            <div style="display: inline-block; width: 50px; height: 100px"></div>
+          </div></div></div>"#;
+    let total: f32 = boxes(html, "i").iter().map(|b| b.5).sum();
+    assert_eq!(total, 200.0);
+}
+
+#[test]
+fn monolithic_overflow_that_starts_in_a_column_stays_there() {
+    // The 25px box ends at the column end; its first 50px monolithic child starts in
+    // the column and overflows it; the next one starts at the top of the next column.
+    let html = r#"<div style="columns: 2; gap: 0; column-fill: auto; width: 100px; height: 75px">
+        <div style="height: 50px"></div>
+        <div style="height: 25px">
+          <div id="m1" style="contain: size; height: 50px"></div>
+          <div id="m2" style="contain: size; height: 100px"></div></div></div>"#;
+    let m: Vec<(f32, f32)> = boxes(html, "m").iter().map(|b| (b.2, b.3)).collect();
+    // (The page margin is 50px.)
+    assert_eq!(m, [(50.0, 100.0), (100.0, 50.0)]);
+}
+
+#[test]
+fn an_absolute_box_after_a_trailing_line_break_is_below_the_last_line() {
+    let html = r#"<div style="line-height: 25px"><br><br>
+        <div id="a" style="position: absolute; height: 10px"></div></div>"#;
+    // (The page margin is 50px: two lines of 25px above it.)
+    assert_eq!(boxes(html, "a")[0].3, 100.0);
+}

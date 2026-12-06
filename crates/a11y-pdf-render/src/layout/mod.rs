@@ -2796,9 +2796,11 @@ impl Engine<'_> {
                     flow.push_fragment(m);
                 }
                 first = false;
+                // (Past the end of the last line, after the forced line break that
+                // ends it, a box is below it.)
                 let last = i + k + 1 == n;
                 while let Some(&(at, c)) = anchors.last()
-                    && (last || at < line.text_range.end)
+                    && (at < line.text_range.end || last && at <= line.text_range.end)
                 {
                     anchors.pop();
                     flow.push_placeholder(c, x, y);

@@ -1110,7 +1110,15 @@ impl Engine<'_> {
         } else {
             h.border.bottom + h.padding.bottom
         };
-        self.place_pieces(flow, pieces, &[], &[], head, foot);
+        // The rows of a grid of fixed height do not grow with content pushed down.
+        let grow = b_kind != BoxKind::Grid || self.used_height(id, &s.height).is_none();
+        self.place_pieces(
+            flow,
+            pieces,
+            &[],
+            &[],
+            super::pieces::Container { head, foot, grow },
+        );
 
         // The rest of the container: free space at the end, padding and border.
         // A cloned bottom edge has its room kept on every page.
