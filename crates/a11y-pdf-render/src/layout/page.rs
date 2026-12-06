@@ -367,8 +367,14 @@ pub fn page_context(
             style.border_left_color,
         ),
     ];
+    // Vertical percentages refer to the page height, as for the page margins.
     let padding = super::paddings(&style, geometry.width);
-    geometry.padding = [padding.top, padding.right, padding.bottom, padding.left];
+    geometry.padding = [
+        style.padding_top.resolve(geometry.height),
+        padding.right,
+        style.padding_bottom.resolve(geometry.height),
+        padding.left,
+    ];
     geometry.background = style.background_color;
     geometry.visible = style.visibility == Visibility::Visible;
     // `width` and `height` give the page area (as in Chromium) unless a `size` comes

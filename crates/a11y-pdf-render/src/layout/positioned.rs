@@ -94,6 +94,16 @@ impl Engine<'_> {
         }
         let mut queue: VecDeque<Pending> = pending.into();
         while let Some(p) = queue.pop_front() {
+            let fixed = self.tree.get(p.id).style.position == Position::Fixed;
+            // Fixed boxes wait for the absolutely positioned ones, which can add pages.
+            if fixed
+                && queue
+                    .iter()
+                    .any(|q| self.tree.get(q.id).style.position != Position::Fixed)
+            {
+                queue.push_back(p);
+                continue;
+            }
             // Running elements are only shown in page-margin boxes ([`super::margin`]).
             if self.tree.get(p.id).style.position == Position::Running {
                 if p.repeated.is_none() {
@@ -101,7 +111,6 @@ impl Engine<'_> {
                 }
                 continue;
             }
-            let fixed = self.tree.get(p.id).style.position == Position::Fixed;
             // An absolutely positioned box in a repeated copy (a table header or footer)
             // is repeated only when its containing block is repeated with it.
             if !fixed
@@ -134,6 +143,9 @@ impl Engine<'_> {
                 let mut f = self.place_absolute(p.id, cb, (p.x, p.y));
                 f.repeated = p.repeated.is_some();
                 self.through_columns(regions, p.id, page, cb, f)
+                    .into_iter()
+                    .flat_map(|(page, f)| self.through_pages(layout, page, f))
+                    .collect()
             };
             for (index, mut f) in placed {
                 let Some(page) = layout.pages.get_mut(index) else {
@@ -260,6 +272,106 @@ impl Engine<'_> {
         }
         out.extend(rest.into_iter().map(|f| (columns[j].page, f)));
         out
+    }
+
+    /// An absolutely positioned box below the page area of `page` (CSS Positioned
+    /// Layout 3, section 4.3, CSS Fragmentation 3): the part below continues at the top
+    /// of the next page area, on pages added after the last one when needed.
+    fn through_pages(
+        &self,
+        layout: &mut PagedLayout,
+        page: usize,
+        f: Fragment,
+    ) -> Vec<(usize, Fragment)> {
+        // Inside a box that clips its overflow, nothing goes past it.
+        let mut cur = self.tree.get(f.id).parent;
+        while let Some(a) = cur {
+            let s = &self.tree.get(a).style;
+            if s.overflow_x.clips() || s.overflow_y.clips() {
+                return vec![(page, f)];
+            }
+            cur = self.tree.get(a).parent;
+        }
+        let mut out = Vec::new();
+        let mut rest = vec![f];
+        let mut index = page;
+        // A guard against content that never fits (a box that keeps growing).
+        while index < page + 1000 {
+            let Some(g) = layout.pages.get(index).map(|p| p.geometry) else {
+                break;
+            };
+            let bottom = g.area_top() + g.content_height();
+            let end = rest
+                .iter()
+                .map(|f| self.visible_extent(f))
+                .fold(0.0, f32::max);
+            if end <= bottom + 0.01 || g.content_height() <= 0.0 {
+                break;
+            }
+            let splitter = Splitter {
+                tree: self.tree,
+                page: g.content_height(),
+                full: g.content_height(),
+                strict: false,
+                slice_tall: true,
+                at_top: false,
+            };
+            let (first, mut below) = splitter.split(rest, bottom);
+            out.extend(first.into_iter().map(|f| (index, f)));
+            if below.is_empty() {
+                return out;
+            }
+            if index + 1 == layout.pages.len() {
+                self.add_page(layout);
+            }
+            let next = layout.pages[index + 1].geometry;
+            let dx = next.area_left() - g.area_left();
+            for f in &mut below {
+                f.translate(dx, next.area_top() - bottom);
+            }
+            rest = below;
+            index += 1;
+        }
+        out.extend(rest.into_iter().map(|f| (index, f)));
+        out
+    }
+
+    /// The bottom of a fragment's border box or of its overflowing content, unless it
+    /// clips it.
+    fn visible_extent(&self, f: &Fragment) -> f32 {
+        let bottom = f.rect.y + f.rect.height;
+        let s = &self.tree.get(f.id).style;
+        if matches!(f.kind, FragmentKind::Box) && (s.overflow_y.clips() || s.overflow_x.clips()) {
+            return bottom;
+        }
+        f.children
+            .iter()
+            .map(|c| self.visible_extent(c))
+            .fold(bottom, f32::max)
+    }
+
+    /// Adds a page after the last one, with the same name, for content that overflows
+    /// it.
+    fn add_page(&self, layout: &mut PagedLayout) {
+        let index = layout.pages.len();
+        let name = layout.pages.last().and_then(|p| p.name.clone());
+        let root = self.tree.root.map(|r| (*self.tree.get(r).style).clone());
+        let geometry = super::page::page_context(
+            self.page_rules,
+            index,
+            false,
+            name.as_deref(),
+            root.as_ref(),
+        )
+        .0;
+        layout.pages.push(super::Page {
+            geometry,
+            blank: false,
+            name,
+            number: index as i32 + 1,
+            fragments: Vec::new(),
+            footnote_area: None,
+        });
     }
 
     /// The containing block box of absolutely positioned box `id`: its nearest

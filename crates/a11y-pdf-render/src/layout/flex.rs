@@ -855,8 +855,15 @@ impl Engine<'_> {
         let head = h.border.top + h.padding.top;
 
         let (items, height, rows) = {
+            let used = self.used_height(id, &s.height).filter(
+                |_| matches!(&s.height, LengthPercentageAuto::Value(l) if l.has_percentage()),
+            );
             let mut tree = Tree::new(self);
             tree.build(id);
+            // Percentages of the container's own height refer to its containing block.
+            if let Some(h) = used {
+                tree.nodes[0].style.size.height = taffy::Dimension::length(h);
+            }
             let out = tree.run(
                 Some(width),
                 AvailableSpace::Definite(width),

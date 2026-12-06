@@ -130,7 +130,10 @@ impl Splitter<'_> {
         if f.rect.y >= cut - 0.01 && bottom > cut + 0.01 {
             return (None, Some(f));
         }
-        if self.whole(&f) {
+        // Monolithic content that fits, but whose overflow reaches past the cut, is
+        // sliced on pages: the overflow continues below.
+        let overflows = self.slice_tall && bottom <= cut + 0.01 && extent(&f) > cut + 0.01;
+        if self.whole(&f) && !overflows {
             return if bottom <= cut + 0.01 || at_top {
                 (Some(f), None)
             } else {

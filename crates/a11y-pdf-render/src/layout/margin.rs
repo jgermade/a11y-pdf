@@ -195,6 +195,10 @@ pub fn layout_margin_boxes(
         page_rules: &doc.page_rules,
         forced_width: HashMap::new(),
         slices: HashMap::new(),
+        icb_height: layout
+            .pages
+            .first()
+            .map_or(0.0, |p| p.geometry.content_height()),
     };
     for (index, page) in layout.pages.iter_mut().enumerate() {
         let boxes: HashMap<&str, BoxId> = generated

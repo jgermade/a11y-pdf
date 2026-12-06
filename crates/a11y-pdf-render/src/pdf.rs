@@ -27,7 +27,7 @@ use krilla::text::{Font, GlyphId, KrillaGlyph};
 use krilla::{Data, Document, SerializeSettings};
 use krilla_svg::{SurfaceExt, SvgSettings};
 
-use crate::boxes::{BoxKind, BoxTree, Replaced, inline_svg_key};
+use crate::boxes::{BoxId, BoxKind, BoxTree, Replaced, inline_svg_key};
 use crate::layout::{
     Fragment, FragmentKind, LayoutOptions, PagedLayout, border_widths, layout_document,
     layout_margin_boxes, paddings, targets,
@@ -162,8 +162,10 @@ fn write(
         artifact: false,
         pagination: None,
         collapsed: false,
+        canvas_box: None,
     };
-    let canvas = canvas_background(doc, tree);
+    let (canvas, canvas_box) = canvas_background(doc, tree);
+    painter.canvas_box = canvas_box;
     // Page labels when the numbering is not the page index (a `page` counter reset): PDF
     // viewers then show the numbers the document prints.
     let labels = layout
@@ -326,21 +328,28 @@ fn metadata(doc: &StyledDocument, lang: Option<&str>) -> Metadata {
     m
 }
 /// The root's background (or the body's, when the root has none): the document canvas,
-/// painted on the page area of every page.
-fn canvas_background(doc: &StyledDocument, tree: &BoxTree) -> Option<Rgba> {
-    let root = tree.root?;
+/// painted on the page area of every page; and the box it comes from, which does not
+/// paint it again.
+fn canvas_background(doc: &StyledDocument, tree: &BoxTree) -> (Option<Rgba>, Option<BoxId>) {
+    let Some(root) = tree.root else {
+        return (None, None);
+    };
     let root_bg = tree.get(root).style.background_color;
     if root_bg.a > 0.0 {
-        return Some(root_bg);
+        return (Some(root_bg), Some(root));
     }
     let body = tree.get(root).children.iter().copied().find(|&c| {
         tree.get(c)
             .node
             .and_then(|n| doc.document.element(n))
             .is_some_and(|e| e.is_html("body"))
-    })?;
-    let bg = tree.get(body).style.background_color;
-    (bg.a > 0.0).then_some(bg)
+    });
+    match body {
+        Some(body) if tree.get(body).style.background_color.a > 0.0 => {
+            (Some(tree.get(body).style.background_color), Some(body))
+        }
+        _ => (None, None),
+    }
 }
 
 /// A float or positioned box painted on its own.
@@ -365,6 +374,8 @@ struct Painter<'a, 't> {
     /// Inside a table with collapsed borders: rows and cells were decorated with the
     /// table.
     collapsed: bool,
+    /// The box whose background is the document canvas (the root, or the body).
+    canvas_box: Option<BoxId>,
 }
 
 fn fill(color: Rgba) -> Fill {
@@ -579,7 +590,7 @@ impl Painter<'_, '_> {
                 let is_root = self.tree.root == Some(f.id);
                 if visible && !(self.collapsed && table_part) {
                     self.start_artifact(surface);
-                    if !is_root {
+                    if !is_root && self.canvas_box != Some(f.id) {
                         fill_rect(surface, r.x, r.y, r.width, r.height, s.background_color);
                     }
                     if b.kind == BoxKind::Table && s.border_collapse == BorderCollapse::Collapse {

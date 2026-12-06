@@ -180,6 +180,7 @@ pub fn layout_document(
         page_rules: &doc.page_rules,
         forced_width: HashMap::new(),
         slices: HashMap::new(),
+        icb_height: 0.0,
     };
     // The first page takes the start page name of the root (section 4.4).
     let name = tree.root.and_then(|r| start_page_name(tree, r));
@@ -192,6 +193,7 @@ pub fn layout_document(
         root_style.as_ref(),
     )
     .0;
+    engine.icb_height = geometry.content_height();
     let mut flow = Flow::new(geometry, true);
     flow.root_style = root_style;
     flow.name = name.clone();
@@ -348,6 +350,28 @@ fn used_page_name(tree: &BoxTree, id: BoxId) -> Option<String> {
         id = b.parent;
     }
     None
+}
+
+/// The start page value of a box (CSS Paged Media 3, section 4.4.1): that of its first
+/// in-flow child, or its used page value when it has none. Names propagate up from
+/// descendants, so a box whose first descendant goes on page `a` starts on page `a`.
+/// Only block containers propagate: flex, grid and table items keep their names inside.
+fn start_page_value(tree: &BoxTree, id: BoxId) -> Option<String> {
+    let mut id = id;
+    while let Some(&c) = (!matches!(
+        tree.get(id).kind,
+        BoxKind::Table | BoxKind::Flex | BoxKind::Grid
+    ))
+    .then_some(())
+    .and_then(|()| {
+        tree.get(id)
+            .children
+            .iter()
+            .find(|&&c| tree.get(c).is_in_flow_block_level())
+    }) {
+        id = c;
+    }
+    used_page_name(tree, id)
 }
 
 /// Collapsing margins: the largest positive and the most negative.
@@ -1082,9 +1106,44 @@ struct Engine<'a> {
     forced_width: HashMap<BoxId, f32>,
     /// Boxes split around spanners, in the column set being laid out.
     slices: HashMap<BoxId, multicol::Slice>,
+    /// The height of the initial containing block: the first page area.
+    icb_height: f32,
 }
 
 impl Engine<'_> {
+    /// The used value of a `height` or `min-height` of an in-flow box: a length, or a
+    /// percentage of the definite height of its containing block (CSS 2.1 section
+    /// 10.5); `None` for `auto` and percentages of an automatic height.
+    fn used_height(&self, id: BoxId, v: &LengthPercentageAuto) -> Option<f32> {
+        match v {
+            LengthPercentageAuto::Auto => None,
+            LengthPercentageAuto::Value(l) if !l.has_percentage() => Some(l.px),
+            LengthPercentageAuto::Value(l) => self.percent_basis(id).map(|b| l.resolve(b)),
+        }
+    }
+
+    /// The height percentages of box `id` refer to: the content height of its parent
+    /// when definite, or the page area for the root (the initial containing block).
+    fn percent_basis(&self, id: BoxId) -> Option<f32> {
+        let Some(parent) = self.tree.get(id).parent else {
+            return Some(self.icb_height);
+        };
+        // Positioned boxes resolve theirs against their containing block
+        // ([`positioned`]).
+        if self.tree.get(id).is_out_of_flow() || self.tree.get(parent).is_out_of_flow() {
+            return None;
+        }
+        let s = &self.tree.get(parent).style;
+        let px = self.used_height(parent, &s.height)?;
+        Some(match s.box_sizing {
+            BoxSizing::ContentBox => px,
+            BoxSizing::BorderBox => {
+                let (b, p) = (border_widths(s), paddings(s, 0.0));
+                (px - b.top - b.bottom - p.top - p.bottom).max(0.0)
+            }
+        })
+    }
+
     /// CSS 2.1 section 10.3.3: the width and horizontal margins of a block-level box
     /// in normal flow. With `shrink`, an `auto` width shrinks to fit the content.
     fn horizontal(&mut self, id: BoxId, cb_width: f32, shrink: bool) -> Horizontal {
@@ -1518,7 +1577,7 @@ impl Engine<'_> {
         next: Option<BoxId>,
     ) {
         if flow.fragmentable {
-            flow.set_page_name(used_page_name(self.tree, id), self.page_rules);
+            flow.set_page_name(start_page_value(self.tree, id), self.page_rules);
         }
         if self.tree.get(id).kind == BoxKind::Table {
             self.layout_table(flow, id, cb_x, cb_width, next);
@@ -1721,14 +1780,16 @@ impl Engine<'_> {
         };
         // A box split around spanners takes its height in its last part.
         // Size containment: the box is sized as if it had no content.
-        let height = definite_height(&s.height)
+        let height = self
+            .used_height(id, &s.height)
             .or_else(|| s.contain.size.then_some(0.0))
             .filter(|_| last)
             .map(|v| match s.box_sizing {
                 BoxSizing::ContentBox => v,
                 BoxSizing::BorderBox => (v - top_edge - bottom_edge).max(0.0),
             });
-        let min_height = definite_height(&s.min_height)
+        let min_height = self
+            .used_height(id, &s.min_height)
             .filter(|_| last)
             .unwrap_or(0.0);
         let max_height = match &s.max_height {

@@ -7,6 +7,7 @@ use a11y_pdf_render::dom::Document;
 use a11y_pdf_render::layout::{
     Fragment, FragmentKind, LayoutOptions, PagedLayout, layout_document, layout_margin_boxes,
 };
+use a11y_pdf_render::style::properties::Position;
 use a11y_pdf_render::style::{StyleOptions, style_document};
 use a11y_pdf_render::text::{FontDb, TextContext};
 
@@ -661,4 +662,55 @@ fn content_takes_the_width_of_each_page() {
     assert_eq!(body(1).children[0].rect.width, 320.0);
     let last = body(layout.pages.len() - 1);
     assert_eq!(last.children.last().unwrap().rect.width, 160.0);
+}
+
+#[test]
+fn page_names_propagate_from_first_children() {
+    // The second div starts with a descendant on page `a`: no break before it.
+    let (tree, layout) = run(
+        "",
+        r#"<div style="page: a"><p>one</p></div>
+           <div style="page: b"><div style="page: c"><p style="page: a">two</p></div></div>
+           <div style="page: b"><p>three</p></div>"#,
+    );
+    assert_eq!(layout.pages.len(), 2);
+    assert_eq!(flow_lines(&tree, &layout, 0), ["one", "two"]);
+    assert_eq!(layout.pages[1].name.as_deref(), Some("b"));
+}
+
+#[test]
+fn positioned_boxes_continue_on_added_pages() {
+    // 220px of page area: a 500px box from the top fills three pages.
+    let (tree, layout) = run(
+        "",
+        r#"<p>flow</p><div id=abs style="position: absolute; top: 0; height: 500px"></div>"#,
+    );
+    assert_eq!(layout.pages.len(), 3);
+    let abs = (0..tree.len())
+        .map(a11y_pdf_render::boxes::BoxId)
+        .find(|&i| tree.get(i).style.position == Position::Absolute)
+        .unwrap();
+    let heights: Vec<f32> = layout
+        .pages
+        .iter()
+        .flat_map(|p| p.fragments.iter().filter(|f| f.id == abs))
+        .map(|f| f.rect.height)
+        .collect();
+    assert_eq!(heights.len(), 3);
+    assert!(
+        (heights.iter().sum::<f32>() - 500.0).abs() < 0.5,
+        "{heights:?}"
+    );
+}
+
+#[test]
+fn percentage_heights_resolve_against_the_page_area() {
+    let (tree, layout) = run(
+        "html { height: 100%; box-sizing: border-box; border: 10px solid } body { height: 50% }",
+        "<p>x</p>",
+    );
+    let root = layout.pages[0].fragments[0].clone();
+    assert_eq!(root.id, tree.root.unwrap());
+    assert!((root.rect.height - 220.0).abs() < 0.01, "{:?}", root.rect);
+    assert!((root.children[0].rect.height - 100.0).abs() < 0.01);
 }
