@@ -334,3 +334,20 @@ fn size_containment_makes_boxes_monolithic() {
     // Sized as if empty.
     assert_eq!(rects(&layout, &s, &tree, "e")[0].height, 0.0);
 }
+
+#[test]
+fn grid_rows_keep_their_tracks_across_pages() {
+    // Rows of 200px, 100px (empty) and 60px with a 20px gap; 260px pages. The item
+    // aligned to the end of the first row stays there, and the empty row splits.
+    let (s, tree, layout) = run(
+        "<div style='display: grid; grid-template-rows: 200px 100px 60px; row-gap: 20px'>
+         <div class=a style='height: 50px; align-self: end'></div>
+         <div class=c style='grid-row: 3'></div></div>",
+    );
+    let a = find(&layout, &s, &tree, "a");
+    assert_eq!((a[0].0, a[0].1.rect.y), (0, 170.0));
+    // Row 2 runs from 240 to 340: 40px on the first page, 60px on the second (20 to
+    // 80); then the gap, and row 3.
+    let c = find(&layout, &s, &tree, "c");
+    assert_eq!((c[0].0, c[0].1.rect.y), (1, 100.0));
+}

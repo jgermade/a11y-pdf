@@ -464,7 +464,8 @@ impl Engine<'_> {
                     body_on_page = false;
                     continue;
                 }
-                let done = rest.is_empty();
+                // Monolithic content that stayed, overflowing, ends the piece here.
+                let done = rest.is_empty() && bottom_of(&first) > cut + 0.01;
                 place(
                     flow,
                     &Piece {
@@ -485,7 +486,8 @@ impl Engine<'_> {
                 splitter.normalize_rest(&mut rest, cut);
                 piece = Piece {
                     gap_before: 0.0,
-                    height: bottom_of(&rest),
+                    // The rest of the piece, or more when content was pushed down.
+                    height: bottom_of(&rest).max(piece.height - cut),
                     fragments: rest,
                     break_before: None,
                 };

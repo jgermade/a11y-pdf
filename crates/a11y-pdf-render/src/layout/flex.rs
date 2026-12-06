@@ -55,6 +55,9 @@ struct Tree<'e, 'a> {
     calcs: Vec<LengthPercentage>,
     /// Leaf items laid out at a border-box width.
     laid: HashMap<(BoxId, u32), Fragment>,
+    /// The rows of the outermost container when it is a grid: start and end of each
+    /// track, from its border box.
+    grid_rows: Option<Vec<(f32, f32)>>,
 }
 
 fn calc_handle(index: usize) -> CalcHandle {
@@ -110,6 +113,7 @@ impl<'e, 'a> Tree<'e, 'a> {
             nodes: Vec::new(),
             calcs: Vec::new(),
             laid: HashMap::new(),
+            grid_rows: None,
         }
     }
 
@@ -672,6 +676,18 @@ impl LayoutGridContainer for Tree<'_, '_> {
     fn get_grid_child_style(&self, node: NodeId) -> Self::GridItemStyle<'_> {
         &self.nodes[usize::from(node)].style
     }
+
+    fn set_detailed_grid_info(&mut self, node: NodeId, info: taffy::DetailedGridInfo) {
+        if usize::from(node) == 0 {
+            self.grid_rows = Some(
+                info.rows
+                    .positions
+                    .iter()
+                    .map(|l| (l.start, l.end))
+                    .collect(),
+            );
+        }
+    }
 }
 
 /// Groups items into pieces: items whose vertical extents overlap share a piece.
@@ -702,6 +718,76 @@ fn pieces(mut items: Vec<Fragment>, head: f32) -> (Vec<Piece>, f32) {
             break_before: None,
         });
         previous = previous.max(bottom);
+    }
+    (result, previous)
+}
+
+/// Groups grid items into pieces by rows (`rows`: start and end of each track): rows
+/// joined by items that span them share a piece, and empty rows make pieces of their
+/// own; the gaps between pieces are the gutters. `head` is the container's top border
+/// and padding.
+fn grid_pieces(mut items: Vec<Fragment>, rows: &[(f32, f32)], head: f32) -> (Vec<Piece>, f32) {
+    // The row an edge falls in: the last one starting at or above it.
+    let row_of = |y: f32| {
+        rows.iter()
+            .rposition(|&(start, _)| start <= y + 0.01)
+            .unwrap_or(0)
+    };
+    let n = rows.len();
+    // How far the rows joined with each row by spanning items reach.
+    let mut reach: Vec<usize> = (0..n).collect();
+    let spans: Vec<(usize, usize)> = items
+        .iter()
+        .map(|f| {
+            let first = row_of(f.rect.y);
+            // The last row the item reaches into.
+            let bottom = f.rect.y + f.rect.height;
+            let last = rows
+                .iter()
+                .rposition(|&(start, _)| start < bottom - 0.01)
+                .unwrap_or(0)
+                .max(first);
+            (first, last)
+        })
+        .collect();
+    for &(first, last) in &spans {
+        reach[first] = reach[first].max(last);
+    }
+    let mut groups: Vec<(usize, usize)> = Vec::new();
+    let mut r = 0;
+    while r < n {
+        let mut end = reach[r];
+        let mut k = r;
+        while k <= end {
+            end = end.max(reach[k]);
+            k += 1;
+        }
+        groups.push((r, end));
+        r = end + 1;
+    }
+    let mut buckets: Vec<Vec<Fragment>> = vec![Vec::new(); groups.len()];
+    for (f, (first, _)) in items.drain(..).zip(spans) {
+        let g = groups
+            .iter()
+            .position(|&(a, b)| (a..=b).contains(&first))
+            .unwrap_or(0);
+        buckets[g].push(f);
+    }
+    let mut previous = head;
+    let mut result = Vec::with_capacity(groups.len());
+    for (&(a, b), mut group) in groups.iter().zip(buckets) {
+        let top = rows[a].0;
+        let bottom = rows[b].1.max(super::pieces::bottom_of(&group));
+        for f in &mut group {
+            f.translate(0.0, -top);
+        }
+        result.push(Piece {
+            gap_before: (top - previous).max(0.0),
+            height: (bottom - top).max(0.0),
+            fragments: group,
+            break_before: None,
+        });
+        previous = previous.max(rows[b].1);
     }
     (result, previous)
 }
@@ -768,7 +854,7 @@ impl Engine<'_> {
         let width = h.border_box();
         let head = h.border.top + h.padding.top;
 
-        let (items, height) = {
+        let (items, height, rows) = {
             let mut tree = Tree::new(self);
             tree.build(id);
             let out = tree.run(
@@ -777,13 +863,17 @@ impl Engine<'_> {
                 Some(cb_width),
                 RunMode::PerformLayout,
             );
-            (tree.items(0, x, 0.0), out.size.height)
+            let rows = tree.grid_rows.take();
+            (tree.items(0, x, 0.0), out.size.height, rows)
         };
 
         // Forced breaks before and after items apply between the pieces (flex lines,
         // grid rows) they start and end; those of the first piece apply before the
         // container (CSS Flexbox 1, section 12).
-        let (mut pieces, bottom) = pieces(items, head);
+        let (mut pieces, bottom) = match rows {
+            Some(rows) if !rows.is_empty() => grid_pieces(items, &rows, head),
+            _ => pieces(items, head),
+        };
         let mut after = None;
         for piece in &mut pieces {
             piece.break_before = piece
