@@ -19,7 +19,9 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use super::page::rule_applies;
-use super::{Engine, Flow, Fragment, FragmentKind, LayoutOptions, PagedLayout, Rect, lpa};
+use super::{
+    Engine, Flow, Fragment, FragmentKind, LayoutOptions, PagedLayout, Rect, box_pages, lpa,
+};
 use crate::boxes::{BoxId, BoxKind, BoxTree, LayoutBox, Split, StringAssignment, counter_style};
 use crate::css::Declaration;
 use crate::style::properties::{
@@ -129,7 +131,7 @@ pub fn layout_margin_boxes(
                         None => continue,
                     }
                 }
-                None => match content_text(&style.content, index + 1, pages, &|n, p| {
+                None => match content_text(&style.content, page.number, pages, &|n, p| {
                     string_value(&strings, n, p, index).to_owned()
                 }) {
                     Some(text) => (text, None),
@@ -410,7 +412,9 @@ pub fn targets(
             .and_then(|n| doc.document.element(n))
             .and_then(|e| e.attr("id"))
         {
-            pages.entry(name.to_owned()).or_insert(page + 1);
+            pages
+                .entry(name.to_owned())
+                .or_insert(layout.pages[page].number);
         }
     }
     crate::boxes::Targets {
@@ -419,34 +423,11 @@ pub fn targets(
     }
 }
 
-/// The page of the first fragment of each box (running elements: where they occur).
-fn box_pages(layout: &PagedLayout) -> HashMap<BoxId, usize> {
-    fn walk(f: &Fragment, page: usize, out: &mut HashMap<BoxId, usize>) {
-        if f.repeated {
-            return;
-        }
-        out.entry(f.id).or_insert(page);
-        for c in &f.children {
-            walk(c, page, out);
-        }
-    }
-    let mut out = HashMap::new();
-    for (i, page) in layout.pages.iter().enumerate() {
-        for f in &page.fragments {
-            walk(f, i, &mut out);
-        }
-    }
-    for &(page, id) in &layout.running {
-        out.entry(id).or_insert(page);
-    }
-    out
-}
-
 /// The text of a margin box's `content`, or `None` when it generates no box;
 /// `string` gives the value of `string(name, policy)` on the page.
 fn content_text(
     content: &Content,
-    page: usize,
+    page: i32,
     pages: usize,
     string: &dyn Fn(&str, Option<&str>) -> String,
 ) -> Option<String> {
@@ -460,10 +441,9 @@ fn content_text(
             ContentItem::Counter(name, style) | ContentItem::Counters(name, _, style) => {
                 let value = match name.as_str() {
                     "page" => page,
-                    "pages" => pages,
+                    "pages" => i32::try_from(pages).unwrap_or(i32::MAX),
                     _ => 0,
                 };
-                let value = i32::try_from(value).unwrap_or(i32::MAX);
                 out += &counter_style::format(value, style.as_deref().unwrap_or("decimal"));
             }
             ContentItem::NamedString(name, policy) => {
@@ -477,7 +457,8 @@ fn content_text(
             | ContentItem::ContentOf(_)
             | ContentItem::TargetCounter(..)
             | ContentItem::TargetCounters(..)
-            | ContentItem::TargetText(..) => {}
+            | ContentItem::TargetText(..)
+            | ContentItem::Leader(_) => {}
         }
     }
     Some(out)

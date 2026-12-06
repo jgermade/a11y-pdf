@@ -286,3 +286,281 @@ fn target_counters_resolve_after_layout() {
     assert!(first.contains(" fig. ii \"Two figure\""), "{first}");
     assert!(out.accessibility.is_empty(), "{:?}", out.accessibility);
 }
+
+#[test]
+fn page_counter_follows_page_rules_and_element_resets() {
+    let css = "@page { @bottom-center { content: counter(page) ' of ' counter(pages) } }
+               @page :first { counter-increment: page 0 }
+               section { break-before: page }
+               .appendix { counter-reset: page 1 }";
+    let body = format!(
+        "<section><p>Cover</p></section><section>{}</section><section class=appendix>{}</section>",
+        paras("A", 15),
+        paras("B", 3)
+    );
+    let (tree, layout) = run(css, &body);
+    let numbers: Vec<i32> = layout.pages.iter().map(|p| p.number).collect();
+    // The cover is not counted (0), the chapter goes on 1, 2 and the appendix restarts at 1.
+    assert_eq!(numbers, [0, 1, 2, 1]);
+    let footers: Vec<String> = (0..layout.pages.len())
+        .map(|i| margin_text(&tree, &layout, i, "bottom-center").unwrap_or_default())
+        .collect();
+    // `counter(pages)` stays the number of pages.
+    assert_eq!(footers, ["0 of 4", "1 of 4", "2 of 4", "1 of 4"]);
+}
+
+#[test]
+fn page_counter_set_and_increment_in_page_rules() {
+    let (_, layout) = run(
+        "@page { counter-increment: page 2 } @page :first { counter-set: page 10 }",
+        &paras("P", 30),
+    );
+    let numbers: Vec<i32> = layout.pages.iter().map(|p| p.number).collect();
+    assert_eq!(numbers, [10, 12, 14]);
+}
+
+#[test]
+fn restarted_numbering_reaches_target_counters_and_page_labels() {
+    use a11y_pdf_render::pdf::{RenderOptions, render_html};
+    let html = format!(
+        "<!doctype html><html lang=en><title>T</title><style>
+           @page {{ size: 400px 300px; margin: 40px }}
+           @page :first {{ counter-increment: page 0 }}
+           body {{ font: 10px/20px sans-serif; margin: 0 }}
+           section {{ break-before: page }}
+           a::after {{ content: ' p.' target-counter(attr(href), page) }}
+         </style>
+         <h1>Contents</h1><p><a href='#two'>Two</a></p>
+         <section><h2>One</h2>{}</section><section id=two><h2>Two</h2></section>",
+        paras("P", 15)
+    );
+    let out = render_html(&html, &RenderOptions::default()).expect("render");
+    let doc = a11y_pdf_model::Document::load(out.pdf.clone()).expect("load");
+    let texts: Vec<String> = doc
+        .page_contents()
+        .iter()
+        .map(|p| p.marked.iter().map(|m| m.stats.text.clone()).collect())
+        .collect();
+    // The page that starts with the heading "Two": its 0-based index is its number, since
+    // the contents page is not counted.
+    let two = texts
+        .iter()
+        .rposition(|t| t.starts_with("Two"))
+        .expect("page of Two");
+    assert!(two >= 2, "{texts:?}");
+    assert!(texts[0].contains(&format!(" p.{two}")), "{}", texts[0]);
+    assert!(
+        out.pdf
+            .windows(b"/PageLabels".len())
+            .any(|w| w == b"/PageLabels"),
+        "page labels are written when the numbering is not the page index"
+    );
+    assert!(out.accessibility.is_empty(), "{:?}", out.accessibility);
+
+    let plain = render_html(
+        "<!doctype html><html lang=en><title>T</title><p>x</p>",
+        &RenderOptions::default(),
+    )
+    .expect("render");
+    assert!(
+        !plain
+            .pdf
+            .windows(b"/PageLabels".len())
+            .any(|w| w == b"/PageLabels")
+    );
+}
+
+#[test]
+fn leaders_fill_the_line_and_push_what_follows_to_its_end() {
+    use a11y_pdf_render::text::LineItem;
+    let (tree, layout) = run(
+        "a::after { content: leader(dotted) '7' } b::after { content: leader('-') 'x' }",
+        "<p><a>Intro</a></p><p><a>Chapter</a></p><p><b>Solid</b></p>",
+    );
+    let mut ends = Vec::new();
+    let mut leader_starts = Vec::new();
+    fn lines<'a>(f: &'a Fragment, out: &mut Vec<&'a Fragment>) {
+        if matches!(f.kind, FragmentKind::Line { .. }) {
+            out.push(f);
+        }
+        for c in &f.children {
+            lines(c, out);
+        }
+    }
+    let mut found = Vec::new();
+    for f in &layout.pages[0].fragments {
+        lines(f, &mut found);
+    }
+    assert_eq!(found.len(), 3);
+    for f in &found {
+        let FragmentKind::Line { line, text } = &f.kind else {
+            unreachable!()
+        };
+        // The leader is not in the line's text.
+        assert!(!text.contains('.') && !text.contains('-'), "{text}");
+        let mut runs = line.items.iter().filter_map(|i| match i {
+            LineItem::Glyphs(r) => Some(r),
+            LineItem::Atomic { .. } => None,
+        });
+        let runs: Vec<_> = runs.by_ref().collect();
+        let leader = runs
+            .iter()
+            .find(|r| {
+                matches!(
+                    tree.get(r.id).kind,
+                    a11y_pdf_render::boxes::BoxKind::Leader(_)
+                )
+            })
+            .expect("a leader run");
+        assert!(leader.glyphs.len() > 10, "the pattern repeats");
+        leader_starts.push(leader.glyphs[0].x);
+        let end = runs
+            .iter()
+            .flat_map(|r| r.glyphs.iter())
+            .map(|g| g.x + g.advance)
+            .fold(0.0, f32::max);
+        ends.push(end);
+    }
+    // What follows each leader ends at the right edge of the 320px content box.
+    for end in ends {
+        assert!((end - 320.0).abs() < 0.5, "{end}");
+    }
+    // Dotted leaders of different lines are on one grid: they start a whole number of
+    // patterns apart.
+    let dot = found
+        .iter()
+        .find_map(|f| match &f.kind {
+            FragmentKind::Line { line, .. } => line.items.iter().find_map(|i| match i {
+                LineItem::Glyphs(r)
+                    if matches!(
+                        tree.get(r.id).kind,
+                        a11y_pdf_render::boxes::BoxKind::Leader(_)
+                    ) =>
+                {
+                    Some(r.glyphs.iter().take(2).map(|g| g.advance).sum::<f32>())
+                }
+                _ => None,
+            }),
+            _ => None,
+        })
+        .expect("dotted pattern width");
+    let apart = (leader_starts[1] - leader_starts[0]) / dot;
+    assert!((apart - apart.round()).abs() < 0.01, "{apart}");
+}
+
+#[test]
+fn leaders_are_artifacts() {
+    use a11y_pdf_render::pdf::{RenderOptions, render_html};
+    let out = render_html(
+        "<!doctype html><html lang=en><title>T</title><style>
+           a::after { content: leader(dotted) '2' }</style><p><a href='#x'>Intro</a></p>
+         <p id=x>x</p>",
+        &RenderOptions::default(),
+    )
+    .expect("render");
+    let doc = a11y_pdf_model::Document::load(out.pdf.clone()).expect("load");
+    let tagged: String = doc.page_contents()[0]
+        .marked
+        .iter()
+        .map(|m| m.stats.text.clone())
+        .collect();
+    assert!(tagged.contains("Intro") && tagged.contains('2'), "{tagged}");
+    assert!(
+        !tagged.contains(". ."),
+        "the dots are not tagged text: {tagged}"
+    );
+    let report = a11y_pdf_check::check(&doc);
+    assert!(report.passed(), "{}", report.to_text());
+    assert!(out.accessibility.is_empty(), "{:?}", out.accessibility);
+}
+
+#[test]
+fn content_moves_to_the_left_margin_of_each_page() {
+    // Mirrored margins: left pages (the even ones, 0-based odd) have a wider inner margin.
+    let (_, layout) = run(
+        "@page :left { margin-left: 80px; margin-right: 0 }",
+        &paras("P", 30),
+    );
+    assert!(layout.pages.len() >= 3);
+    fn first_line_x(f: &Fragment) -> Option<f32> {
+        match &f.kind {
+            FragmentKind::Line { .. } => Some(f.rect.x),
+            _ => f.children.iter().find_map(first_line_x),
+        }
+    }
+    let xs: Vec<f32> = layout
+        .pages
+        .iter()
+        .map(|p| p.fragments.iter().find_map(first_line_x).expect("a line"))
+        .collect();
+    assert_eq!(&xs[..3], &[40.0, 80.0, 40.0]);
+}
+
+/// The lines of a page with their top, in the flow (not in margin boxes).
+fn lines_at(tree: &BoxTree, layout: &PagedLayout, page: usize) -> Vec<(String, f32)> {
+    fn walk(f: &Fragment, out: &mut Vec<(String, f32)>) {
+        if let FragmentKind::Line { text, .. } = &f.kind {
+            out.push((text.clone(), f.rect.y));
+        }
+        for c in &f.children {
+            walk(c, out);
+        }
+    }
+    let mut out = Vec::new();
+    for f in &layout.pages[page].fragments {
+        if tree.margin_box(f.id).is_none() {
+            walk(f, &mut out);
+        }
+    }
+    out
+}
+
+const NOTE: &str = ".fn { float: footnote; line-height: 20px }";
+
+#[test]
+fn footnotes_go_to_the_bottom_of_the_page_of_their_call() {
+    let (tree, layout) = run(
+        NOTE,
+        "<p>One<span class=fn>First note</span> two</p><p>Three<span class=fn>Second note</span></p>",
+    );
+    assert_eq!(layout.pages.len(), 1);
+    let lines = lines_at(&tree, &layout, 0);
+    let texts: Vec<&str> = lines.iter().map(|(t, _)| t.as_str()).collect();
+    // The calls stay in the text, numbered across paragraphs; the notes start with their
+    // marker.
+    assert_eq!(
+        texts,
+        ["One1 two", "Three2", "1. First note", "2. Second note"]
+    );
+    // The notes end at the bottom of the page area (300 - 40), one below the other.
+    assert_eq!(lines[2].1, 220.0);
+    assert_eq!(lines[3].1, 240.0);
+}
+
+#[test]
+fn a_line_moves_to_the_next_page_when_its_footnote_does_not_fit() {
+    // 11 lines fit on a page; the 10th line calls a note of 2 lines (40px): it and its
+    // note go to the next page, and the page before keeps 9 lines.
+    let mut body = paras("P", 9);
+    body.push_str("<p>Call<span class=fn>Long note<br>second line</span></p><p>After</p>");
+    let (tree, layout) = run(NOTE, &body);
+    assert_eq!(layout.pages.len(), 2);
+    assert_eq!(flow_lines(&tree, &layout, 0).len(), 9);
+    let second: Vec<String> = flow_lines(&tree, &layout, 1);
+    assert_eq!(second, ["Call1", "After", "1. Long note", "second line"]);
+    // Content of the page stops above the notes.
+    let lines = lines_at(&tree, &layout, 1);
+    assert_eq!(lines[2].1, 260.0 - 40.0);
+}
+
+#[test]
+fn footnote_counter_and_pseudo_elements_can_be_styled() {
+    let (tree, layout) = run(
+        ".fn { float: footnote } .fn::footnote-call { content: '[' counter(footnote, lower-alpha) ']' }
+         .fn::footnote-marker { content: counter(footnote, lower-alpha) ') ' }
+         .again { counter-reset: footnote 9 }",
+        "<p>A<span class=fn>x</span></p><p class=again>B<span class=fn>y</span></p>",
+    );
+    let texts = flow_lines(&tree, &layout, 0);
+    assert_eq!(texts, ["A[a]", "B[j]", "a) x", "j) y"]);
+}

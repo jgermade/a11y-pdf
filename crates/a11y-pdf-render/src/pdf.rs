@@ -8,6 +8,7 @@
 //! extracted and searched.
 
 use std::collections::HashMap;
+use std::num::NonZeroU32;
 use std::sync::Arc;
 
 use a11y_pdf_fonts::Generic;
@@ -18,7 +19,7 @@ use krilla::geom::{PathBuilder, Point, Rect as KRect, Size, Transform};
 use krilla::image::Image;
 use krilla::metadata::Metadata;
 use krilla::num::NormalizedF32;
-use krilla::page::PageSettings;
+use krilla::page::{NumberingStyle, PageLabel, PageSettings};
 use krilla::paint::{Fill, FillRule, Stroke, StrokeDash};
 use krilla::surface::Surface;
 use krilla::tagging::ArtifactType;
@@ -161,11 +162,26 @@ fn write(
         collapsed: false,
     };
     let canvas = canvas_background(doc, tree);
+    // Page labels when the numbering is not the page index (a `page` counter reset): PDF
+    // viewers then show the numbers the document prints.
+    let labels = layout
+        .pages
+        .iter()
+        .enumerate()
+        .any(|(i, p)| i64::from(p.number) != i as i64 + 1);
     for (index, page) in layout.pages.iter().enumerate() {
         let g = &page.geometry;
         // Sizes are checked by the caller of `start_page_with`; fall back to A4.
-        let settings = PageSettings::from_wh(g.width * PT_PER_PX, g.height * PT_PER_PX)
+        let mut settings = PageSettings::from_wh(g.width * PT_PER_PX, g.height * PT_PER_PX)
             .unwrap_or_else(|| PageSettings::from_wh(595.0, 842.0).unwrap());
+        if labels {
+            // Numbers below 1 have no decimal label: the page gets an empty one.
+            let label = match u32::try_from(page.number).ok().and_then(NonZeroU32::new) {
+                Some(n) => PageLabel::new(Some(NumberingStyle::Arabic), None, Some(n)),
+                None => PageLabel::new(None, None, None),
+            };
+            settings = settings.with_page_label(label);
+        }
         painter.tagger.set_page(index);
         let mut pdf_page = document.start_page_with(settings);
         let mut surface = pdf_page.surface();
@@ -674,6 +690,14 @@ impl Painter<'_, '_> {
             (right - left).max(0.01),
             line.rect.height.max(0.01),
         );
+        // A leader's dots are decoration: an artifact, not text read aloud.
+        let leader = matches!(self.tree.get(run.id).kind, BoxKind::Leader(_));
+        let area = if leader {
+            self.start_artifact(surface);
+            None
+        } else {
+            area
+        };
         if let Some(area) = area {
             self.mark(surface, run.id, area);
         }
@@ -693,7 +717,7 @@ impl Painter<'_, '_> {
             surface.pop();
         }
         surface.set_stroke(None);
-        if area.is_some() {
+        if area.is_some() || leader {
             surface.end_tagged();
         }
 

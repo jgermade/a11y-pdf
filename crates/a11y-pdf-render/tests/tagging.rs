@@ -649,3 +649,13 @@ fn inline_svg_without_a_name_is_reported() {
         out.accessibility
     );
 }
+
+#[test]
+fn footnotes_are_notes() {
+    let out = render(
+        "<style>.fn { float: footnote }</style>
+         <p>Text<span class=fn>A note.</span> more.</p>",
+    );
+    assert_pdf_ua(&out);
+    assert_eq!(dump(&out), "Document Lang=\"en\"\n  P #3\n    Note #2\n");
+}

@@ -110,11 +110,21 @@ pub enum PseudoElement {
     After,
     /// `::marker`.
     Marker,
+    /// `::footnote-call` (CSS GCPM 3): left in the text where a footnote was.
+    FootnoteCall,
+    /// `::footnote-marker` (CSS GCPM 3): the number at the start of a footnote.
+    FootnoteMarker,
 }
 
 impl PseudoElement {
     /// Every pseudo-element, in the order styles are stored.
-    pub const ALL: [PseudoElement; 3] = [Self::Before, Self::After, Self::Marker];
+    pub const ALL: [PseudoElement; 5] = [
+        Self::Before,
+        Self::After,
+        Self::Marker,
+        Self::FootnoteCall,
+        Self::FootnoteMarker,
+    ];
 }
 
 impl ToCss for PseudoElement {
@@ -123,6 +133,8 @@ impl ToCss for PseudoElement {
             PseudoElement::Before => "::before",
             PseudoElement::After => "::after",
             PseudoElement::Marker => "::marker",
+            PseudoElement::FootnoteCall => "::footnote-call",
+            PseudoElement::FootnoteMarker => "::footnote-marker",
         })
     }
 }
@@ -200,6 +212,8 @@ impl<'i> selectors::Parser<'i> for SelectorParser {
             "before" => Some(PseudoElement::Before),
             "after" => Some(PseudoElement::After),
             "marker" => Some(PseudoElement::Marker),
+            "footnote-call" => Some(PseudoElement::FootnoteCall),
+            "footnote-marker" => Some(PseudoElement::FootnoteMarker),
             _ => None,
         })
         .ok_or_else(|| unsupported(name))
