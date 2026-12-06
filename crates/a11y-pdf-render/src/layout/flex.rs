@@ -794,6 +794,7 @@ impl Engine<'_> {
             consumed: 0.0,
             continues_before: false,
             children: Vec::new(),
+            resize: None,
         });
         flow.resolve_margin();
         flow.y += head;

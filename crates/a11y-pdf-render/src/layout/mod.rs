@@ -348,6 +348,23 @@ struct Open {
     consumed: f32,
     continues_before: bool,
     children: Vec<Fragment>,
+    /// How the box's width follows the page area, for a block box whose width is
+    /// resolved again on a page with another width; `None` keeps its width.
+    resize: Option<Resize>,
+}
+
+/// A footnote of a line: the text offset of its call, its fragments and its height.
+type LineNote = (usize, (Vec<Fragment>, f32));
+
+/// The containing block a block box was resolved against, and its content box (x
+/// relative to the first page's page area).
+#[derive(Debug, Clone, Copy)]
+struct Resize {
+    cb_x: f32,
+    cb_width: f32,
+    shrink: bool,
+    content_x: f32,
+    content_width: f32,
 }
 
 /// The fragmentainer state: pages being filled.
@@ -385,9 +402,24 @@ struct Flow {
     footnote_width: f32,
     /// The root element's style, which the page context inherits.
     root_style: Option<ComputedStyle>,
+    /// The page area width the open boxes are resolved against.
+    resolved_width: f32,
 }
 
 impl Flow {
+    /// The page area width of the page after the current one.
+    fn next_page_width(&self, page_rules: &[PageRule]) -> f32 {
+        page_context(
+            page_rules,
+            self.pages.len() + 1,
+            false,
+            self.next_name.as_deref(),
+            self.root_style.as_ref(),
+        )
+        .0
+        .content_width()
+    }
+
     /// The geometry of page `index` with the current page name.
     fn page_geometry(&self, page_rules: &[PageRule], index: usize, blank: bool) -> PageGeometry {
         page_context(
@@ -426,6 +458,7 @@ impl Flow {
             footnote_x: geometry.area_left(),
             footnote_width: geometry.content_width(),
             root_style: None,
+            resolved_width: geometry.content_width(),
         }
     }
 
@@ -1225,8 +1258,8 @@ impl Engine<'_> {
         &mut self,
         flow: &mut Flow,
         id: BoxId,
-        cb_x: f32,
-        cb_width: f32,
+        mut cb_x: f32,
+        mut cb_width: f32,
         bfc_root: bool,
         next: Option<BoxId>,
     ) {
@@ -1245,9 +1278,6 @@ impl Engine<'_> {
         let s = b.style.clone();
         // Atomic inlines, floats and positioned boxes shrink to fit.
         let shrink = b.is_inline_level() || b.is_out_of_flow();
-        let h = self.horizontal(id, cb_width, shrink);
-        let x = cb_x + h.margin_left;
-        let border_box_width = h.border_box();
 
         // Breaks before the box.
         if matches!(
@@ -1261,6 +1291,31 @@ impl Engine<'_> {
             flow.pending_break = Some(s.break_before);
         }
         flow.apply_pending_break(self.page_rules);
+        // With no room left on a page followed by one of another width, the box starts
+        // on that page, at its width.
+        if flow.fragmentable
+            && flow.placed
+            && flow.y + flow.margin.collapsed() >= flow.limit
+            && flow.next_page_width(self.page_rules) != flow.geometry.content_width()
+        {
+            flow.page_break(self.page_rules);
+        }
+        let resolved = flow.resolved_width;
+        self.refresh_widths(flow);
+        if flow.resolved_width != resolved {
+            // The containing block on this page: the parent's content box, or the page area.
+            match flow.stack.last() {
+                Some(open) => {
+                    if let Some(r) = open.resize {
+                        (cb_x, cb_width) = (r.content_x, r.content_width);
+                    }
+                }
+                None => cb_width = flow.geometry.content_width(),
+            }
+        }
+        let h = self.horizontal(id, cb_width, shrink);
+        let x = cb_x + h.margin_left;
+        let border_box_width = h.border_box();
         flow.margin.add(lpa(&s.margin_top, cb_width).unwrap_or(0.0));
         self.clear_floats(flow, &s);
 
@@ -1307,6 +1362,7 @@ impl Engine<'_> {
         }
 
         let top_edge = h.border.top + h.padding.top;
+        let content_x = x + h.border.left + h.padding.left;
         flow.stack.push(Open {
             id,
             x,
@@ -1315,7 +1371,15 @@ impl Engine<'_> {
             consumed: 0.0,
             continues_before: false,
             children: Vec::new(),
+            resize: (!self.forced_width.contains_key(&id)).then_some(Resize {
+                cb_x,
+                cb_width,
+                shrink,
+                content_x,
+                content_width: h.content,
+            }),
         });
+        let depth = flow.stack.len() - 1;
         let outer_bfc = bfc_root.then(|| flow.enter_bfc());
         if bfc_root || top_edge > 0.0 {
             if flow.fragmentable
@@ -1328,16 +1392,20 @@ impl Engine<'_> {
             flow.y += top_edge;
         }
 
-        let content_x = x + h.border.left + h.padding.left;
         if self.has_inline_content(id) {
             self.layout_lines(flow, id, content_x, h.content);
         } else {
             let children: Vec<BoxId> = b.children.clone();
             for (i, &c) in children.iter().enumerate() {
+                // On a page with another width, the box takes the width it has there.
+                self.refresh_widths(flow);
+                let (content_x, content_width) = flow.stack[depth]
+                    .resize
+                    .map_or((content_x, h.content), |r| (r.content_x, r.content_width));
                 let child = self.tree.get(c);
                 let next = children.get(i + 1).copied();
                 if child.is_out_of_flow() {
-                    self.layout_out_of_flow(flow, c, content_x, h.content);
+                    self.layout_out_of_flow(flow, c, content_x, content_width);
                     continue;
                 }
                 let root = matches!(
@@ -1346,9 +1414,9 @@ impl Engine<'_> {
                 ) || child.style.display == Display::FlowRoot;
                 // Block formatting context roots do not overlap floats.
                 let (cx, cw) = if root {
-                    flow.beside_floats(content_x, h.content, child.style.clear)
+                    flow.beside_floats(content_x, content_width, child.style.clear)
                 } else {
-                    (content_x, h.content)
+                    (content_x, content_width)
                 };
                 self.layout_block(flow, c, cx, cw, root, next);
             }
@@ -1441,6 +1509,45 @@ impl Engine<'_> {
         self.after_break(flow, &s);
     }
 
+    /// Resolves the widths of the open block boxes again when the page area has another
+    /// width than the one they were resolved against (pages of different sizes): from
+    /// the root down, each box takes the change of its parent's content box. Content
+    /// already laid out keeps its width; x stays relative to the first page's area (the
+    /// pages are moved to their own left edge afterwards).
+    fn refresh_widths(&mut self, flow: &mut Flow) {
+        let area = flow.geometry.content_width();
+        if !flow.fragmentable || area == flow.resolved_width {
+            return;
+        }
+        let (mut dx, mut dw) = (0.0, area - flow.resolved_width);
+        for i in 0..flow.stack.len() {
+            let Some(r) = flow.stack[i].resize else {
+                (dx, dw) = (0.0, 0.0);
+                continue;
+            };
+            if dx == 0.0 && dw == 0.0 {
+                continue;
+            }
+            let id = flow.stack[i].id;
+            let (cb_x, cb_width) = (r.cb_x + dx, (r.cb_width + dw).max(0.0));
+            let h = self.horizontal(id, cb_width, r.shrink);
+            let x = cb_x + h.margin_left;
+            let content_x = x + h.border.left + h.padding.left;
+            (dx, dw) = (content_x - r.content_x, h.content - r.content_width);
+            let open = &mut flow.stack[i];
+            open.x = x;
+            open.width = h.border_box();
+            open.resize = Some(Resize {
+                cb_x,
+                cb_width,
+                shrink: r.shrink,
+                content_x,
+                content_width: h.content,
+            });
+        }
+        flow.resolved_width = area;
+    }
+
     /// Moves the flow below the floats an in-flow box clears (CSS 2.1 section 9.5.2):
     /// its border edge goes below them when its hypothetical position is above.
     fn clear_floats(&self, flow: &mut Flow, s: &ComputedStyle) {
@@ -1498,10 +1605,15 @@ impl Engine<'_> {
             }
         }
         let mut atomics = self.measure_atomics(id, width);
-        // Lines beside floats get the band left by them, in paragraph coordinates.
+        let sizes: HashMap<BoxId, AtomicSize> =
+            atomics.iter().map(|(&a, (size, _))| (a, *size)).collect();
+        // Lines beside floats get the band left by them, in paragraph coordinates. The
+        // bands are kept, to lay the paragraph out again with the same first lines.
         let origin = flow.y + flow.margin.collapsed();
-        let paragraph = {
+        let mut bands: Vec<(f32, LineBand)> = Vec::new();
+        let mut paragraph = {
             let flow_ref = &*flow;
+            let bands = &mut bands;
             let mut space = |top: f32, height: f32| {
                 let (left, right, next) = flow_ref.band(origin + top, height, x, x + width);
                 let band = LineBand {
@@ -1511,10 +1623,12 @@ impl Engine<'_> {
                     next: next.map(|n| n - origin),
                 };
                 // No room at all: go below the floats.
-                match band.next {
+                let band = match band.next {
                     Some(next) if band.width < 1.0 => LineBand { top: next, ..band },
                     _ => band,
-                }
+                };
+                bands.push((top, band));
+                band
             };
             let floats = flow.floats_below(origin);
             layout_paragraph_in(
@@ -1551,7 +1665,7 @@ impl Engine<'_> {
             .copied()
             .filter(|&(_, c)| self.tree.get(c).style.float == Float::Footnote)
             .collect();
-        let mut line_notes: Vec<Vec<(Vec<Fragment>, f32)>> = (0..n).map(|_| Vec::new()).collect();
+        let mut line_notes: Vec<Vec<LineNote>> = (0..n).map(|_| Vec::new()).collect();
         let mut in_place = Vec::new();
         for (at, c) in footnotes {
             if !flow.fragmentable || n == 0 {
@@ -1563,21 +1677,35 @@ impl Engine<'_> {
                 .position(|l| at < l.text_range.end)
                 .unwrap_or(n - 1);
             let note = self.layout_footnote(c, flow.footnote_width);
-            line_notes[line].push(note);
+            line_notes[line].push((at, note));
         }
-        let note_heights: Vec<f32> = line_notes
-            .iter()
-            .map(|notes| notes.iter().map(|(_, h)| h).sum())
-            .collect();
+        let heights_of = |line_notes: &[Vec<LineNote>]| -> Vec<f32> {
+            line_notes
+                .iter()
+                .map(|notes| notes.iter().map(|(_, (_, h))| h).sum())
+                .collect()
+        };
+        let mut note_heights = heights_of(&line_notes);
         // The block advance of each line: the gap above it (lines moved below floats)
         // and its height.
-        let mut gaps = Vec::with_capacity(n);
-        let mut bottom = 0.0;
-        for l in &lines {
-            gaps.push((l.top - bottom).max(0.0));
-            bottom = l.top + l.height;
-        }
+        let gaps_of = |lines: &[Line]| -> Vec<f32> {
+            let mut bottom = 0.0;
+            lines
+                .iter()
+                .map(|l| {
+                    let gap = (l.top - bottom).max(0.0);
+                    bottom = l.top + l.height;
+                    gap
+                })
+                .collect()
+        };
+        let mut gaps = gaps_of(&lines);
+        let mut n = n;
         let mut lines = lines.into_iter().peekable();
+        // The left edge (from `x`) and width of the lines on each page from where it
+        // starts in the paragraph, when pages differ in width.
+        let mut segments: Vec<(f32, f32, f32)> = Vec::new();
+        let mut current = (0.0, width);
         let mut i = 0;
         let mut first = true;
         // Whether the next line starts a page (its gap is dropped).
@@ -1586,6 +1714,52 @@ impl Engine<'_> {
             flow.apply_pending_break(self.page_rules);
             if !flow.fragmentable {
                 flow.resolve_margin();
+            }
+            // On a page of another width, the lines still to place are laid out again at
+            // its width.
+            if fresh {
+                self.refresh_widths(flow);
+                let band = flow
+                    .stack
+                    .last()
+                    .filter(|o| o.id == id)
+                    .and_then(|o| o.resize)
+                    .map(|r| (r.content_x - x, r.content_width));
+                if let Some(band) = band
+                    && band != current
+                    && let Some(next) = lines.peek()
+                {
+                    let from = next.top;
+                    let start = next.text_range.start;
+                    segments.push((from, band.0, band.1));
+                    let again = self.paragraph_in_segments(id, width, &sizes, &bands, &segments);
+                    if again
+                        .lines
+                        .get(i)
+                        .is_some_and(|l| l.text_range.start == start)
+                    {
+                        current = band;
+                        let mut all = again.lines;
+                        gaps = gaps_of(&all);
+                        let rest = all.split_off(i);
+                        n = i + rest.len();
+                        // Footnotes not placed yet go with their new lines.
+                        let pending: Vec<_> = line_notes.drain(i..).flatten().collect();
+                        line_notes.resize_with(n, Vec::new);
+                        for (at, note) in pending {
+                            let k = rest
+                                .iter()
+                                .position(|l| at < l.text_range.end)
+                                .unwrap_or(rest.len().saturating_sub(1));
+                            line_notes[i + k].push((at, note));
+                        }
+                        note_heights = heights_of(&line_notes);
+                        lines = rest.into_iter().peekable();
+                        paragraph.text = again.text;
+                    } else {
+                        segments.pop();
+                    }
+                }
             }
             let heights: Vec<f32> = lines
                 .clone()
@@ -1631,7 +1805,7 @@ impl Engine<'_> {
                 if !(k == 0 && fresh) {
                     flow.y += gaps[i + k];
                 }
-                for (fragments, h) in std::mem::take(&mut line_notes[i + k]) {
+                for (_, (fragments, h)) in std::mem::take(&mut line_notes[i + k]) {
                     flow.add_footnote(fragments, h);
                 }
                 let y = flow.y;
@@ -1666,7 +1840,7 @@ impl Engine<'_> {
                 let rect = Rect {
                     x,
                     y,
-                    width,
+                    width: (current.0 + current.1).max(0.0),
                     height: line.height,
                 };
                 if first && let Some(m) = &marker {
@@ -1720,6 +1894,50 @@ impl Engine<'_> {
             flow.y += h;
             flow.placed = true;
         }
+    }
+
+    /// The inline content of `id` laid out again with lines in `segments`: from each
+    /// segment's top (in paragraph coordinates), lines get its left edge and width.
+    /// Above the first segment, lines get the `bands` of the first layout (beside
+    /// floats), or the full `width`, so they break as before.
+    fn paragraph_in_segments(
+        &mut self,
+        id: BoxId,
+        width: f32,
+        sizes: &HashMap<BoxId, AtomicSize>,
+        bands: &[(f32, LineBand)],
+        segments: &[(f32, f32, f32)],
+    ) -> crate::text::Paragraph {
+        let widest = segments.iter().map(|s| s.2).fold(width, f32::max);
+        let mut space = |top: f32, _height: f32| {
+            if let Some(&(_, x, w)) = segments.iter().rev().find(|s| top >= s.0 - 0.01) {
+                return LineBand {
+                    x,
+                    width: w,
+                    top,
+                    next: None,
+                };
+            }
+            bands
+                .iter()
+                .find(|(asked, _)| (asked - top).abs() < 0.01)
+                .map(|&(_, band)| band)
+                .unwrap_or(LineBand {
+                    x: 0.0,
+                    width,
+                    top,
+                    next: None,
+                })
+        };
+        layout_paragraph_in(
+            self.text,
+            &self.doc.document,
+            self.tree,
+            id,
+            widest,
+            &mut |a| sizes.get(&a).copied().unwrap_or_default(),
+            Some(&mut space),
+        )
     }
 
     /// The outside list marker of a block container, laid out as one line. Its

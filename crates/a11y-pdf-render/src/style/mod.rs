@@ -155,7 +155,9 @@ pub fn style_document(document: Document, options: &StyleOptions) -> StyledDocum
             .document_element()
             .and_then(|r| styles[r.0].clone())
     {
-        let (first, _) = crate::layout::page_context(&page_rules, 0, false, None, Some(&root));
+        let name = start_page_name(&document, &styles);
+        let (first, _) =
+            crate::layout::page_context(&page_rules, 0, false, name.as_deref(), Some(&root));
         let area = MediaContext {
             width: first.content_width(),
             height: first.content_height(),
@@ -188,6 +190,27 @@ pub fn style_document(document: Document, options: &StyleOptions) -> StyledDocum
         page_rules,
         font_faces,
         diagnostics,
+    }
+}
+
+/// The page name of the first page (CSS Paged Media 3, section 4.4): the `page` of the
+/// root or, while it is `auto`, of the first in-flow child at each level.
+fn start_page_name(document: &Document, styles: &[Option<Arc<ComputedStyle>>]) -> Option<String> {
+    use properties::{Display, Float, Position};
+    let mut id = document.document_element()?;
+    loop {
+        let style = styles[id.0].as_ref()?;
+        if let Some(name) = &style.page {
+            return Some(name.clone());
+        }
+        id = document.children(id).find(|&c| {
+            document.element(c).is_some()
+                && styles[c.0].as_ref().is_some_and(|s| {
+                    s.display != Display::None
+                        && s.float == Float::None
+                        && !matches!(s.position, Position::Absolute | Position::Fixed)
+                })
+        })?;
     }
 }
 

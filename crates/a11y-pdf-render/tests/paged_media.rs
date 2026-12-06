@@ -564,3 +564,43 @@ fn footnote_counter_and_pseudo_elements_can_be_styled() {
     let texts = flow_lines(&tree, &layout, 0);
     assert_eq!(texts, ["A[a]", "B[j]", "a) x", "j) y"]);
 }
+
+#[test]
+fn content_takes_the_width_of_each_page() {
+    // The first page has 120px of content width, the others 320px.
+    let words = "word ".repeat(150);
+    let (tree, layout) = run(
+        "@page :first { size: 200px 300px }",
+        &format!("<p id=p>{words}</p><div id=d style='width:50%; height:10px'></div>"),
+    );
+    assert!(layout.pages.len() >= 2);
+    let widest = |page: usize| {
+        fn walk(f: &Fragment, out: &mut f32) {
+            if let FragmentKind::Line { line, .. } = &f.kind {
+                *out = out.max(line.width);
+            }
+            f.children.iter().for_each(|c| walk(c, out));
+        }
+        let mut w = 0.0f32;
+        layout.pages[page]
+            .fragments
+            .iter()
+            .for_each(|f| walk(f, &mut w));
+        w
+    };
+    assert!(widest(0) <= 120.5, "{}", widest(0));
+    assert!(widest(1) > 200.0, "{}", widest(1));
+    // No word is lost or repeated at the break.
+    let total: usize = (0..layout.pages.len())
+        .flat_map(|p| flow_lines(&tree, &layout, p))
+        .map(|l| l.split_whitespace().count())
+        .sum();
+    assert_eq!(total, 150);
+    // Boxes take the width of the page they are on: the paragraph continued on the
+    // second page, and the div (50%) after it.
+    let body = |page: usize| &layout.pages[page].fragments[0].children[0];
+    assert_eq!(body(0).rect.width, 120.0);
+    assert_eq!(body(1).children[0].rect.width, 320.0);
+    let last = body(layout.pages.len() - 1);
+    assert_eq!(last.children.last().unwrap().rect.width, 160.0);
+}
