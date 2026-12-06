@@ -1,0 +1,5 @@
+# Known differences between PAC 2026 and the checker on the renderer corpus
+# (tools/pac-runner/corpus/renderer, rendered by a11y-pdf). Same columns and kinds as
+# deviations-html.tsv. The goal for this corpus is no PDF/UA failure in either tool, so an
+# entry here is only for a PAC finding that is not a defect of the PDF (pac-stricter or
+# interpretation), with the reason.

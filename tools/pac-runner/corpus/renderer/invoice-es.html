@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<title>Factura 2026-0042</title>
+<style>
+@page { size: A4; margin: 20mm }
+body { font: 11pt/1.45 serif }
+h1, h2, h3 { font-family: sans-serif; line-height: 1.2 }
+table { border-collapse: collapse; width: 100% }
+th, td { border-bottom: 1px solid #999; padding: 2px 4px; text-align: left }
+td:nth-child(n+2) { text-align: right }
+@page { @bottom-center { content: "Página " counter(page) " de " counter(pages) } }
+</style>
+</head>
+<body>
+<header><img src="assets/logo.svg" alt="ACME" width="120" height="40">
+<h1>Factura 2026-0042</h1>
+<p>Fecha: 6 de diciembre de 2026</p></header>
+<h2>Cliente</h2>
+<address>Ejemplo S.L.<br>Calle Mayor 1<br>28013 Madrid</address>
+<h2>Conceptos</h2>
+<table>
+<thead><tr><th scope="col">Concepto</th><th scope="col">Cantidad</th><th scope="col">Precio</th><th scope="col">Importe</th></tr></thead>
+<tbody><tr><td>Diseño de la plantilla</td><td>1</td><td>450.00 €</td><td>450.00 €</td></tr>
+<tr><td>Maquetación accesible</td><td>3</td><td>320.00 €</td><td>960.00 €</td></tr>
+<tr><td>Revisión con lector de pantalla</td><td>2</td><td>180.00 €</td><td>360.00 €</td></tr></tbody>
+<tfoot><tr><th scope="row" colspan="3">Total</th><td>1770.00 €</td></tr></tfoot>
+</table>
+<p>Pago por transferencia en un plazo de 30 días.</p>
+</body>
+</html>
