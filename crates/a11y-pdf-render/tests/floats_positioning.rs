@@ -246,7 +246,7 @@ fn block_formatting_contexts_contain_and_avoid_floats() {
 #[test]
 fn a_float_that_does_not_fit_moves_to_the_next_page() {
     let (s, tree, layout) = run("<div style='height: 200px'></div>
-         <div class=f style='float: left; width: 50px; height: 100px'></div>
+         <div class=f style='float: left; width: 50px; height: 100px; break-inside: avoid'></div>
          <p class=after>after</p>");
     let f = find(&layout, &s, &tree, "f");
     assert_eq!(f.len(), 1);

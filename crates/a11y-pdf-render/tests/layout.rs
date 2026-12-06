@@ -296,3 +296,54 @@ fn cloned_boxes_repeat_their_edges_on_every_page() {
         .collect();
     assert_eq!(firsts, [65.0, 65.0, 65.0]);
 }
+
+#[test]
+fn avoided_breaks_between_siblings_look_ahead() {
+    // The second box fits after the spacer, but the third does not and must stay with
+    // it: both move to the next page.
+    let html = format!(
+        "{PAGE}<p style='margin:0; height: 150px'></p><div style='height: 30px'></div>\
+         <div style='break-before: avoid; break-inside: avoid; height: 40px'></div>"
+    );
+    let (s, tree, layout) = run(&html);
+    let divs = find(&layout, &s, &tree, "div");
+    let pages: Vec<usize> = divs.iter().map(|(p, _)| *p).collect();
+    assert_eq!(pages, [1, 1], "{}", layout.dump(&s, &tree));
+}
+
+#[test]
+fn trailing_margins_are_truncated_at_the_break() {
+    let html = format!(
+        "{PAGE}<section style='border: 1px solid'><p style='margin: 0 0 100px; height: 150px'></p>\
+         <p style='margin:0; height: 20px'></p></section>"
+    );
+    let (s, tree, layout) = run(&html);
+    let ps = find(&layout, &s, &tree, "p");
+    assert_eq!(ps[1].0, 1, "{}", layout.dump(&s, &tree));
+    let sections = find(&layout, &s, &tree, "section");
+    // The first fragment ends at the page end, not past it.
+    assert!(
+        sections[0].1.rect.height <= 200.0,
+        "{}",
+        layout.dump(&s, &tree)
+    );
+}
+
+#[test]
+fn floats_are_fragmented_across_pages() {
+    let html = format!(
+        "{PAGE}<div style='float: left; width: 40px'>{}</div><p>after</p>",
+        (0..30)
+            .map(|i| format!("w{i}"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    );
+    let (s, tree, layout) = run(&html);
+    let divs = find(&layout, &s, &tree, "div");
+    let pages: Vec<usize> = divs.iter().map(|(p, _)| *p).collect();
+    assert_eq!(pages, [0, 1, 2], "{}", layout.dump(&s, &tree));
+    assert!(divs[0].1.continues_after && divs[1].1.continues_before);
+    // The rest starts at the top of the next page; the paragraph stays on the first.
+    assert_eq!(divs[1].1.rect.y, 50.0);
+    assert_eq!(find(&layout, &s, &tree, "p")[0].0, 0);
+}

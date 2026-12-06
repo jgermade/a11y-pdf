@@ -638,6 +638,12 @@ impl Engine<'_> {
             }
         }
         flow.resolve_margin();
+        // Floats that continue past the content take the next columns.
+        let mut guard = 0;
+        while !flow.float_rests.is_empty() && guard < 1000 {
+            guard += 1;
+            flow.page_break(&[]);
+        }
         let violations = flow.violations;
         let regions = std::mem::take(&mut flow.regions);
         ColumnFlow {
