@@ -201,20 +201,34 @@ impl FontDb {
                     failures.push((url, "not found"));
                     continue;
                 };
-                match font_format(&data) {
-                    Some(FontFormat::Sfnt) => {
-                        added = !self
-                            .add_font(data, Some(&family), weight, italic)
-                            .is_empty();
-                        if added {
-                            break;
+                let data = match font_format(&data) {
+                    Some(FontFormat::Sfnt) => data,
+                    Some(FontFormat::Woff) => match decode_woff(&data, wuff::decompress_woff1) {
+                        Some(sfnt) => sfnt,
+                        None => {
+                            failures.push((url, "invalid WOFF font"));
+                            continue;
                         }
-                        failures.push((url, "invalid font"));
+                    },
+                    Some(FontFormat::Woff2) => match decode_woff(&data, wuff::decompress_woff2) {
+                        Some(sfnt) => sfnt,
+                        None => {
+                            failures.push((url, "invalid WOFF2 font"));
+                            continue;
+                        }
+                    },
+                    None => {
+                        failures.push((url, "not a font"));
+                        continue;
                     }
-                    Some(FontFormat::Woff) => failures.push((url, "WOFF is not supported")),
-                    Some(FontFormat::Woff2) => failures.push((url, "WOFF2 is not supported")),
-                    None => failures.push((url, "not a font")),
+                };
+                added = !self
+                    .add_font(data, Some(&family), weight, italic)
+                    .is_empty();
+                if added {
+                    break;
                 }
+                failures.push((url, "invalid font"));
             }
             if !added {
                 diagnostics.unloaded.extend(failures);
@@ -247,6 +261,26 @@ enum FontFormat {
     Sfnt,
     Woff,
     Woff2,
+}
+
+/// The largest uncompressed font a WOFF or WOFF2 file may declare (64 MiB): a small file
+/// cannot make the decoder allocate more.
+const MAX_SFNT_SIZE: u32 = 64 << 20;
+
+/// TrueType or OpenType data of a WOFF or WOFF2 file, `None` when it is invalid or declares
+/// a font larger than [`MAX_SFNT_SIZE`].
+fn decode_woff(
+    data: &[u8],
+    decode: fn(&[u8]) -> Result<Vec<u8>, wuff::WuffErr>,
+) -> Option<Vec<u8>> {
+    // Both headers hold `totalSfntSize` at offset 16.
+    let total = u32::from_be_bytes(data.get(16..20)?.try_into().ok()?);
+    if total > MAX_SFNT_SIZE {
+        return None;
+    }
+    let sfnt = decode(data).ok()?;
+    (matches!(font_format(&sfnt), Some(FontFormat::Sfnt)) && sfnt.len() <= MAX_SFNT_SIZE as usize)
+        .then_some(sfnt)
 }
 
 fn font_format(data: &[u8]) -> Option<FontFormat> {

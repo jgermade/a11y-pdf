@@ -20,6 +20,7 @@ unchanged.
 | r7 paged media: margin boxes | first slice done | PR #13 |
 | r7 paged media: named pages, running elements | done | PR #13 |
 | r7 paged media: `string-set`, `target-counter`, `target-text` | done | PR #13 |
+| WOFF and WOFF2 `@font-face` fonts (`wuff`), version 0.1.1 | done | branch `claude/woff-fonts` |
 | r7 paged media: page counters on elements, `leader()`, footnotes | not started | |
 | r8 WPT and paged-media harness | not started | |
 | r9 verification loop with PAC | not started (needs the owner's Windows machine) | |
