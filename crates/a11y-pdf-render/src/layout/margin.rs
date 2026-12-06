@@ -249,7 +249,7 @@ pub fn layout_margin_boxes(
         if boxes.is_empty() {
             continue;
         }
-        let g = page.geometry;
+        let g = page.geometry.clone();
         let mut placed = Vec::new();
         let middle_width = g.width - g.margin_left - g.margin_right;
         let middle_height = g.height - g.margin_top - g.margin_bottom;

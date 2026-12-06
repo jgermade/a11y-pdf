@@ -33,7 +33,8 @@ use crate::layout::{
     layout_margin_boxes, paddings, targets,
 };
 use crate::style::properties::{
-    BorderCollapse, BorderStyle, BoxDecorationBreak, Float, Position, Visibility,
+    BackgroundImage, BackgroundLayer, BackgroundOrigin, BackgroundSize, BorderCollapse,
+    BorderStyle, BoxDecorationBreak, Float, GradientDirection, Position, Visibility,
 };
 use crate::style::values::Rgba;
 use crate::style::{ComputedStyle, StyleOptions, StyledDocument, style_document};
@@ -163,9 +164,18 @@ fn write(
         pagination: None,
         collapsed: false,
         canvas_box: None,
+        page_index: 0,
+        slices: background_slices(tree, &layout.pages),
     };
-    let (canvas, canvas_box) = canvas_background(doc, tree);
+    let (canvas, canvas_image, canvas_box) = canvas_background(doc, tree);
     painter.canvas_box = canvas_box;
+    // The canvas image is positioned over the root box, which runs through the page
+    // areas of every page.
+    let canvas_heights: Vec<f32> = layout
+        .pages
+        .iter()
+        .map(|p| p.geometry.height - p.geometry.margin_top - p.geometry.margin_bottom)
+        .collect();
     // Page labels when the numbering is not the page index (a `page` counter reset): PDF
     // viewers then show the numbers the document prints.
     let labels = layout
@@ -195,13 +205,18 @@ fn write(
             settings = settings.with_page_label(label);
         }
         painter.tagger.set_page(index, rotation);
+        painter.page_index = index;
         let mut pdf_page = document.start_page_with(settings);
         let mut surface = pdf_page.surface();
         surface.push_transform(&rotation);
         surface.push_transform(&Transform::from_scale(PT_PER_PX, PT_PER_PX));
         // A document whose root generates no box prints blank pages.
         if tree.root.is_some() {
-            paint_page_box(&mut surface, g, canvas);
+            let canvas_image = canvas_image.as_ref().map(|layer| {
+                let before: f32 = canvas_heights[..index].iter().sum();
+                (layer, before, canvas_heights.iter().sum::<f32>())
+            });
+            paint_page_box(&mut surface, g, canvas, canvas_image, options.images);
         }
         if let Some(area) = page.footnote_area {
             paint_footnote_area(&mut surface, area, &g.footnote);
@@ -264,7 +279,13 @@ fn paint_footnote_area(
 
 /// The page box (CSS Paged Media 3, section 3.1): its background over the whole page, the
 /// document canvas over its border box, then its border. All artifacts.
-fn paint_page_box(surface: &mut Surface, g: &crate::layout::PageGeometry, canvas: Option<Rgba>) {
+fn paint_page_box(
+    surface: &mut Surface,
+    g: &crate::layout::PageGeometry,
+    canvas: Option<Rgba>,
+    canvas_image: Option<(&BackgroundLayer, f32, f32)>,
+    images: Option<&HashMap<String, LoadedImage>>,
+) {
     let [top, right, bottom, left] = g.border;
     let (x, y) = (g.margin_left, g.margin_top);
     let w = g.width - g.margin_left - g.margin_right;
@@ -277,13 +298,44 @@ fn paint_page_box(surface: &mut Surface, g: &crate::layout::PageGeometry, canvas
         Rgba::TRANSPARENT
     };
     let has_border = g.visible && g.border.iter().any(|b| b.width > 0.0 && b.color.a > 0.0);
-    if background.a <= 0.0 && canvas.is_none() && !has_border {
+    let page_image = g
+        .background_image
+        .as_ref()
+        .filter(|_| g.visible)
+        .and_then(|l| Some((l, background_source(l, images)?)));
+    let canvas_image = canvas_image
+        .and_then(|(l, before, total)| Some((l, background_source(l, images)?, before, total)));
+    if background.a <= 0.0
+        && canvas.is_none()
+        && !has_border
+        && page_image.is_none()
+        && canvas_image.is_none()
+    {
         return;
     }
     Tagger::start_artifact(surface);
     fill_rect(surface, 0.0, 0.0, g.width, g.height, background);
+    if let Some((layer, img)) = page_image {
+        // Positioned in the page box (by `background-origin`), painted over the page.
+        let [bt, br, bb, bl] = g.border.map(|b| b.width);
+        let [pt, pr, pb, pl] = g.padding;
+        let area = match layer.origin {
+            BackgroundOrigin::BorderBox => [x, y, w, h],
+            BackgroundOrigin::PaddingBox => [x + bl, y + bt, w - bl - br, h - bt - bb],
+            BackgroundOrigin::ContentBox => [
+                x + bl + pl,
+                y + bt + pt,
+                w - bl - br - pl - pr,
+                h - bt - bb - pt - pb,
+            ],
+        };
+        paint_background_image(surface, img, layer, area, [0.0, 0.0, g.width, g.height]);
+    }
     if let Some(color) = canvas {
         fill_rect(surface, x, y, w, h, color);
+    }
+    if let Some((layer, img, before, total)) = canvas_image {
+        paint_background_image(surface, img, layer, [x, y - before, w, total], [x, y, w, h]);
     }
     let sides = [
         (top, (x, y + top.width / 2.0), (x + w, y + top.width / 2.0)),
@@ -330,26 +382,312 @@ fn metadata(doc: &StyledDocument, lang: Option<&str>) -> Metadata {
 /// The root's background (or the body's, when the root has none): the document canvas,
 /// painted on the page area of every page; and the box it comes from, which does not
 /// paint it again.
-fn canvas_background(doc: &StyledDocument, tree: &BoxTree) -> (Option<Rgba>, Option<BoxId>) {
+fn canvas_background(
+    doc: &StyledDocument,
+    tree: &BoxTree,
+) -> (Option<Rgba>, Option<BackgroundLayer>, Option<BoxId>) {
     let Some(root) = tree.root else {
-        return (None, None);
+        return (None, None, None);
     };
-    let root_bg = tree.get(root).style.background_color;
-    if root_bg.a > 0.0 {
-        return (Some(root_bg), Some(root));
-    }
+    let has = |id: BoxId| {
+        let s = &tree.get(id).style;
+        s.background_color.a > 0.0 || s.background_image.is_some()
+    };
     let body = tree.get(root).children.iter().copied().find(|&c| {
         tree.get(c)
             .node
             .and_then(|n| doc.document.element(n))
             .is_some_and(|e| e.is_html("body"))
     });
-    match body {
-        Some(body) if tree.get(body).style.background_color.a > 0.0 => {
-            (Some(tree.get(body).style.background_color), Some(body))
+    let from = if has(root) {
+        root
+    } else {
+        match body {
+            Some(body) if has(body) => body,
+            _ => return (None, None, None),
         }
-        _ => (None, None),
+    };
+    let s = &tree.get(from).style;
+    let color = (s.background_color.a > 0.0).then_some(s.background_color);
+    (color, s.background_layer(), Some(from))
+}
+
+/// For each box with a background image that is sliced across fragments (not cloned),
+/// its fragments in order: page index, x, y and height.
+fn background_slices(
+    tree: &BoxTree,
+    pages: &[crate::layout::Page],
+) -> HashMap<BoxId, Vec<(usize, f32, f32, f32)>> {
+    fn walk(
+        tree: &BoxTree,
+        f: &Fragment,
+        page: usize,
+        out: &mut HashMap<BoxId, Vec<(usize, f32, f32, f32)>>,
+    ) {
+        if matches!(f.kind, FragmentKind::Box) && !f.repeated {
+            let s = &tree.get(f.id).style;
+            if s.background_image.is_some() && s.box_decoration_break != BoxDecorationBreak::Clone {
+                let r = f.rect;
+                out.entry(f.id)
+                    .or_default()
+                    .push((page, r.x, r.y, r.height));
+            }
+        }
+        for c in &f.children {
+            walk(tree, c, page, out);
+        }
     }
+    let mut out = HashMap::new();
+    for (i, p) in pages.iter().enumerate() {
+        for f in &p.fragments {
+            walk(tree, f, i, &mut out);
+        }
+    }
+    out.retain(|_, v| v.len() > 1);
+    out
+}
+
+/// What a background layer draws: a decoded image or a gradient.
+#[derive(Clone, Copy)]
+enum BackgroundSource<'a> {
+    Image(&'a LoadedImage),
+    Linear(&'a crate::style::properties::LinearGradient),
+}
+
+fn background_source<'a>(
+    layer: &'a BackgroundLayer,
+    images: Option<&'a HashMap<String, LoadedImage>>,
+) -> Option<BackgroundSource<'a>> {
+    match &layer.image {
+        BackgroundImage::Url(url) => match images?.get(url)? {
+            LoadedImage::Gradient(g) => Some(BackgroundSource::Linear(g)),
+            image => Some(BackgroundSource::Image(image)),
+        },
+        BackgroundImage::Linear(g) => Some(BackgroundSource::Linear(g)),
+    }
+}
+
+/// Paints a background image, positioned in `area` and drawn over `clip` (x, y, width,
+/// height), inside an artifact the caller opened.
+fn paint_background_image(
+    surface: &mut Surface,
+    source: BackgroundSource,
+    layer: &BackgroundLayer,
+    area: [f32; 4],
+    clip: [f32; 4],
+) {
+    let [ax, ay, aw, ah] = area;
+    // A gradient has no natural size: it fills the area unless sized.
+    let (iw, ih) = match source {
+        BackgroundSource::Image(image) => image.size(),
+        BackgroundSource::Linear(_) => (aw, ah),
+    };
+    if iw <= 0.0 || ih <= 0.0 || clip[2] <= 0.0 || clip[3] <= 0.0 {
+        return;
+    }
+    let (tw, th) = match layer.size {
+        BackgroundSize::Cover => {
+            let k = (aw / iw).max(ah / ih);
+            (iw * k, ih * k)
+        }
+        BackgroundSize::Contain => {
+            let k = (aw / iw).min(ah / ih);
+            (iw * k, ih * k)
+        }
+        BackgroundSize::Explicit(w, h) => match (w, h) {
+            (Some(w), Some(h)) => (w.resolve(aw), h.resolve(ah)),
+            (Some(w), None) => {
+                let w = w.resolve(aw);
+                (w, w * ih / iw)
+            }
+            (None, Some(h)) => {
+                let h = h.resolve(ah);
+                (h * iw / ih, h)
+            }
+            (None, None) => (iw, ih),
+        },
+    };
+    let Some(size) = Size::from_wh(tw, th) else {
+        return;
+    };
+    let x0 = ax + layer.position.x.resolve(aw - tw);
+    let y0 = ay + layer.position.y.resolve(ah - th);
+    // Tile positions covering the clip; a pathological tile size is drawn once.
+    let tiles = |start: f32, tile: f32, repeat: bool, from: f32, len: f32| -> Vec<f32> {
+        if !repeat || (len / tile) > 2000.0 {
+            return vec![start];
+        }
+        let mut v = start - ((start - from) / tile).ceil() * tile;
+        let mut out = Vec::new();
+        while v < from + len {
+            out.push(v);
+            v += tile;
+        }
+        out
+    };
+    let xs = tiles(x0, tw, layer.repeat.x, clip[0], clip[2]);
+    let ys = tiles(y0, th, layer.repeat.y, clip[1], clip[3]);
+    let Some(rect) = KRect::from_xywh(clip[0], clip[1], clip[2], clip[3]) else {
+        return;
+    };
+    let mut pb = PathBuilder::new();
+    pb.push_rect(rect);
+    let Some(path) = pb.finish() else {
+        return;
+    };
+    surface.push_clip_path(&path, &FillRule::NonZero);
+    for &y in &ys {
+        for &x in &xs {
+            if x + tw <= clip[0] || y + th <= clip[1] {
+                continue;
+            }
+            surface.push_transform(&Transform::from_translate(x, y));
+            match source {
+                BackgroundSource::Image(LoadedImage::Raster(image)) => {
+                    surface.draw_image(image.clone(), size);
+                }
+                BackgroundSource::Image(LoadedImage::Svg(tree)) => {
+                    surface.draw_svg(tree, size, SvgSettings::default());
+                }
+                BackgroundSource::Image(LoadedImage::Gradient(g)) => {
+                    paint_linear_gradient(surface, g, tw, th);
+                }
+                BackgroundSource::Linear(g) => paint_linear_gradient(surface, g, tw, th),
+            }
+            surface.pop();
+        }
+    }
+    surface.pop();
+}
+
+/// Paints a linear gradient over the rectangle (0, 0, w, h). Bands between stops are
+/// painted one by one, so hard stops have exact edges: a solid band when its two colors
+/// are the same, a two-stop gradient otherwise.
+fn paint_linear_gradient(
+    surface: &mut Surface,
+    g: &crate::style::properties::LinearGradient,
+    w: f32,
+    h: f32,
+) {
+    // The direction (0 degrees points up, clockwise) and the gradient line's length,
+    // whose ends are where perpendiculars through the corners cross it.
+    let angle = match g.direction {
+        GradientDirection::Angle(a) => a.to_radians(),
+        GradientDirection::Corner { right, bottom } => {
+            let (sx, sy) = (
+                if right { 1.0 } else { -1.0 },
+                if bottom { 1.0 } else { -1.0 },
+            );
+            (sx * h).atan2(-(sy * w))
+        }
+    };
+    let (dx, dy) = (angle.sin(), -angle.cos());
+    let len = (w * dx).abs() + (h * dy).abs();
+    if len <= 0.0 {
+        return;
+    }
+    let (cx, cy) = (w / 2.0, h / 2.0);
+    let start = (cx - dx * len / 2.0, cy - dy * len / 2.0);
+    // Stop positions: missing ones are spread evenly between known ones (the first
+    // defaults to 0 and the last to the full length), and none is before an earlier one.
+    let n = g.stops.len();
+    let mut pos: Vec<Option<f32>> = g
+        .stops
+        .iter()
+        .map(|(_, p)| p.map(|p| p.resolve(len)))
+        .collect();
+    if pos[0].is_none() {
+        pos[0] = Some(0.0);
+    }
+    if pos[n - 1].is_none() {
+        pos[n - 1] = Some(len);
+    }
+    let mut max = f32::MIN;
+    for p in pos.iter_mut().flatten() {
+        max = max.max(*p);
+        *p = max;
+    }
+    let mut i = 0;
+    while i < n {
+        if pos[i].is_none() {
+            let a = i - 1;
+            let b = (i..n).find(|&j| pos[j].is_some()).unwrap_or(n - 1);
+            let (pa, pb) = (pos[a].unwrap_or(0.0), pos[b].unwrap_or(len));
+            for (k, p) in pos.iter_mut().enumerate().take(b).skip(a + 1) {
+                *p = Some(pa + (pb - pa) * (k - a) as f32 / (b - a) as f32);
+            }
+            i = b;
+        }
+        i += 1;
+    }
+    let pos: Vec<f32> = pos.into_iter().map(|p| p.unwrap_or(0.0)).collect();
+    let Some(tile) = KRect::from_xywh(0.0, 0.0, w, h) else {
+        return;
+    };
+    let mut clip = PathBuilder::new();
+    clip.push_rect(tile);
+    let Some(clip) = clip.finish() else {
+        return;
+    };
+    surface.push_clip_path(&clip, &FillRule::NonZero);
+    // Each band is a rectangle along the gradient line, turned to its direction.
+    let far = w + h;
+    let band = |surface: &mut Surface, from: f32, to: f32, paint: Fill| {
+        if to <= from {
+            return;
+        }
+        let Some(r) = KRect::from_xywh(from, -far, to - from, 2.0 * far) else {
+            return;
+        };
+        let mut pb = PathBuilder::new();
+        pb.push_rect(r);
+        if let Some(path) = pb.finish() {
+            // Along x is along the gradient line.
+            let t = Transform::from_row(dx, dy, -dy, dx, start.0, start.1);
+            surface.push_transform(&t);
+            surface.set_fill(Some(paint));
+            surface.set_stroke(None);
+            surface.draw_path(&path);
+            surface.pop();
+        }
+    };
+    let (first, last) = (g.stops[0].0, g.stops[n - 1].0);
+    band(surface, -far, pos[0], fill(first));
+    for k in 0..n - 1 {
+        let (c0, c1) = (g.stops[k].0, g.stops[k + 1].0);
+        let (p0, p1) = (pos[k], pos[k + 1]);
+        if c0 == c1 || p1 - p0 < 0.01 {
+            band(surface, p0, p1, fill(c0));
+            continue;
+        }
+        let stop = |c: Rgba, offset: f32| krilla::paint::Stop {
+            offset: NormalizedF32::new(offset).unwrap_or(NormalizedF32::ZERO),
+            color: rgb::Color::new(c.r, c.g, c.b).into(),
+            opacity: NormalizedF32::new(c.a.clamp(0.0, 1.0)).unwrap_or(NormalizedF32::ONE),
+        };
+        let gradient = krilla::paint::LinearGradient {
+            x1: p0,
+            y1: 0.0,
+            x2: p1,
+            y2: 0.0,
+            transform: Transform::identity(),
+            spread_method: krilla::paint::SpreadMethod::Pad,
+            stops: vec![stop(c0, 0.0), stop(c1, 1.0)],
+            anti_alias: false,
+        };
+        band(
+            surface,
+            p0,
+            p1,
+            Fill {
+                paint: gradient.into(),
+                opacity: NormalizedF32::ONE,
+                rule: FillRule::NonZero,
+            },
+        );
+    }
+    band(surface, pos[n - 1], far + len, fill(last));
+    surface.pop();
 }
 
 /// A float or positioned box painted on its own.
@@ -376,6 +714,11 @@ struct Painter<'a, 't> {
     collapsed: bool,
     /// The box whose background is the document canvas (the root, or the body).
     canvas_box: Option<BoxId>,
+    /// The index of the page being painted.
+    page_index: usize,
+    /// The fragments of sliced boxes with a background image, in order: their page,
+    /// position and height (the image is positioned over the whole box).
+    slices: HashMap<BoxId, Vec<(usize, f32, f32, f32)>>,
 }
 
 fn fill(color: Rgba) -> Fill {
@@ -592,6 +935,7 @@ impl Painter<'_, '_> {
                     self.start_artifact(surface);
                     if !is_root && self.canvas_box != Some(f.id) {
                         fill_rect(surface, r.x, r.y, r.width, r.height, s.background_color);
+                        self.paint_box_image(surface, f, cb_width);
                     }
                     if b.kind == BoxKind::Table && s.border_collapse == BorderCollapse::Collapse {
                         // Collapsed borders go over every background of the table.
@@ -629,6 +973,7 @@ impl Painter<'_, '_> {
                             LoadedImage::Svg(tree) => {
                                 surface.draw_svg(tree, size, SvgSettings::default());
                             }
+                            LoadedImage::Gradient(g) => paint_linear_gradient(surface, g, w, h),
                         }
                         surface.pop();
                         surface.end_tagged();
@@ -749,6 +1094,52 @@ impl Painter<'_, '_> {
             }
             self.paint_table_parts(surface, c, borders);
         }
+    }
+
+    /// The background image of a box fragment: positioned in the padding box (of the
+    /// whole box when it is sliced across fragments) and drawn over the border box.
+    fn paint_box_image(&self, surface: &mut Surface, f: &Fragment, cb_width: f32) {
+        let s = &self.tree.get(f.id).style;
+        let Some(layer) = s.background_layer() else {
+            return;
+        };
+        let Some(image) = background_source(&layer, self.images) else {
+            return;
+        };
+        let r = f.rect;
+        let border = border_widths(s);
+        let (mut y, mut height) = (r.y, r.height);
+        if let Some(parts) = self.slices.get(&f.id) {
+            let at = parts.iter().position(|&(p, x, py, _)| {
+                p == self.page_index && (x - r.x).abs() < 0.01 && (py - r.y).abs() < 0.01
+            });
+            if let Some(at) = at {
+                y -= parts[..at].iter().map(|p| p.3).sum::<f32>();
+                height = parts.iter().map(|p| p.3).sum();
+            }
+        } else {
+            let clone = cloned(s, f);
+            if f.continues_before && !clone {
+                y -= border.top;
+                height += border.top;
+            }
+            if f.continues_after && !clone {
+                height += border.bottom;
+            }
+        }
+        let padding = paddings(s, cb_width);
+        let (l, t, rr, b) = match layer.origin {
+            BackgroundOrigin::BorderBox => (0.0, 0.0, 0.0, 0.0),
+            BackgroundOrigin::PaddingBox => (border.left, border.top, border.right, border.bottom),
+            BackgroundOrigin::ContentBox => (
+                border.left + padding.left,
+                border.top + padding.top,
+                border.right + padding.right,
+                border.bottom + padding.bottom,
+            ),
+        };
+        let area = [r.x + l, y + t, r.width - l - rr, height - t - b];
+        paint_background_image(surface, image, &layer, area, [r.x, r.y, r.width, r.height]);
     }
 
     fn paint_borders(&self, surface: &mut Surface, f: &Fragment) {
@@ -995,13 +1386,25 @@ pub fn render_html(html: &str, options: &RenderOptions) -> Result<RenderOutput, 
         .map(|r| tree.descendants(r))
         .unwrap_or_default()
         .into_iter()
-        .filter_map(|id| match &tree.get(id).kind {
-            BoxKind::Replaced(Replaced::Image { src: Some(src), .. }) => Some(src.clone()),
-            _ => None,
+        .flat_map(|id| {
+            let b = tree.get(id);
+            let src = match &b.kind {
+                BoxKind::Replaced(Replaced::Image { src: Some(src), .. }) => Some(src.clone()),
+                _ => None,
+            };
+            let bg = match &b.style.background_image {
+                Some(BackgroundImage::Url(u)) => Some(u.clone()),
+                _ => None,
+            };
+            src.into_iter().chain(bg)
         });
     for src in in_tree.chain(margin_box_images(&doc)).collect::<Vec<_>>() {
         if !images.contains_key(&src) && !unloaded_images.contains(&src) {
-            match load(&src).and_then(decode_image) {
+            let decoded = match crate::style::properties::parse_gradient_url(&src) {
+                Some(g) => Some(LoadedImage::Gradient(g)),
+                None => load(&src).and_then(decode_image),
+            };
+            match decoded {
                 Some(image) => {
                     images.insert(src, image);
                 }
@@ -1077,21 +1480,30 @@ pub fn render_html(html: &str, options: &RenderOptions) -> Result<RenderOutput, 
 /// generated after layout.
 fn margin_box_images(doc: &StyledDocument) -> Vec<String> {
     let mut out = Vec::new();
+    let mut scan = |value: &str| {
+        let mut rest = value;
+        while let Some(i) = rest.find("url(") {
+            rest = &rest[i + 4..];
+            let Some(end) = rest.find(')') else { break };
+            let url = rest[..end].trim().trim_matches(['"', '\'']);
+            if !url.is_empty() && !out.iter().any(|u| u == url) {
+                out.push(url.to_owned());
+            }
+            rest = &rest[end..];
+        }
+    };
     for rule in &doc.page_rules {
+        // Backgrounds of the page box and of margin boxes, and margin boxes' content.
+        for d in &rule.declarations {
+            if d.name.to_ascii_lowercase().starts_with("background") {
+                scan(&d.value);
+            }
+        }
         for (_, decls) in &rule.margin_boxes {
-            for d in decls
-                .iter()
-                .filter(|d| d.name.eq_ignore_ascii_case("content"))
-            {
-                let mut rest = d.value.as_str();
-                while let Some(i) = rest.find("url(") {
-                    rest = &rest[i + 4..];
-                    let Some(end) = rest.find(')') else { break };
-                    let url = rest[..end].trim().trim_matches(['"', '\'']);
-                    if !url.is_empty() && !out.iter().any(|u| u == url) {
-                        out.push(url.to_owned());
-                    }
-                    rest = &rest[end..];
+            for d in decls {
+                let name = d.name.to_ascii_lowercase();
+                if name == "content" || name.starts_with("background") {
+                    scan(&d.value);
                 }
             }
         }
@@ -1130,6 +1542,8 @@ pub enum LoadedImage {
     Raster(Image),
     /// An SVG image.
     Svg(Arc<usvg::Tree>),
+    /// A `linear-gradient()` from `content`: no natural size.
+    Gradient(crate::style::properties::LinearGradient),
 }
 
 impl LoadedImage {
@@ -1141,6 +1555,8 @@ impl LoadedImage {
                 (w as f32, h as f32)
             }
             LoadedImage::Svg(t) => (t.size().width(), t.size().height()),
+            // The default object size.
+            LoadedImage::Gradient(_) => (300.0, 150.0),
         }
     }
 }

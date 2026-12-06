@@ -199,7 +199,7 @@ pub fn layout_document(
     )
     .0;
     engine.icb_height = geometry.content_height();
-    let mut flow = Flow::new(geometry, true);
+    let mut flow = Flow::new(geometry.clone(), true);
     flow.root_style = root_style;
     flow.name = name.clone();
     flow.next_name = name;
@@ -579,6 +579,14 @@ impl Flow {
     }
 
     fn new(geometry: PageGeometry, fragmentable: bool) -> Self {
+        let limit = if fragmentable {
+            geometry.area_top() + geometry.content_height()
+        } else {
+            f32::INFINITY
+        };
+        let y = geometry.area_top();
+        let footnote_x = geometry.area_left();
+        let resolved_width = geometry.content_width();
         Flow {
             fragmentable,
             pages: Vec::new(),
@@ -586,13 +594,9 @@ impl Flow {
             blank: false,
             name: None,
             next_name: None,
-            limit: if fragmentable {
-                geometry.area_top() + geometry.content_height()
-            } else {
-                f32::INFINITY
-            },
+            limit,
             reserved: 0.0,
-            y: geometry.area_top(),
+            y,
             margin: Margin::default(),
             stack: Vec::new(),
             roots: Vec::new(),
@@ -603,12 +607,12 @@ impl Flow {
             bfc: 0,
             bfcs: 0,
             footnotes: Vec::new(),
-            footnote_x: geometry.area_left(),
+            footnote_x,
             deferred: Vec::new(),
             footnote_area: None,
             footnote_calls: Vec::new(),
             root_style: None,
-            resolved_width: geometry.content_width(),
+            resolved_width,
             columns: None,
             violations: 0,
             regions: Vec::new(),
@@ -907,7 +911,7 @@ impl Flow {
         self.place_footnotes();
         let index = self.pages.len();
         self.pages.push(Page {
-            geometry: self.geometry,
+            geometry: self.geometry.clone(),
             blank: self.blank,
             name: self.name.clone(),
             number: 0,
@@ -1297,10 +1301,14 @@ impl Engine<'_> {
         };
         // Positioned boxes resolve theirs against their containing block
         // ([`positioned`]).
-        if self.tree.get(id).is_out_of_flow() {
+        // (Floats resolve theirs against their parent, as boxes in flow do.)
+        let positioned = |b: BoxId| {
+            self.tree.get(b).is_out_of_flow() && self.tree.get(b).style.float == Float::None
+        };
+        if positioned(id) {
             return self.positioned_basis.get(&id).copied();
         }
-        if self.tree.get(parent).is_out_of_flow() && !self.positioned_basis.contains_key(&parent) {
+        if positioned(parent) && !self.positioned_basis.contains_key(&parent) {
             return None;
         }
         if let Some(&b) = self.forced_basis.get(&parent) {
@@ -1412,7 +1420,9 @@ impl Engine<'_> {
             _ => Some((300.0, 150.0)),
         };
         let width = lpa(&s.width, cb_width).or_else(|| attr("width"));
-        let height = definite_height(&s.height).or_else(|| attr("height"));
+        let height = definite_height(&s.height)
+            .or_else(|| self.used_height(id, &s.height))
+            .or_else(|| attr("height"));
         match (width, height, natural) {
             (Some(w), Some(h), _) => (w, h),
             (Some(w), None, Some((nw, nh))) if nw > 0.0 => (w, w * nh / nw),

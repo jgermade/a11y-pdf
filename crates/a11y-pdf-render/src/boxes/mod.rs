@@ -43,6 +43,13 @@ pub enum Replaced {
     Other(String),
 }
 
+/// The alternative text of an image in `content` that only decorates: a gradient, which
+/// is an artifact (`alt=""`).
+fn decorative(src: &str) -> Option<String> {
+    src.starts_with(crate::style::properties::GRADIENT_URL_PREFIX)
+        .then(String::new)
+}
+
 /// The key of an inline `<svg>` element in the images given to layout and PDF output.
 pub fn inline_svg_key(node: NodeId) -> String {
     format!("#a11y-pdf-inline-svg-{}", node.0)
@@ -751,7 +758,22 @@ impl Builder<'_> {
         }
 
         // Replaced elements and form controls do not render their children.
-        let replaced = if &*e.name.ns == SVG_NS && local == "svg" {
+        // `content: <image>` on an element replaces its content with the image (CSS
+        // Generated Content 3, section 2); the text after `/` is its alternative text.
+        let content_image = match &style.content {
+            _ if style.display == Display::Contents => None,
+            Content::Items(items, alt) => match items.as_slice() {
+                [ContentItem::Url(u)] => Some(Replaced::Image {
+                    src: Some(u.clone()),
+                    alt: alt.clone().or_else(|| decorative(u)),
+                }),
+                _ => None,
+            },
+            _ => None,
+        };
+        let replaced = if content_image.is_some() {
+            content_image
+        } else if &*e.name.ns == SVG_NS && local == "svg" {
             Some(Replaced::Svg)
         } else if !html {
             None
@@ -1078,7 +1100,7 @@ impl Builder<'_> {
                     out.push(self.new_box(
                         BoxKind::Replaced(Replaced::Image {
                             src: Some(u.clone()),
-                            alt: None,
+                            alt: decorative(u),
                         }),
                         Arc::new(s),
                         Some(id),
@@ -1102,7 +1124,38 @@ impl Builder<'_> {
         };
         let items = items.clone();
         self.apply_counters(&style, false);
-        let children = self.content_boxes(id, &style, &items);
+        let mut children = self.content_boxes(id, &style, &items);
+        // An image without natural size (a gradient) alone in a pseudo-element fills its
+        // definite width and height.
+        if let [ContentItem::Url(u)] = items.as_slice()
+            && u.starts_with(crate::style::properties::GRADIENT_URL_PREFIX)
+            && let [child] = children.as_mut_slice()
+        {
+            let mut s = (*self.tree.boxes[child.0].style).clone();
+            if !matches!(
+                style.width,
+                crate::style::values::LengthPercentageAuto::Auto
+            ) {
+                s.width = crate::style::values::LengthPercentageAuto::Value(
+                    crate::style::values::LengthPercentage {
+                        px: 0.0,
+                        fraction: 1.0,
+                    },
+                );
+            }
+            if !matches!(
+                style.height,
+                crate::style::values::LengthPercentageAuto::Auto
+            ) {
+                s.height = crate::style::values::LengthPercentageAuto::Value(
+                    crate::style::values::LengthPercentage {
+                        px: 0.0,
+                        fraction: 1.0,
+                    },
+                );
+            }
+            self.tree.boxes[child.0].style = Arc::new(s);
+        }
         let kind = match style.display {
             Display::Block | Display::ListItem | Display::FlowRoot => BoxKind::Block,
             Display::InlineBlock => BoxKind::InlineBlock,

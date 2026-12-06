@@ -382,3 +382,26 @@ fn a_cleared_flow_root_takes_the_full_width_below_the_floats() {
     let root = l.pages[0].fragments[0].children[0].children[2].rect;
     assert_eq!((root.x, root.y, root.width), (20.0, 120.0, 360.0));
 }
+
+#[test]
+fn float_percentage_heights_use_the_parent() {
+    let (s, tree, layout) = run(
+        "<div style='height: 120px; width: 400px; display: flow-root'>\
+         <div class=a style='float: left; width: 150px; height: 100%'>\
+         <div class=in style='height: 50%'></div></div>\
+         <div class=b style='float: left; width: 150px; height: 100%; margin-left: 10px'></div>\
+         </div>",
+    );
+    assert_eq!(
+        xywh(rect(&layout, &s, &tree, "a")),
+        (20.0, 20.0, 150.0, 120.0)
+    );
+    assert_eq!(
+        xywh(rect(&layout, &s, &tree, "in")),
+        (20.0, 20.0, 150.0, 60.0)
+    );
+    assert_eq!(
+        xywh(rect(&layout, &s, &tree, "b")),
+        (180.0, 20.0, 150.0, 120.0)
+    );
+}

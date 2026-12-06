@@ -1069,7 +1069,33 @@ fn target_ref<'i>(input: &mut Parser<'i>) -> PResult<TargetRef> {
 }
 
 /// One item of `content` or of a `string-set` value.
+/// The prefix of the image source a `linear-gradient()` in `content` becomes; the rest is
+/// the gradient's CSS text ([`parse_gradient_url`]).
+pub const GRADIENT_URL_PREFIX: &str = "a11y-pdf-gradient:";
+
+/// The gradient of an image source made from a `linear-gradient()` in `content`. Relative
+/// lengths use the initial font size and `currentcolor` is black.
+pub fn parse_gradient_url(src: &str) -> Option<LinearGradient> {
+    let css = src.strip_prefix(GRADIENT_URL_PREFIX)?;
+    let ctx = ComputeContext {
+        lengths: LengthContext {
+            em: 16.0,
+            rem: 16.0,
+            vw: 0.0,
+            vh: 0.0,
+        },
+        parent_font_size: 16.0,
+        parent_font_weight: 400,
+        color: Rgba::BLACK,
+    };
+    super::values::parse_all(css, |i| {
+        i.expect_function_matching("linear-gradient")?;
+        i.parse_nested_block(|i| linear_gradient(i, &ctx))
+    })
+}
+
 fn content_item<'i>(input: &mut Parser<'i>) -> PResult<ContentItem> {
+    let start = input.position();
     let token = input.next()?.clone();
     Ok(match token {
         Token::QuotedString(s) => ContentItem::String(s.as_ref().to_owned()),
@@ -1080,10 +1106,27 @@ fn content_item<'i>(input: &mut Parser<'i>) -> PResult<ContentItem> {
             }
             _ => return err(),
         },
+        Token::Function(f) if f.eq_ignore_ascii_case("linear-gradient") => {
+            input.parse_nested_block(|i| {
+                rest_of_layers(i);
+                Ok(())
+            })?;
+            ContentItem::Url(format!("{GRADIENT_URL_PREFIX}{}", input.slice_from(start)))
+        }
         Token::Function(f) => {
             let f = f.to_ascii_lowercase();
             input.parse_nested_block(|i| -> PResult<ContentItem> {
                 match f.as_str() {
+                    // The first image of the set.
+                    "image-set" | "-webkit-image-set" => {
+                        let item = content_item(i)?;
+                        rest_of_layers(i);
+                        match item {
+                            ContentItem::Url(_) => Ok(item),
+                            ContentItem::String(u) => Ok(ContentItem::Url(u)),
+                            _ => err(),
+                        }
+                    }
                     "attr" => Ok(ContentItem::Attr(i.expect_ident()?.as_ref().to_owned())),
                     "url" => Ok(ContentItem::Url(i.expect_string()?.as_ref().to_owned())),
                     "counter" => {
@@ -1276,6 +1319,381 @@ fn border_width<'i>(input: &mut Parser<'i>, ctx: &ComputeContext) -> PResult<f32
     } else {
         Ok(v.px)
     }
+}
+
+keywords! {
+    /// `background-origin`: the box the background image is positioned in.
+    BackgroundOrigin {
+        /// `padding-box`.
+        PaddingBox = "padding-box",
+        /// `border-box`.
+        BorderBox = "border-box",
+        /// `content-box`.
+        ContentBox = "content-box",
+    }
+}
+
+/// `background-repeat`: whether the image repeats along each axis (`space` and `round`
+/// repeat it as `repeat` does).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BackgroundRepeat {
+    /// Repeats horizontally.
+    pub x: bool,
+    /// Repeats vertically.
+    pub y: bool,
+}
+
+impl BackgroundRepeat {
+    /// `repeat`.
+    pub const REPEAT: BackgroundRepeat = BackgroundRepeat { x: true, y: true };
+}
+
+/// `background-position`: offsets of the image in its positioning area, where
+/// percentages refer to the area's size minus the image's.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BackgroundPosition {
+    /// Horizontal offset.
+    pub x: LengthPercentage,
+    /// Vertical offset.
+    pub y: LengthPercentage,
+}
+
+/// `background-size`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum BackgroundSize {
+    /// `cover`.
+    Cover,
+    /// `contain`.
+    Contain,
+    /// Width and height; `None` is `auto`.
+    Explicit(Option<LengthPercentage>, Option<LengthPercentage>),
+}
+
+/// A background image.
+#[derive(Debug, Clone, PartialEq)]
+pub enum BackgroundImage {
+    /// `url()`.
+    Url(String),
+    /// `linear-gradient()`.
+    Linear(LinearGradient),
+}
+
+/// The direction of a linear gradient.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum GradientDirection {
+    /// An angle in degrees, clockwise from "to top".
+    Angle(f32),
+    /// `to <corner>`: towards the right (else left) and the bottom (else top).
+    Corner {
+        /// Towards the right side.
+        right: bool,
+        /// Towards the bottom side.
+        bottom: bool,
+    },
+}
+
+/// A `linear-gradient()`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LinearGradient {
+    /// Its direction.
+    pub direction: GradientDirection,
+    /// Color stops, with their positions on the gradient line when given.
+    pub stops: Vec<(Rgba, Option<LengthPercentage>)>,
+}
+
+/// The image of the bottom background layer and how it is laid out.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BackgroundLayer {
+    /// The image.
+    pub image: BackgroundImage,
+    /// `background-repeat`.
+    pub repeat: BackgroundRepeat,
+    /// `background-position`.
+    pub position: BackgroundPosition,
+    /// `background-size`.
+    pub size: BackgroundSize,
+    /// `background-origin`.
+    pub origin: BackgroundOrigin,
+}
+
+impl ComputedStyle {
+    /// The background image with its layout, if the box has one.
+    pub fn background_layer(&self) -> Option<BackgroundLayer> {
+        self.background_image.as_ref().map(|image| BackgroundLayer {
+            image: image.clone(),
+            repeat: self.background_repeat,
+            position: self.background_position,
+            size: self.background_size,
+            origin: self.background_origin,
+        })
+    }
+}
+
+/// Skips the rest of a comma-separated list: only the first layer is used.
+fn rest_of_layers(input: &mut Parser<'_>) {
+    while input.next().is_ok() {}
+}
+
+/// `background-image`: the first layer, a `url()` or a `linear-gradient()`; other
+/// gradients give no image.
+fn background_image<'i>(
+    input: &mut Parser<'i>,
+    ctx: &ComputeContext,
+) -> PResult<Option<BackgroundImage>> {
+    let image = match input.next()?.clone() {
+        Token::UnquotedUrl(u) => Some(BackgroundImage::Url(u.as_ref().to_owned())),
+        Token::Ident(k) if k.eq_ignore_ascii_case("none") => None,
+        Token::Function(f) if f.eq_ignore_ascii_case("url") => {
+            Some(BackgroundImage::Url(input.parse_nested_block(|i| {
+                Ok(i.expect_string()?.as_ref().to_owned())
+            })?))
+        }
+        Token::Function(f) if f.eq_ignore_ascii_case("linear-gradient") => Some(
+            BackgroundImage::Linear(input.parse_nested_block(|i| linear_gradient(i, ctx))?),
+        ),
+        Token::Function(f) if f.to_ascii_lowercase().ends_with("gradient") => {
+            input.parse_nested_block(|i| {
+                rest_of_layers(i);
+                Ok(())
+            })?;
+            None
+        }
+        _ => return err(),
+    };
+    if !input.is_exhausted() {
+        input.expect_comma()?;
+        rest_of_layers(input);
+    }
+    Ok(image.filter(|i| !matches!(i, BackgroundImage::Url(u) if u.is_empty())))
+}
+
+/// The arguments of `linear-gradient()`.
+fn linear_gradient<'i>(input: &mut Parser<'i>, ctx: &ComputeContext) -> PResult<LinearGradient> {
+    let angle = |i: &mut Parser<'i>| -> PResult<f32> {
+        match i.next()?.clone() {
+            Token::Dimension { value, unit, .. } => Ok(match unit.to_ascii_lowercase().as_str() {
+                "deg" => value,
+                "rad" => value.to_degrees(),
+                "grad" => value * 0.9,
+                "turn" => value * 360.0,
+                _ => return err(),
+            }),
+            Token::Number { value: 0.0, .. } => Ok(0.0),
+            _ => err(),
+        }
+    };
+    let to = |i: &mut Parser<'i>| -> PResult<GradientDirection> {
+        i.expect_ident_matching("to")?;
+        let (mut h, mut v) = (None, None);
+        for _ in 0..2 {
+            match i.try_parse(ident).as_deref() {
+                Ok("left") if h.is_none() => h = Some(false),
+                Ok("right") if h.is_none() => h = Some(true),
+                Ok("top") if v.is_none() => v = Some(false),
+                Ok("bottom") if v.is_none() => v = Some(true),
+                Ok(_) => return err(),
+                Err(_) => break,
+            }
+        }
+        Ok(match (h, v) {
+            (Some(right), Some(bottom)) => GradientDirection::Corner { right, bottom },
+            (Some(right), None) => GradientDirection::Angle(if right { 90.0 } else { 270.0 }),
+            (None, Some(bottom)) => GradientDirection::Angle(if bottom { 180.0 } else { 0.0 }),
+            (None, None) => return err(),
+        })
+    };
+    let direction = if let Ok(a) = input.try_parse(angle) {
+        input.expect_comma()?;
+        GradientDirection::Angle(a)
+    } else if let Ok(d) = input.try_parse(to) {
+        input.expect_comma()?;
+        d
+    } else {
+        GradientDirection::Angle(180.0)
+    };
+    let mut stops = Vec::new();
+    loop {
+        let c = color(input, ctx.color)?;
+        let first = input.try_parse(|i| lp(i, ctx)).ok();
+        stops.push((c, first));
+        if first.is_some()
+            && let Ok(second) = input.try_parse(|i| lp(i, ctx))
+        {
+            stops.push((c, Some(second)));
+        }
+        if input.is_exhausted() {
+            break;
+        }
+        input.expect_comma()?;
+    }
+    if stops.len() < 2 {
+        return err();
+    }
+    Ok(LinearGradient { direction, stops })
+}
+
+fn background_repeat<'i>(
+    input: &mut Parser<'i>,
+    _ctx: &ComputeContext,
+) -> PResult<BackgroundRepeat> {
+    let axis = |k: &str| match k {
+        "repeat" | "space" | "round" => Some(true),
+        "no-repeat" => Some(false),
+        _ => None,
+    };
+    let first = ident(input)?;
+    let v = match first.as_str() {
+        "repeat-x" => BackgroundRepeat { x: true, y: false },
+        "repeat-y" => BackgroundRepeat { x: false, y: true },
+        k => {
+            let x = axis(k).ok_or(ParseError::custom(()))?;
+            let y = input
+                .try_parse(|i| ident(i).ok().and_then(|k| axis(&k)).ok_or(()))
+                .unwrap_or(x);
+            BackgroundRepeat { x, y }
+        }
+    };
+    if !input.is_exhausted() {
+        input.expect_comma()?;
+        rest_of_layers(input);
+    }
+    Ok(v)
+}
+
+/// One keyword of `background-position`: its axis (`None` for `center`) and fraction.
+fn position_keyword(k: &str) -> Option<(Option<bool>, f32)> {
+    match k {
+        "left" => Some((Some(true), 0.0)),
+        "right" => Some((Some(true), 1.0)),
+        "top" => Some((Some(false), 0.0)),
+        "bottom" => Some((Some(false), 1.0)),
+        "center" => Some((None, 0.5)),
+        _ => None,
+    }
+}
+
+fn background_position<'i>(
+    input: &mut Parser<'i>,
+    ctx: &ComputeContext,
+) -> PResult<BackgroundPosition> {
+    // Keywords and lengths; in the three- and four-value forms a keyword may be
+    // followed by an offset from that side.
+    enum Item {
+        Key(Option<bool>, f32),
+        Len(LengthPercentage),
+    }
+    let mut items = Vec::new();
+    while items.len() < 4 {
+        if let Ok(k) = input.try_parse(ident) {
+            let (axis, f) = position_keyword(&k).ok_or(ParseError::custom(()))?;
+            items.push(Item::Key(axis, f));
+        } else if let Ok(l) = input.try_parse(|i| lp(i, ctx)) {
+            items.push(Item::Len(l));
+        } else {
+            break;
+        }
+    }
+    if items.is_empty() {
+        return err();
+    }
+    enum Part {
+        Key(Option<bool>, f32, Option<LengthPercentage>),
+        Len(LengthPercentage),
+    }
+    let offsets = items.len() > 2;
+    let mut parts = Vec::new();
+    let mut it = items.into_iter().peekable();
+    while let Some(item) = it.next() {
+        match item {
+            Item::Key(axis, f) => {
+                let offset = match it.peek() {
+                    Some(Item::Len(l)) if offsets && axis.is_some() => {
+                        let l = *l;
+                        it.next();
+                        Some(l)
+                    }
+                    _ => None,
+                };
+                parts.push(Part::Key(axis, f, offset));
+            }
+            Item::Len(l) => parts.push(Part::Len(l)),
+        }
+    }
+    let from = |f: f32, offset: Option<LengthPercentage>| {
+        let o = offset.unwrap_or(LengthPercentage::ZERO);
+        if f == 1.0 {
+            LengthPercentage {
+                px: -o.px,
+                fraction: 1.0 - o.fraction,
+            }
+        } else {
+            LengthPercentage {
+                px: o.px,
+                fraction: f + o.fraction,
+            }
+        }
+    };
+    let center = LengthPercentage {
+        px: 0.0,
+        fraction: 0.5,
+    };
+    let (mut x, mut y) = (None, None);
+    let mut centers = 0;
+    for (i, part) in parts.iter().enumerate() {
+        match *part {
+            Part::Len(l) if i == 0 => x = Some(l),
+            Part::Len(l) => y = Some(l),
+            Part::Key(Some(true), f, o) => x = Some(from(f, o)),
+            Part::Key(Some(false), f, o) => y = Some(from(f, o)),
+            Part::Key(None, _, _) => centers += 1,
+        }
+    }
+    // `center` fills whichever axis is left.
+    for _ in 0..centers {
+        if x.is_none() {
+            x = Some(center);
+        } else if y.is_none() {
+            y = Some(center);
+        }
+    }
+    if !input.is_exhausted() {
+        input.expect_comma()?;
+        rest_of_layers(input);
+    }
+    Ok(BackgroundPosition {
+        x: x.unwrap_or(center),
+        y: y.unwrap_or(center),
+    })
+}
+
+fn background_size<'i>(input: &mut Parser<'i>, ctx: &ComputeContext) -> PResult<BackgroundSize> {
+    let one = |i: &mut Parser<'i>| -> PResult<Option<LengthPercentage>> {
+        if i.try_parse(|i| i.expect_ident_matching("auto")).is_ok() {
+            Ok(None)
+        } else {
+            non_negative_lp(i, ctx).map(Some)
+        }
+    };
+    let v = if input
+        .try_parse(|i| i.expect_ident_matching("cover"))
+        .is_ok()
+    {
+        BackgroundSize::Cover
+    } else if input
+        .try_parse(|i| i.expect_ident_matching("contain"))
+        .is_ok()
+    {
+        BackgroundSize::Contain
+    } else {
+        let w = one(input)?;
+        let h = input.try_parse(one).unwrap_or(None);
+        BackgroundSize::Explicit(w, h)
+    };
+    if !input.is_exhausted() {
+        input.expect_comma()?;
+        rest_of_layers(input);
+    }
+    Ok(v)
 }
 
 fn rgba<'i>(input: &mut Parser<'i>, ctx: &ComputeContext) -> PResult<Rgba> {
@@ -1484,6 +1902,17 @@ longhands! {
     };
     "color" => color: Rgba = Rgba::BLACK, true, color_property;
     "background-color" => background_color: Rgba = Rgba::TRANSPARENT, false, rgba;
+    "background-image" => background_image: Option<BackgroundImage> = None, false, background_image;
+    "background-repeat" => background_repeat: BackgroundRepeat = BackgroundRepeat::REPEAT, false, background_repeat;
+    "background-position" => background_position: BackgroundPosition = BackgroundPosition {
+        x: LengthPercentage::ZERO, y: LengthPercentage::ZERO,
+    }, false, background_position;
+    "background-origin" => background_origin: BackgroundOrigin = BackgroundOrigin::PaddingBox, false, |i: &mut Parser, c| {
+        let v = BackgroundOrigin::parse(i, c)?;
+        if !i.is_exhausted() { i.expect_comma()?; rest_of_layers(i); }
+        Ok(v)
+    };
+    "background-size" => background_size: BackgroundSize = BackgroundSize::Explicit(None, None), false, background_size;
     "opacity" => opacity: f32 = 1.0, false, opacity;
     "transform" => transform: bool = false, false, transform;
     "visibility" => visibility: Visibility = Visibility::Visible, true, Visibility::parse;

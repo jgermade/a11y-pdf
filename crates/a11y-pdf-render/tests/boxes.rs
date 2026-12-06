@@ -303,3 +303,38 @@ fn quotes_follow_the_property_and_the_language() {
         "« « » »"
     );
 }
+
+#[test]
+fn content_with_an_image_replaces_an_element() {
+    use a11y_pdf_render::boxes::Replaced;
+    let s = style_document(
+        Document::parse(
+            "<div id=a style='content: url(x.png) / \"A cat\"'>text</div>\
+             <div style='display: contents; content: url(y.png)'>kept</div>",
+        ),
+        &StyleOptions::default(),
+    );
+    let tree = build_box_tree(&s);
+    let ids = tree.descendants(tree.root.unwrap());
+    let images: Vec<_> = ids
+        .iter()
+        .filter_map(|&b| match &tree.get(b).kind {
+            BoxKind::Replaced(Replaced::Image { src, alt }) => Some((src.clone(), alt.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        images,
+        [(Some("x.png".to_owned()), Some("A cat".to_owned()))]
+    );
+    // The replaced element's text is gone; `display: contents` keeps its children.
+    let texts: Vec<_> = ids
+        .iter()
+        .filter_map(|&b| match &tree.get(b).kind {
+            BoxKind::Text(t) => Some(t.trim().to_owned()),
+            _ => None,
+        })
+        .filter(|t| !t.is_empty())
+        .collect();
+    assert_eq!(texts, ["kept"]);
+}

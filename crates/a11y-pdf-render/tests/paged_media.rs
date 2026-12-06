@@ -110,11 +110,11 @@ fn named_pages_break_and_take_their_rules() {
     );
     assert_eq!(flow_lines(&tree, &layout, 3), ["After"]);
     // Geometry and margin boxes of the named rules.
-    let g = layout.pages[0].geometry;
+    let g = layout.pages[0].geometry.clone();
     assert_eq!((g.margin_top, g.margin_left), (10.0, 10.0));
     assert_eq!(first_line_y(&layout, 0, "Title"), 10.0);
     assert_eq!(first_line_y(&layout, 1, "Body 0"), 40.0);
-    let g = layout.pages[2].geometry;
+    let g = layout.pages[2].geometry.clone();
     assert_eq!((g.width, g.height), (300.0, 400.0));
     assert_eq!(
         margin_text(&tree, &layout, 0, "bottom-center").as_deref(),
@@ -732,7 +732,7 @@ fn auto_page_margins_center_a_page_area_of_given_size() {
         "@page { size: 400px 300px; width: 200px; height: 100px; margin: auto }",
         "<p>x</p>",
     );
-    let g = layout.pages[0].geometry;
+    let g = layout.pages[0].geometry.clone();
     assert_eq!((g.width, g.height), (400.0, 300.0));
     assert_eq!((g.margin_left, g.margin_right), (100.0, 100.0));
     assert_eq!((g.margin_top, g.margin_bottom), (100.0, 100.0));
@@ -744,7 +744,7 @@ fn page_width_and_height_percentages_refer_to_the_page_size() {
         "@page { size: 500px; margin: 10%; width: 40%; height: 60% }",
         "<p>x</p>",
     );
-    let g = layout.pages[0].geometry;
+    let g = layout.pages[0].geometry.clone();
     assert_eq!((g.width, g.height), (300.0, 400.0));
 }
 

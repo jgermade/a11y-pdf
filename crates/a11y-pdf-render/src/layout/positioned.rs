@@ -160,7 +160,7 @@ impl Engine<'_> {
             let placed: Vec<(usize, Fragment)> = if fixed {
                 (0..layout.pages.len())
                     .map(|index| {
-                        let g = layout.pages[index].geometry;
+                        let g = layout.pages[index].geometry.clone();
                         let cb = Rect {
                             x: g.margin_left,
                             y: g.margin_top,
@@ -446,7 +446,7 @@ impl Engine<'_> {
         let mut index = page;
         // A guard against content that never fits (a box that keeps growing).
         while index < page + 1000 {
-            let Some(g) = layout.pages.get(index).map(|p| p.geometry) else {
+            let Some(g) = layout.pages.get(index).map(|p| p.geometry.clone()) else {
                 break;
             };
             let bottom = g.area_top() + g.content_height();
@@ -493,7 +493,7 @@ impl Engine<'_> {
             if index + 1 == layout.pages.len() {
                 self.add_page(layout);
             }
-            let next = layout.pages[index + 1].geometry;
+            let next = layout.pages[index + 1].geometry.clone();
             let dx = next.area_left() - g.area_left();
             for f in &mut below {
                 f.translate(dx, next.area_top() - bottom);
@@ -669,7 +669,11 @@ impl Engine<'_> {
             }
             cur = b.parent;
         }
-        let g = layout.pages.first().map(|p| p.geometry).unwrap_or_default();
+        let g = layout
+            .pages
+            .first()
+            .map(|p| p.geometry.clone())
+            .unwrap_or_default();
         (
             0,
             Rect {

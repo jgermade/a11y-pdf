@@ -373,17 +373,103 @@ fn font(parts: &[String], global: bool, value: &str) -> Vec<(String, String)> {
 }
 
 fn background(parts: &[String], global: bool, value: &str) -> Vec<(String, String)> {
+    const NAMES: [&str; 6] = [
+        "background-color",
+        "background-origin",
+        "background-image",
+        "background-repeat",
+        "background-position",
+        "background-size",
+    ];
     if global {
-        return vec![("background-color".into(), value.to_owned())];
+        return NAMES
+            .iter()
+            .map(|n| ((*n).into(), value.to_owned()))
+            .collect();
     }
-    // Only the color layer is supported; images, positions and sizes are ignored.
-    let color = parts
-        .iter()
-        .rev()
-        .find(|p| is_color(p))
-        .cloned()
-        .unwrap_or_else(|| "transparent".into());
-    vec![("background-color".into(), color)]
+    // Only the first layer's image and the final layer's color are used; `/` separates
+    // the position from the size.
+    let mut tokens: Vec<String> = Vec::new();
+    for p in parts {
+        if p.contains('(') {
+            tokens.push(p.clone());
+            continue;
+        }
+        let mut first = true;
+        for piece in p.split('/') {
+            if !first {
+                tokens.push("/".into());
+            }
+            first = false;
+            if !piece.is_empty() {
+                tokens.push(piece.to_owned());
+            }
+        }
+    }
+    let (mut color, mut image) = ("transparent".to_owned(), "none".to_owned());
+    let (mut repeat, mut position, mut size) = (Vec::new(), Vec::new(), Vec::new());
+    let mut origin: Option<String> = None;
+    let mut in_size = false;
+    let mut first_layer = true;
+    for t in tokens {
+        let lower = t.to_ascii_lowercase();
+        let (t, ends_layer) = match lower.strip_suffix(',') {
+            Some(rest) => (t[..rest.len()].to_owned(), true),
+            None => (t, false),
+        };
+        let lower = t.to_ascii_lowercase();
+        if t.is_empty() {
+        } else if t == "/" {
+            in_size = true;
+        } else if lower.starts_with("url(") || lower.contains("gradient(") || lower == "none" {
+            if first_layer {
+                image = t;
+            }
+        } else if matches!(
+            lower.as_str(),
+            "repeat" | "no-repeat" | "repeat-x" | "repeat-y" | "space" | "round"
+        ) {
+            if first_layer {
+                repeat.push(t);
+            }
+        } else if matches!(lower.as_str(), "border-box" | "padding-box" | "content-box") {
+            // The first box keyword is the origin, a second one the clip.
+            if first_layer && origin.is_none() {
+                origin = Some(t);
+            }
+        } else if matches!(lower.as_str(), "scroll" | "fixed" | "local" | "text") {
+        } else if is_color(&t) {
+            color = t;
+        } else if in_size {
+            if first_layer {
+                size.push(t);
+            }
+        } else if first_layer {
+            position.push(t);
+        }
+        if ends_layer {
+            first_layer = false;
+            in_size = false;
+        }
+    }
+    let or = |v: Vec<String>, d: &str| {
+        if v.is_empty() {
+            d.to_owned()
+        } else {
+            v.join(" ")
+        }
+    };
+    vec![
+        ("background-color".into(), color),
+        ("background-image".into(), image),
+        ("background-repeat".into(), or(repeat, "repeat")),
+        ("background-position".into(), or(position, "0% 0%")),
+        ("background-size".into(), or(size, "auto")),
+        (
+            "background-origin".into(),
+            origin.unwrap_or_else(|| "padding-box".into()),
+        ),
+    ]
 }
 
 fn list_style(parts: &[String], global: bool, value: &str) -> Vec<(String, String)> {

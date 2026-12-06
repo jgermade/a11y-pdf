@@ -69,7 +69,7 @@ impl FootnoteArea {
 }
 
 /// The size, margins and decoration of one page box, in CSS pixels.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct PageGeometry {
     /// Page width.
     pub width: f32,
@@ -89,6 +89,8 @@ pub struct PageGeometry {
     pub padding: [f32; 4],
     /// Background color of the page box (painted over the whole page).
     pub background: Rgba,
+    /// Background image of the page box (positioned in, and painted over, the whole page).
+    pub background_image: Option<crate::style::properties::BackgroundLayer>,
     /// Whether the page box's own background and border are painted (`visibility`).
     pub visible: bool,
     /// `page-orientation`: a clockwise quarter turn of the page on the sheet, in
@@ -112,6 +114,7 @@ impl Default for PageGeometry {
             border: [PageBorder::default(); 4],
             padding: [0.0; 4],
             background: Rgba::TRANSPARENT,
+            background_image: None,
             visible: true,
             rotation: 0,
             footnote: FootnoteArea::default(),
@@ -392,6 +395,7 @@ pub fn page_context(
         padding.left,
     ];
     geometry.background = style.background_color;
+    geometry.background_image = style.background_layer();
     geometry.visible = style.visibility == Visibility::Visible;
     // `width` and `height` give the page area (as in Chromium) unless a `size` comes
     // after them: the page is then the area with its padding, border and margins.

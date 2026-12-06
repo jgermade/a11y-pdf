@@ -449,3 +449,87 @@ fn overflow_shorthand_and_computed_values() {
     assert_eq!(style(&s, "a").overflow_y, Overflow::Auto);
     assert_eq!(style(&s, "b").overflow_y, Overflow::Clip);
 }
+
+#[test]
+fn background_shorthand_sets_image_repeat_position_size_and_origin() {
+    use a11y_pdf_render::style::properties::{
+        BackgroundImage, BackgroundOrigin, BackgroundSize, GradientDirection,
+    };
+    let s = styled(
+        "<div id=a style='background: red url(cat.png) no-repeat right 10px bottom / 50% auto \
+         content-box'></div>\
+         <div id=b style='background: url(x.png) repeat-y; background-position: center'></div>\
+         <div id=c style='background-image: linear-gradient(to right, green 80px, red 80px)'>\
+         </div>\
+         <div id=d style='background: linear-gradient(45deg, red, blue 50%, green)'></div>",
+    );
+    let a = style(&s, "a");
+    assert_eq!(a.background_color, Rgba::rgb(255, 0, 0));
+    assert_eq!(
+        a.background_image,
+        Some(BackgroundImage::Url("cat.png".into()))
+    );
+    assert!(!a.background_repeat.x && !a.background_repeat.y);
+    // `right 10px` is 10px from the right edge; `bottom` alone is 100%.
+    assert_eq!(
+        a.background_position.x,
+        LengthPercentage {
+            px: -10.0,
+            fraction: 1.0
+        }
+    );
+    assert_eq!(
+        a.background_position.y,
+        LengthPercentage {
+            px: 0.0,
+            fraction: 1.0
+        }
+    );
+    assert_eq!(
+        a.background_size,
+        BackgroundSize::Explicit(
+            Some(LengthPercentage {
+                px: 0.0,
+                fraction: 0.5
+            }),
+            None
+        )
+    );
+    assert_eq!(a.background_origin, BackgroundOrigin::ContentBox);
+
+    let b = style(&s, "b");
+    assert!(!b.background_repeat.x && b.background_repeat.y);
+    let center = LengthPercentage {
+        px: 0.0,
+        fraction: 0.5,
+    };
+    assert_eq!(
+        (b.background_position.x, b.background_position.y),
+        (center, center)
+    );
+    assert_eq!(b.background_color.a, 0.0);
+
+    let Some(BackgroundImage::Linear(c)) = &style(&s, "c").background_image else {
+        panic!("a gradient");
+    };
+    assert_eq!(c.direction, GradientDirection::Angle(90.0));
+    assert_eq!(
+        c.stops,
+        [
+            (Rgba::rgb(0, 128, 0), Some(LengthPercentage::px(80.0))),
+            (Rgba::rgb(255, 0, 0), Some(LengthPercentage::px(80.0)))
+        ]
+    );
+    let Some(BackgroundImage::Linear(d)) = &style(&s, "d").background_image else {
+        panic!("a gradient");
+    };
+    assert_eq!(d.direction, GradientDirection::Angle(45.0));
+    assert_eq!(d.stops.len(), 3);
+    assert_eq!(
+        d.stops[1].1,
+        Some(LengthPercentage {
+            px: 0.0,
+            fraction: 0.5
+        })
+    );
+}
