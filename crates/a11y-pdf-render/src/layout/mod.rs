@@ -30,7 +30,9 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 
 pub use margin::{MARGIN_BOXES, layout_margin_boxes, targets};
-pub use page::{PageBorder, PageGeometry, page_context, page_geometry, page_geometry_named};
+pub use page::{
+    FootnoteArea, PageBorder, PageGeometry, page_context, page_geometry, page_geometry_named,
+};
 
 use crate::boxes::{BoxId, BoxKind, BoxTree, Replaced, inline_svg_key};
 use crate::css::PageRule;
@@ -137,6 +139,8 @@ pub struct Page {
     pub number: i32,
     /// The fragments on the page (normally one, for the root box).
     pub fragments: Vec<Fragment>,
+    /// The border box of the footnote area, when the page has footnotes.
+    pub footnote_area: Option<Rect>,
 }
 
 /// The laid-out document.
@@ -147,6 +151,8 @@ pub struct PagedLayout {
     /// Running elements (`position: running(name)`), by the page where they occur in
     /// the flow, in document order.
     pub running: Vec<(usize, BoxId)>,
+    /// Footnotes (their boxes) by the page of their call, in document order.
+    pub footnote_calls: Vec<(usize, BoxId)>,
 }
 
 /// Lays out a styled document and its box tree into pages.
@@ -183,6 +189,13 @@ pub fn layout_document(
         let x = geometry.area_left();
         engine.layout_block(&mut flow, root, x, geometry.content_width(), true, None);
     }
+    // Notes still waiting get pages of their own.
+    let mut guard = 0;
+    while !flow.deferred.is_empty() && guard < 1000 {
+        guard += 1;
+        flow.page_break(&doc.page_rules);
+    }
+    let footnote_calls = std::mem::take(&mut flow.footnote_calls);
     let mut pages = flow.finish();
     // The flow is laid out at the first page's left margin: content on a page whose left
     // margin differs (mirrored `:left` / `:right` margins) moves to it. Positioned boxes
@@ -194,11 +207,15 @@ pub fn layout_document(
             for f in &mut page.fragments {
                 f.translate(dx, 0.0);
             }
+            if let Some(area) = &mut page.footnote_area {
+                area.x += dx;
+            }
         }
     }
     let mut layout = PagedLayout {
         pages,
         running: Vec::new(),
+        footnote_calls,
     };
     engine.place_positioned(&mut layout);
     number_pages(doc, tree, &mut layout);
@@ -399,7 +416,12 @@ struct Flow {
     footnotes: Vec<(Vec<Fragment>, f32)>,
     /// Left edge and width of the footnote area.
     footnote_x: f32,
-    footnote_width: f32,
+    /// Footnotes waiting for the next page (the footnote area was full).
+    deferred: Vec<(Vec<Fragment>, f32)>,
+    /// The footnote area placed on the current page.
+    footnote_area: Option<Rect>,
+    /// Footnotes by the page of their call.
+    footnote_calls: Vec<(usize, BoxId)>,
     /// The root element's style, which the page context inherits.
     root_style: Option<ComputedStyle>,
     /// The page area width the open boxes are resolved against.
@@ -456,7 +478,9 @@ impl Flow {
             bfcs: 0,
             footnotes: Vec::new(),
             footnote_x: geometry.area_left(),
-            footnote_width: geometry.content_width(),
+            deferred: Vec::new(),
+            footnote_area: None,
+            footnote_calls: Vec::new(),
             root_style: None,
             resolved_width: geometry.content_width(),
         }
@@ -467,27 +491,93 @@ impl Flow {
         self.geometry.area_top() + self.geometry.content_height()
     }
 
-    /// Height of the footnote area of the current page.
+    /// Height of the footnote area of the current page, with its top margin (none
+    /// without notes).
     fn footnote_height(&self) -> f32 {
-        self.footnotes.iter().map(|(_, h)| h).sum()
+        if self.footnotes.is_empty() {
+            return 0.0;
+        }
+        self.geometry.footnote.head() + self.footnotes.iter().map(|(_, h)| h).sum::<f32>()
     }
 
-    /// Adds a footnote to the current page: the page area left to the flow shrinks.
+    /// How much the footnote area grows with notes of `heights` added to those of the
+    /// page and to `pending` (the notes of lines being fitted), up to its `max-height`.
+    fn footnote_cost(&self, pending: f32, heights: f32) -> f32 {
+        if heights <= 0.0 {
+            return 0.0;
+        }
+        let area = &self.geometry.footnote;
+        let notes: f32 = self.footnotes.iter().map(|(_, h)| h).sum::<f32>() + pending;
+        let size = |notes: f32| {
+            if notes <= 0.0 {
+                return 0.0;
+            }
+            let h = area.head() + notes;
+            match area.max_height {
+                Some(max) => h.min(area.margin_top + max),
+                None => h,
+            }
+        };
+        (size(notes + heights) - size(notes)).max(0.0)
+    }
+
+    /// Adds a footnote to the current page: the page area left to the flow shrinks. A
+    /// note that would take the footnote area past its `max-height` waits for the next
+    /// page (CSS GCPM 3, section 2.4), unless the area is empty; later notes wait too, so
+    /// notes keep their order.
     fn add_footnote(&mut self, fragments: Vec<Fragment>, height: f32) {
+        if let Some(f) = fragments.first() {
+            self.footnote_calls.push((self.pages.len(), f.id));
+        }
+        self.place_note(fragments, height);
+    }
+
+    /// Puts a footnote in the current page's footnote area, or among those waiting.
+    fn place_note(&mut self, fragments: Vec<Fragment>, height: f32) {
+        let before = self.footnote_height();
+        let area = self.geometry.footnote;
+        let full = area.max_height.is_some_and(|max| {
+            !self.footnotes.is_empty()
+                && before.max(area.head()) + height - area.margin_top > max + 0.01
+        });
+        if !self.deferred.is_empty() || full {
+            self.deferred.push((fragments, height));
+            return;
+        }
         self.footnotes.push((fragments, height));
-        self.limit -= height;
+        self.limit -= self.footnote_height() - before;
     }
 
     /// Places the footnotes of the current page at the bottom of its page area (CSS
-    /// GCPM 3, section 2.3), one below the other.
+    /// GCPM 3, section 2.3), one below the other, in the footnote area.
     fn place_footnotes(&mut self) {
-        let mut y = self.area_bottom() - self.footnote_height();
+        let height = self.footnote_height();
+        if height <= 0.0 {
+            return;
+        }
+        let area = self.geometry.footnote;
+        let top = self.area_bottom() - height + area.margin_top;
+        self.footnote_area = Some(Rect {
+            x: self.footnote_x,
+            y: top,
+            width: self.geometry.content_width(),
+            height: height - area.margin_top,
+        });
+        let mut y = top + area.border_top.width + area.padding_top;
         for (fragments, h) in std::mem::take(&mut self.footnotes) {
             for mut f in fragments {
                 f.translate(self.footnote_x, y);
                 self.roots.push(f);
             }
             y += h;
+        }
+    }
+
+    /// Moves the notes waiting for a page to the current one.
+    fn take_deferred(&mut self) {
+        let deferred = std::mem::take(&mut self.deferred);
+        for (fragments, h) in deferred {
+            self.place_note(fragments, h);
         }
     }
 
@@ -654,6 +744,7 @@ impl Flow {
             name: self.name.clone(),
             number: 0,
             fragments: std::mem::take(&mut self.roots),
+            footnote_area: self.footnote_area.take(),
         });
 
         self.name = self.next_name.clone();
@@ -665,6 +756,7 @@ impl Flow {
         self.placed = false;
         // Floats are monolithic: they stay on the page they were placed on.
         self.floats.clear();
+        self.take_deferred();
         for open in &mut self.stack {
             if open.start.is_some() {
                 open.start = Some(self.y);
@@ -727,6 +819,7 @@ impl Flow {
                 name: self.name.clone(),
                 number: 0,
                 fragments: std::mem::take(&mut self.roots),
+                footnote_area: self.footnote_area.take(),
             });
         }
         self.pages
@@ -1197,7 +1290,7 @@ impl Engine<'_> {
         let float = self.tree.get(id).style.float;
         if float == Float::Footnote {
             if flow.fragmentable {
-                let (fragments, h) = self.layout_footnote(id, flow.footnote_width);
+                let (fragments, h) = self.layout_footnote(id, flow.geometry.content_width());
                 flow.add_footnote(fragments, h);
             } else {
                 self.footnote_in_place(flow, id, cb_x, cb_width);
@@ -1676,7 +1769,7 @@ impl Engine<'_> {
                 .iter()
                 .position(|l| at < l.text_range.end)
                 .unwrap_or(n - 1);
-            let note = self.layout_footnote(c, flow.footnote_width);
+            let note = self.layout_footnote(c, flow.geometry.content_width());
             line_notes[line].push((at, note));
         }
         let heights_of = |line_notes: &[Vec<LineNote>]| -> Vec<f32> {
@@ -1771,8 +1864,11 @@ impl Engine<'_> {
                 let available = flow.remaining() - flow.margin.collapsed();
                 let mut used = 0.0;
                 let mut fit = 0;
+                let mut pending = 0.0;
                 for (k, h) in heights.iter().enumerate() {
-                    let h = h + note_heights[i + k];
+                    let notes = note_heights[i + k];
+                    let h = h + flow.footnote_cost(pending, notes);
+                    pending += notes;
                     if used + h > available + 0.01 {
                         break;
                     }

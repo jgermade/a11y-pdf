@@ -494,9 +494,32 @@ pub fn targets(
                 .or_insert(layout.pages[page].number);
         }
     }
+    // The first footnote called on a page whose `@page` rules reset the footnote
+    // counter starts the numbering again.
+    let mut footnote_resets = HashMap::new();
+    let calls = layout.footnote_calls.clone();
+    let mut seen = HashSet::new();
+    for (page, id) in calls {
+        if !seen.insert(page) {
+            continue;
+        }
+        let p = &layout.pages[page];
+        let reset = crate::layout::page::page_counter(
+            &doc.page_rules,
+            page,
+            p.blank,
+            p.name.as_deref(),
+            "counter-reset",
+            "footnote",
+        );
+        if let (Some(value), Some(node)) = (reset, tree.get(id).node) {
+            footnote_resets.insert(node, value);
+        }
+    }
     crate::boxes::Targets {
         pages,
         counters: tree.counters_at.clone(),
+        footnote_resets,
     }
 }
 

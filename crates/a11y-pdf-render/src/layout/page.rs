@@ -32,6 +32,42 @@ impl Default for PageBorder {
     }
 }
 
+/// The footnote area of a page (`@footnote`, CSS GCPM 3, section 2.4): what lies above
+/// the notes (its top margin, border and padding) and how high it may grow.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FootnoteArea {
+    /// Top margin: space between the page content and the area.
+    pub margin_top: f32,
+    /// Top border: the footnote separator.
+    pub border_top: PageBorder,
+    /// Top padding.
+    pub padding_top: f32,
+    /// Background of the area (its border box).
+    pub background: Rgba,
+    /// `max-height` of the area (its border box), if any: notes beyond it wait for the
+    /// next page.
+    pub max_height: Option<f32>,
+}
+
+impl Default for FootnoteArea {
+    fn default() -> Self {
+        FootnoteArea {
+            margin_top: 0.0,
+            border_top: PageBorder::default(),
+            padding_top: 0.0,
+            background: Rgba::TRANSPARENT,
+            max_height: None,
+        }
+    }
+}
+
+impl FootnoteArea {
+    /// Height above the notes: top margin, border and padding.
+    pub fn head(&self) -> f32 {
+        self.margin_top + self.border_top.width + self.padding_top
+    }
+}
+
 /// The size, margins and decoration of one page box, in CSS pixels.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PageGeometry {
@@ -58,6 +94,8 @@ pub struct PageGeometry {
     /// `page-orientation`: a clockwise quarter turn of the page on the sheet, in
     /// degrees (0, 90 or 270).
     pub rotation: u16,
+    /// The footnote area.
+    pub footnote: FootnoteArea,
 }
 
 impl Default for PageGeometry {
@@ -76,6 +114,7 @@ impl Default for PageGeometry {
             background: Rgba::TRANSPARENT,
             visible: true,
             rotation: 0,
+            footnote: FootnoteArea::default(),
         }
     }
 }
@@ -363,7 +402,78 @@ pub fn page_context(
                 + h;
         }
     }
+    geometry.footnote = footnote_area(rules, index, blank, name, &style, &geometry);
     (geometry, style)
+}
+
+/// The footnote area of a page: the `@footnote` rules of the matching `@page` rules, in
+/// cascade order, applied to a child of the page context.
+fn footnote_area(
+    rules: &[PageRule],
+    index: usize,
+    blank: bool,
+    name: Option<&str>,
+    page: &ComputedStyle,
+    geometry: &PageGeometry,
+) -> FootnoteArea {
+    let mut matching: Vec<(bool, Specificity, usize, usize, &Declaration)> = Vec::new();
+    for (order, rule) in rules.iter().enumerate() {
+        let Some(spec) = rule_applies(rule, index, blank, name) else {
+            continue;
+        };
+        for (box_name, decls) in &rule.margin_boxes {
+            if box_name == "footnote" {
+                for (i, d) in decls.iter().enumerate() {
+                    matching.push((d.important, spec, order, i, d));
+                }
+            }
+        }
+    }
+    if matching.is_empty() {
+        return FootnoteArea::default();
+    }
+    matching.sort_by_key(|&(important, spec, order, i, _)| (important, spec, order, i));
+    let (width, height) = (geometry.content_width(), geometry.content_height());
+    let mut style = ComputedStyle::inherit_from(page);
+    let ctx = ComputeContext {
+        lengths: LengthContext {
+            em: page.font_size,
+            rem: page.font_size,
+            vw: geometry.width,
+            vh: geometry.height,
+        },
+        parent_font_size: page.font_size,
+        parent_font_weight: page.font_weight,
+        color: page.color,
+    };
+    for (_, _, _, _, d) in matching {
+        let name = d.name.to_ascii_lowercase();
+        let expanded =
+            shorthands::expand(&name, &d.value).unwrap_or_else(|| vec![(name, d.value.clone())]);
+        for (longhand, value) in expanded {
+            style.set_property(&longhand, &value, &ctx);
+        }
+    }
+    let border = super::border_widths(&style);
+    let padding = super::paddings(&style, width);
+    let margin_top = match &style.margin_top {
+        LengthPercentageAuto::Value(l) => l.resolve(width),
+        LengthPercentageAuto::Auto => 0.0,
+    };
+    FootnoteArea {
+        margin_top,
+        border_top: PageBorder {
+            width: border.top,
+            style: style.border_top_style,
+            color: style.border_top_color.unwrap_or(style.color),
+        },
+        padding_top: padding.top,
+        background: style.background_color,
+        max_height: match &style.max_height {
+            crate::style::values::MaxSize::Value(l) => Some(l.resolve(height)),
+            crate::style::values::MaxSize::None => None,
+        },
+    }
 }
 
 /// The `page` counter of each page (CSS Paged Media 3, section 4.5; CSS Lists 3).
@@ -383,7 +493,8 @@ pub fn page_numbers(
     let mut counter: i32 = 0;
     let mut out = Vec::with_capacity(pages.len());
     for (index, (name, blank)) in pages.iter().enumerate() {
-        let value = |property: &str| page_counter(rules, index, *blank, name.as_deref(), property);
+        let value =
+            |property: &str| page_counter(rules, index, *blank, name.as_deref(), property, "page");
         if let Some(v) = value("counter-reset") {
             counter = v;
         }
@@ -402,12 +513,13 @@ pub fn page_numbers(
 /// The value the cascaded `property` (`counter-reset`, `counter-increment` or
 /// `counter-set`) of the `@page` rules matching a page gives the `page` counter, if it
 /// names it.
-fn page_counter(
+pub(crate) fn page_counter(
     rules: &[PageRule],
     index: usize,
     blank: bool,
     name: Option<&str>,
     property: &str,
+    counter: &str,
 ) -> Option<i32> {
     let mut best: Option<((bool, Specificity, usize), &Declaration)> = None;
     for (order, rule) in rules.iter().enumerate() {
@@ -447,7 +559,7 @@ fn page_counter(
     };
     list.iter()
         .rev()
-        .find(|(n, _)| n == "page")
+        .find(|(n, _)| n == counter)
         .map(|&(_, v)| v)
 }
 

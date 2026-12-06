@@ -217,6 +217,9 @@ pub struct Targets {
     pub pages: HashMap<String, i32>,
     /// Counters (every nesting level) by element `id`.
     pub counters: HashMap<String, HashMap<String, Vec<i32>>>,
+    /// Footnotes that are the first on a page whose `@page` rule resets the footnote
+    /// counter, with the value it is reset to (CSS GCPM 3, section 2.5).
+    pub footnote_resets: HashMap<NodeId, i32>,
 }
 
 impl BoxTree {
@@ -669,6 +672,9 @@ impl Builder<'_> {
         let footnote = style.float == Float::Footnote;
         let mut call = None;
         if footnote {
+            if let Some(&value) = self.targets.footnote_resets.get(&id) {
+                self.counters.set("footnote", value);
+            }
             if !style.counter_increment.iter().any(|(n, _)| n == "footnote") {
                 self.counters.increment("footnote", 1);
             }

@@ -566,6 +566,64 @@ fn footnote_counter_and_pseudo_elements_can_be_styled() {
 }
 
 #[test]
+fn the_footnote_area_has_a_separator_above_the_notes() {
+    let (tree, layout) = run(
+        &format!(
+            "{NOTE} @page {{ @footnote {{ margin-top: 5px; border-top: 2px solid; padding-top: 3px }} }}"
+        ),
+        "<p>One<span class=fn>Note</span></p>",
+    );
+    let lines = lines_at(&tree, &layout, 0);
+    // The note ends at the bottom of the page area; the area's border box holds the
+    // border, the padding and the note.
+    assert_eq!(lines[1].1, 240.0);
+    let area = layout.pages[0].footnote_area.expect("footnote area");
+    assert_eq!(
+        (area.x, area.y, area.width, area.height),
+        (40.0, 235.0, 320.0, 25.0)
+    );
+    // A page without notes has no area.
+    let (_, layout) = run(NOTE, "<p>No notes</p>");
+    assert!(layout.pages[0].footnote_area.is_none());
+}
+
+#[test]
+fn notes_beyond_the_max_height_wait_for_the_next_page() {
+    let (tree, layout) = run(
+        &format!("{NOTE} @page {{ @footnote {{ max-height: 30px }} }}"),
+        "<p>A<span class=fn>first</span> B<span class=fn>second</span> C<span class=fn>third</span></p>",
+    );
+    // One 20px note fits in 30px: the others wait, in order, for pages of their own.
+    assert_eq!(layout.pages.len(), 3);
+    assert_eq!(flow_lines(&tree, &layout, 0), ["A1 B2 C3", "1. first"]);
+    assert_eq!(flow_lines(&tree, &layout, 1), ["2. second"]);
+    assert_eq!(flow_lines(&tree, &layout, 2), ["3. third"]);
+}
+
+#[test]
+fn page_rules_can_number_footnotes_per_page() {
+    use a11y_pdf_render::boxes::build_box_tree_with;
+    use a11y_pdf_render::layout::targets;
+    let html = format!(
+        "<!doctype html><style>@page {{ size: 400px 300px; margin: 40px; counter-reset: footnote }}
+         body {{ margin: 0; font: 10px/20px sans-serif }} p {{ margin: 0 }} {NOTE}
+         .break {{ break-before: page }}</style>
+         <p>A<span class=fn>a</span> B<span class=fn>b</span></p>
+         <p class=break>C<span class=fn>c</span></p>"
+    );
+    let s = style_document(Document::parse(&html), &StyleOptions::default());
+    let tree = build_box_tree(&s);
+    let mut cx = TextContext::new(FontDb::new());
+    let options = LayoutOptions::default();
+    let layout = layout_document(&s, &tree, &mut cx, &options);
+    let found = targets(&s, &tree, &layout);
+    let tree = build_box_tree_with(&s, &found);
+    let layout = layout_document(&s, &tree, &mut cx, &options);
+    assert_eq!(flow_lines(&tree, &layout, 0), ["A1 B2", "1. a", "2. b"]);
+    assert_eq!(flow_lines(&tree, &layout, 1), ["C1", "1. c"]);
+}
+
+#[test]
 fn content_takes_the_width_of_each_page() {
     // The first page has 120px of content width, the others 320px.
     let words = "word ".repeat(150);

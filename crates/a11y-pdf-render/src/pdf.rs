@@ -199,6 +199,9 @@ fn write(
         if tree.root.is_some() {
             paint_page_box(&mut surface, g, canvas);
         }
+        if let Some(area) = page.footnote_area {
+            paint_footnote_area(&mut surface, area, &g.footnote);
+        }
         painter.paint_page(&mut surface, &page.fragments, g.width);
         surface.pop();
         surface.pop();
@@ -218,6 +221,41 @@ fn write(
         pdf_ua,
         issues: tagger.issues,
     })
+}
+
+/// The footnote area's background and top border (the footnote separator), as an
+/// artifact: `area` is its border box.
+fn paint_footnote_area(
+    surface: &mut Surface,
+    area: crate::layout::Rect,
+    style: &crate::layout::FootnoteArea,
+) {
+    let border = style.border_top;
+    let has_border = border.width > 0.0 && border.color.a > 0.0;
+    if style.background.a <= 0.0 && !has_border {
+        return;
+    }
+    Tagger::start_artifact(surface);
+    fill_rect(
+        surface,
+        area.x,
+        area.y,
+        area.width,
+        area.height,
+        style.background,
+    );
+    if has_border {
+        let y = area.y + border.width / 2.0;
+        stroke_line(
+            surface,
+            (area.x, y),
+            (area.x + area.width, y),
+            border.width,
+            border.color,
+            border.style,
+        );
+    }
+    surface.end_tagged();
 }
 
 /// The page box (CSS Paged Media 3, section 3.1): its background over the whole page, the
@@ -898,7 +936,14 @@ pub fn render_html(html: &str, options: &RenderOptions) -> Result<RenderOutput, 
     let mut layout = layout_document(&doc, &tree, &mut text, &layout_options);
     // `target-counter()` needs the pages of its targets: lay out again with the pages
     // found, until they no longer change (the numbers can move line and page breaks).
-    if tree.uses_targets {
+    // So does a footnote counter reset by `@page` rules (per-page numbering).
+    let footnote_resets = doc.page_rules.iter().any(|r| {
+        r.declarations.iter().any(|d| {
+            d.name.eq_ignore_ascii_case("counter-reset")
+                && d.value.to_ascii_lowercase().contains("footnote")
+        })
+    });
+    if tree.uses_targets || footnote_resets {
         let mut known = crate::boxes::Targets::default();
         for _ in 0..3 {
             let found = targets(&doc, &tree, &layout);
