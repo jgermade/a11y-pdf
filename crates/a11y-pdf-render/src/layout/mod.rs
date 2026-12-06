@@ -21,6 +21,7 @@
 
 mod flex;
 mod margin;
+mod multicol;
 mod page;
 mod pieces;
 mod positioned;
@@ -39,7 +40,7 @@ use crate::css::PageRule;
 use crate::style::properties::{
     BorderStyle, BoxSizing, BreakBetween, BreakInside, Clear, Display, Float, Position,
 };
-use crate::style::values::{LengthPercentageAuto, MaxSize};
+use crate::style::values::{LengthPercentageAuto, MaxSize, Rgba};
 use crate::style::{ComputedStyle, StyledDocument};
 use crate::text::{
     AtomicSize, Line, LineBand, LineItem, TextContext, layout_paragraph, layout_paragraph_in,
@@ -85,6 +86,14 @@ pub enum FragmentKind {
     /// The static position of an absolutely positioned or fixed box, replaced by the
     /// box's fragments once layout is done (never present in a finished layout).
     Placeholder,
+    /// A column rule of a multi-column container (`column-rule`): a vertical line down
+    /// the middle of the rectangle.
+    ColumnRule {
+        /// Its color.
+        color: Rgba,
+        /// Its style.
+        style: BorderStyle,
+    },
 }
 
 /// A piece of a box on one page.
@@ -196,6 +205,7 @@ pub fn layout_document(
         flow.page_break(&doc.page_rules);
     }
     let footnote_calls = std::mem::take(&mut flow.footnote_calls);
+    let mut regions = std::mem::take(&mut flow.regions);
     let mut pages = flow.finish();
     // The flow is laid out at the first page's left margin: content on a page whose left
     // margin differs (mirrored `:left` / `:right` margins) moves to it. Positioned boxes
@@ -212,12 +222,17 @@ pub fn layout_document(
             }
         }
     }
+    for region in &mut regions {
+        if let Some(page) = pages.get(region.page) {
+            region.rect.x += page.geometry.area_left() - x0;
+        }
+    }
     let mut layout = PagedLayout {
         pages,
         running: Vec::new(),
         footnote_calls,
     };
-    engine.place_positioned(&mut layout);
+    engine.place_positioned(&mut layout, &regions);
     number_pages(doc, tree, &mut layout);
     layout
 }
@@ -306,6 +321,16 @@ fn start_page_name(tree: &BoxTree, id: BoxId) -> Option<String> {
             .iter()
             .find(|&&c| tree.get(c).is_in_flow_block_level())?;
     }
+}
+
+/// Whether a block-level box establishes a block formatting context (and so does not
+/// overlap floats).
+fn is_bfc_root(b: &crate::boxes::LayoutBox) -> bool {
+    matches!(
+        b.kind,
+        BoxKind::Table | BoxKind::Flex | BoxKind::Grid | BoxKind::TableCell
+    ) || b.style.display == Display::FlowRoot
+        || multicol::is_multicol(&b.style)
 }
 
 /// The used page name of a box: its `page` value, or its parent's (`auto`).
@@ -426,11 +451,36 @@ struct Flow {
     root_style: Option<ComputedStyle>,
     /// The page area width the open boxes are resolved against.
     resolved_width: f32,
+    /// For the flow of a multi-column container: its columns are its pages.
+    columns: Option<multicol::Columns>,
+    /// Breaks that had to violate `orphans` or `widows` because nothing else fit.
+    violations: u32,
+    /// The column boxes of the multi-column containers in the flow.
+    regions: Vec<multicol::Region>,
 }
 
 impl Flow {
+    /// The page area height of the page after the current one.
+    fn next_page_height(&self, page_rules: &[PageRule]) -> f32 {
+        if let Some(c) = &self.columns {
+            return c.rest;
+        }
+        page_context(
+            page_rules,
+            self.pages.len() + 1,
+            false,
+            self.next_name.as_deref(),
+            self.root_style.as_ref(),
+        )
+        .0
+        .content_height()
+    }
+
     /// The page area width of the page after the current one.
     fn next_page_width(&self, page_rules: &[PageRule]) -> f32 {
+        if let Some(c) = &self.columns {
+            return c.width;
+        }
         page_context(
             page_rules,
             self.pages.len() + 1,
@@ -444,6 +494,9 @@ impl Flow {
 
     /// The geometry of page `index` with the current page name.
     fn page_geometry(&self, page_rules: &[PageRule], index: usize, blank: bool) -> PageGeometry {
+        if let Some(c) = &self.columns {
+            return c.geometry(index);
+        }
         page_context(
             page_rules,
             index,
@@ -483,6 +536,9 @@ impl Flow {
             footnote_calls: Vec::new(),
             root_style: None,
             resolved_width: geometry.content_width(),
+            columns: None,
+            violations: 0,
+            regions: Vec::new(),
         }
     }
 
@@ -765,6 +821,20 @@ impl Flow {
         }
     }
 
+    /// Whether a `break-before`/`break-after` value forces a break in this flow: page
+    /// breaks always, column breaks between columns.
+    fn forces(&self, value: BreakBetween) -> bool {
+        match value {
+            BreakBetween::Page
+            | BreakBetween::Left
+            | BreakBetween::Right
+            | BreakBetween::Recto
+            | BreakBetween::Verso => true,
+            BreakBetween::Column => self.columns.is_some(),
+            _ => false,
+        }
+    }
+
     /// Applies a forced break waiting for content, if any.
     fn apply_pending_break(&mut self, page_rules: &[PageRule]) {
         let Some(kind) = self.pending_break.take() else {
@@ -778,11 +848,12 @@ impl Flow {
         }
         // Pages are 0-based; the first page is a right page.
         let index = self.pages.len();
-        let wrong_side = match kind {
-            BreakBetween::Left | BreakBetween::Verso => index.is_multiple_of(2),
-            BreakBetween::Right | BreakBetween::Recto => !index.is_multiple_of(2),
-            _ => false,
-        };
+        let wrong_side = self.columns.is_none()
+            && match kind {
+                BreakBetween::Left | BreakBetween::Verso => index.is_multiple_of(2),
+                BreakBetween::Right | BreakBetween::Recto => !index.is_multiple_of(2),
+                _ => false,
+            };
         if wrong_side {
             self.blank = true;
             self.geometry = self.page_geometry(page_rules, index, true);
@@ -829,7 +900,8 @@ impl Flow {
     /// a name other than the current page's forces a page break before the content; a
     /// page with no content yet takes the name (and the geometry that goes with it).
     fn set_page_name(&mut self, name: Option<String>, page_rules: &[PageRule]) {
-        if !self.fragmentable {
+        // Columns have no page names (the multi-column container is on one page).
+        if !self.fragmentable || self.columns.is_some() {
             return;
         }
         if name == self.name {
@@ -1048,6 +1120,21 @@ impl Engine<'_> {
 
     /// Min-content and max-content widths of a box's content box.
     fn intrinsic_content(&mut self, id: BoxId) -> (f32, f32) {
+        let (min, max) = self.intrinsic_content_of_children(id);
+        let s = &self.tree.get(id).style;
+        if !multicol::is_multicol(s) {
+            return (min, max);
+        }
+        // A multi-column container: its columns side by side (CSS Multi-column 1,
+        // section 3.4), as wide as the content or `column-width`.
+        let n = s.column_count.unwrap_or(1).max(1) as f32;
+        let gap = s.column_gap.map_or(s.font_size, |g| g.resolve(0.0));
+        let column = |w: f32| s.column_width.map_or(w, |cw| cw.max(w));
+        let row = |w: f32| n * column(w) + (n - 1.0) * gap;
+        (row(min), row(max))
+    }
+
+    fn intrinsic_content_of_children(&mut self, id: BoxId) -> (f32, f32) {
         let b = self.tree.get(id);
         if b.kind == BoxKind::Table {
             return self.table_intrinsic(id);
@@ -1373,14 +1460,7 @@ impl Engine<'_> {
         let shrink = b.is_inline_level() || b.is_out_of_flow();
 
         // Breaks before the box.
-        if matches!(
-            s.break_before,
-            BreakBetween::Page
-                | BreakBetween::Left
-                | BreakBetween::Right
-                | BreakBetween::Recto
-                | BreakBetween::Verso
-        ) {
+        if flow.forces(s.break_before) {
             flow.pending_break = Some(s.break_before);
         }
         flow.apply_pending_break(self.page_rules);
@@ -1485,7 +1565,10 @@ impl Engine<'_> {
             flow.y += top_edge;
         }
 
-        if self.has_inline_content(id) {
+        // Margin boxes are not multi-column containers.
+        if multicol::is_multicol(&s) && self.tree.margin_box(id).is_none() {
+            self.layout_multicol(flow, id, content_x, h.content);
+        } else if self.has_inline_content(id) {
             self.layout_lines(flow, id, content_x, h.content);
         } else {
             let children: Vec<BoxId> = b.children.clone();
@@ -1501,10 +1584,7 @@ impl Engine<'_> {
                     self.layout_out_of_flow(flow, c, content_x, content_width);
                     continue;
                 }
-                let root = matches!(
-                    child.kind,
-                    BoxKind::Table | BoxKind::Flex | BoxKind::Grid | BoxKind::TableCell
-                ) || child.style.display == Display::FlowRoot;
+                let root = is_bfc_root(child);
                 // Block formatting context roots do not overlap floats.
                 let (cx, cw) = if root {
                     flow.beside_floats(content_x, content_width, child.style.clear)
@@ -1658,15 +1738,31 @@ impl Engine<'_> {
         }
     }
 
+    /// The forced break before (or after) box `id` in `flow`: its own, or that of its
+    /// first (last) in-flow block-level child, which propagates to it.
+    fn edge_break(&self, flow: &Flow, id: BoxId, after: bool) -> Option<BreakBetween> {
+        let mut b = Some(id);
+        while let Some(i) = b {
+            let s = &self.tree.get(i).style;
+            let v = if after { s.break_after } else { s.break_before };
+            if flow.forces(v) {
+                return Some(v);
+            }
+            let mut children = self.tree.get(i).children.iter().copied().filter(|&c| {
+                let k = self.tree.get(c);
+                !k.is_out_of_flow() && !k.is_inline_level()
+            });
+            b = if after {
+                children.next_back()
+            } else {
+                children.next()
+            };
+        }
+        None
+    }
+
     fn after_break(&self, flow: &mut Flow, s: &ComputedStyle) {
-        if matches!(
-            s.break_after,
-            BreakBetween::Page
-                | BreakBetween::Left
-                | BreakBetween::Right
-                | BreakBetween::Recto
-                | BreakBetween::Verso
-        ) {
+        if flow.forces(s.break_after) {
             flow.pending_break = Some(s.break_after);
         }
     }
@@ -1886,6 +1982,9 @@ impl Engine<'_> {
                     if take == 0 && !flow.placed {
                         // Nothing else can be done on an empty page.
                         take = fit.max(1);
+                        if take < n - i {
+                            flow.violations += 1;
+                        }
                     }
                     count = take;
                 }
@@ -2129,6 +2228,9 @@ fn dump_fragment(
         }
         FragmentKind::Placeholder => {
             let _ = write!(out, "Placeholder");
+        }
+        FragmentKind::ColumnRule { .. } => {
+            let _ = write!(out, "ColumnRule");
         }
         FragmentKind::Box => {
             let b = tree.get(f.id);

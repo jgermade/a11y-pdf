@@ -29,9 +29,10 @@ pub fn expand(name: &str, value: &str) -> Option<Vec<(String, String)>> {
             }
             out
         }
-        "border-top" | "border-right" | "border-bottom" | "border-left" => {
+        "border-top" | "border-right" | "border-bottom" | "border-left" | "column-rule" => {
             border_side(name, &parts, global, value)?
         }
+        "columns" => columns(&parts, global, value)?,
         "border-block" | "border-inline" => {
             let sides = if name == "border-block" {
                 ["top", "bottom"]
@@ -250,6 +251,41 @@ fn border_side(
         (
             names[2].clone(),
             col.unwrap_or_else(|| "currentcolor".into()),
+        ),
+    ])
+}
+
+/// `columns`: a `column-width` and a `column-count`, in any order, each may be `auto`.
+fn columns(parts: &[String], global: bool, value: &str) -> Option<Vec<(String, String)>> {
+    if global {
+        return Some(vec![
+            ("column-width".into(), value.to_owned()),
+            ("column-count".into(), value.to_owned()),
+        ]);
+    }
+    if parts.is_empty() || parts.len() > 2 {
+        return Some(Vec::new());
+    }
+    let (mut width, mut count) = (None, None);
+    for p in parts {
+        if p.eq_ignore_ascii_case("auto") {
+            continue;
+        } else if count.is_none() && p.parse::<u32>().is_ok() {
+            count = Some(p.clone());
+        } else if width.is_none() && is_length(p) {
+            width = Some(p.clone());
+        } else {
+            return Some(Vec::new());
+        }
+    }
+    Some(vec![
+        (
+            "column-width".into(),
+            width.unwrap_or_else(|| "auto".into()),
+        ),
+        (
+            "column-count".into(),
+            count.unwrap_or_else(|| "auto".into()),
         ),
     ])
 }

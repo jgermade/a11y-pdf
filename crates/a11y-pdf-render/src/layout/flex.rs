@@ -308,7 +308,7 @@ impl<'e, 'a> Tree<'e, 'a> {
             t.align_content = content_align(s.align_content);
             t.justify_content = content_align(s.justify_content);
             t.gap = taffy::Size {
-                width: self.lp(s.column_gap),
+                width: self.lp(s.column_gap.unwrap_or(LengthPercentage::ZERO)),
                 height: self.lp(s.row_gap),
             };
             t.flex_direction = match s.flex_direction {
@@ -699,6 +699,7 @@ fn pieces(mut items: Vec<Fragment>, head: f32) -> (Vec<Piece>, f32) {
             gap_before: (top - previous).max(0.0),
             height: bottom - top,
             fragments: group,
+            break_before: None,
         });
         previous = previous.max(bottom);
     }
@@ -752,21 +753,30 @@ impl Engine<'_> {
             (tree.items(0, x, 0.0), out.size.height)
         };
 
-        if matches!(
-            s.break_before,
-            BreakBetween::Page
-                | BreakBetween::Left
-                | BreakBetween::Right
-                | BreakBetween::Recto
-                | BreakBetween::Verso
-        ) {
-            flow.pending_break = Some(s.break_before);
+        // Forced breaks before and after items apply between the pieces (flex lines,
+        // grid rows) they start and end; those of the first piece apply before the
+        // container (CSS Flexbox 1, section 12).
+        let (mut pieces, bottom) = pieces(items, head);
+        let mut after = None;
+        for piece in &mut pieces {
+            let items = || piece.fragments.iter().map(|f| f.id);
+            piece.break_before = items()
+                .find_map(|i| self.edge_break(flow, i, false))
+                .or(after);
+            after = items().find_map(|i| self.edge_break(flow, i, true));
+        }
+        let before = pieces
+            .first_mut()
+            .and_then(|p| p.break_before.take())
+            .filter(|_| !flow.forces(s.break_before))
+            .unwrap_or(s.break_before);
+        if flow.forces(before) {
+            flow.pending_break = Some(before);
         }
         flow.apply_pending_break(self.page_rules);
         flow.margin.add(lpa(&s.margin_top, cb_width).unwrap_or(0.0));
         self.clear_floats(flow, &s);
 
-        let (pieces, bottom) = pieces(items, head);
         if flow.fragmentable && flow.placed {
             let avoid_inside = !matches!(s.break_inside, BreakInside::Auto);
             let avoid_after =
@@ -828,6 +838,11 @@ impl Engine<'_> {
         });
         flow.margin
             .add(lpa(&s.margin_bottom, cb_width).unwrap_or(0.0));
-        self.after_break(flow, &s);
+        let after = after.filter(|_| !flow.forces(s.break_after));
+        if let Some(b) = after {
+            flow.pending_break = Some(b);
+        } else {
+            self.after_break(flow, &s);
+        }
     }
 }

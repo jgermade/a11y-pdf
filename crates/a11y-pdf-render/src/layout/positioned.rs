@@ -14,6 +14,8 @@
 
 use std::collections::VecDeque;
 
+use super::multicol::Region;
+use super::pieces::split;
 use super::{
     Engine, Flow, Fragment, FragmentKind, PagedLayout, Rect, border_widths, definite_height, lpa,
     paddings,
@@ -30,15 +32,15 @@ struct Pending {
     /// Static position.
     x: f32,
     y: f32,
-    /// Whether it is inside a repeated copy.
-    repeated: bool,
+    /// The outermost repeated copy it is inside, if any.
+    repeated: Option<BoxId>,
 }
 
 /// Removes the placeholders below `fragments`, collecting them.
 fn take_placeholders(
     fragments: &mut Vec<Fragment>,
     page: usize,
-    repeated: bool,
+    repeated: Option<BoxId>,
     out: &mut Vec<Pending>,
 ) {
     let mut i = 0;
@@ -54,7 +56,7 @@ fn take_placeholders(
             });
             continue;
         }
-        let rep = repeated || fragments[i].repeated;
+        let rep = repeated.or(fragments[i].repeated.then_some(fragments[i].id));
         take_placeholders(&mut fragments[i].children, page, rep, out);
         i += 1;
     }
@@ -78,7 +80,7 @@ fn find_fragment(layout: &PagedLayout, id: BoxId) -> Option<(usize, Rect)> {
 
 impl Engine<'_> {
     /// Applies relative offsets, then places absolutely positioned and fixed boxes.
-    pub(super) fn place_positioned(&mut self, layout: &mut PagedLayout) {
+    pub(super) fn place_positioned(&mut self, layout: &mut PagedLayout, regions: &[Region]) {
         let mut pending = Vec::new();
         for (index, page) in layout.pages.iter_mut().enumerate() {
             let (w, h) = (
@@ -88,18 +90,26 @@ impl Engine<'_> {
             for f in &mut page.fragments {
                 self.offset_relative(f, w, h);
             }
-            take_placeholders(&mut page.fragments, index, false, &mut pending);
+            take_placeholders(&mut page.fragments, index, None, &mut pending);
         }
         let mut queue: VecDeque<Pending> = pending.into();
         while let Some(p) = queue.pop_front() {
             // Running elements are only shown in page-margin boxes ([`super::margin`]).
             if self.tree.get(p.id).style.position == Position::Running {
-                if !p.repeated {
+                if p.repeated.is_none() {
                     layout.running.push((p.page, p.id));
                 }
                 continue;
             }
             let fixed = self.tree.get(p.id).style.position == Position::Fixed;
+            // An absolutely positioned box in a repeated copy (a table header or footer)
+            // is repeated only when its containing block is repeated with it.
+            if !fixed
+                && let Some(root) = p.repeated
+                && !self.containing_block_inside(p.id, root)
+            {
+                continue;
+            }
             let placed: Vec<(usize, Fragment)> = if fixed {
                 (0..layout.pages.len())
                     .map(|index| {
@@ -111,7 +121,7 @@ impl Engine<'_> {
                             height: g.content_height(),
                         };
                         let mut f = self.place_absolute(p.id, cb, (p.x, p.y));
-                        f.repeated = p.repeated || index != p.page;
+                        f.repeated = p.repeated.is_some() || index != p.page;
                         (index, f)
                     })
                     .collect()
@@ -122,8 +132,8 @@ impl Engine<'_> {
                     && matches!(s.bottom, LengthPercentageAuto::Auto);
                 let page = if vertical_static { p.page } else { page };
                 let mut f = self.place_absolute(p.id, cb, (p.x, p.y));
-                f.repeated = p.repeated;
-                vec![(page, f)]
+                f.repeated = p.repeated.is_some();
+                self.through_columns(regions, p.id, page, cb, f)
             };
             for (index, mut f) in placed {
                 let Some(page) = layout.pages.get_mut(index) else {
@@ -134,7 +144,7 @@ impl Engine<'_> {
                     self.offset_relative(c, w, h);
                 }
                 let mut nested = Vec::new();
-                let repeated = f.repeated;
+                let repeated = f.repeated.then_some(p.repeated.unwrap_or(f.id));
                 let mut one = vec![f];
                 take_placeholders(&mut one[0].children, index, repeated, &mut nested);
                 queue.extend(nested);
@@ -169,6 +179,110 @@ impl Engine<'_> {
     /// The containing block of an absolutely positioned box: the padding box of the
     /// first fragment of its nearest positioned ancestor that has one, or the page area
     /// of the first page.
+    /// An absolutely positioned box whose containing block (`cb`, on `page`) is in the
+    /// columns of a multi-column container: the part below the column continues at the
+    /// top of the next column (CSS Positioned Layout 3, section 4.3).
+    fn through_columns(
+        &self,
+        regions: &[Region],
+        id: BoxId,
+        page: usize,
+        cb: Rect,
+        f: Fragment,
+    ) -> Vec<(usize, Fragment)> {
+        // The innermost multi-column container around the containing block.
+        let mut cur = self.containing_box(id);
+        let container = loop {
+            let Some(c) = cur else {
+                return vec![(page, f)];
+            };
+            if regions.iter().any(|g| g.container == c) {
+                break c;
+            }
+            cur = self.tree.get(c).parent;
+        };
+        let columns: Vec<&Region> = regions
+            .iter()
+            .filter(|g| g.container == container)
+            .collect();
+        let inside = |g: &Region, x: f32, y: f32| {
+            g.page == page
+                && x >= g.rect.x - 0.01
+                && x <= g.rect.x + g.rect.width + 0.01
+                && y >= g.rect.y - 0.01
+                && y < g.rect.y + g.rect.height
+        };
+        let Some(k) = columns.iter().position(|g| inside(g, cb.x, cb.y)) else {
+            return vec![(page, f)];
+        };
+        // The top of the box in the content of the container, and its column.
+        let top = columns[k].start + (f.rect.y - columns[k].rect.y);
+        let Some(mut j) = columns
+            .iter()
+            .rposition(|g| g.start <= top + 0.01)
+            .filter(|&j| j >= k)
+        else {
+            return vec![(page, f)];
+        };
+        let mut f = f;
+        f.translate(
+            columns[j].rect.x - columns[k].rect.x,
+            columns[j].rect.y + (top - columns[j].start) - f.rect.y,
+        );
+        let mut out = Vec::new();
+        let mut rest = vec![f];
+        loop {
+            let g = columns[j];
+            let bottom = g.rect.y + g.rect.height;
+            let Some(next) = columns.get(j + 1) else {
+                break;
+            };
+            if super::pieces::bottom_of(&rest) <= bottom + 0.01 {
+                break;
+            }
+            let (first, mut below) = split(rest, bottom);
+            out.extend(first.into_iter().map(|f| (g.page, f)));
+            for f in &mut below {
+                f.translate(next.rect.x - g.rect.x, next.rect.y - bottom);
+            }
+            rest = below;
+            j += 1;
+        }
+        out.extend(rest.into_iter().map(|f| (columns[j].page, f)));
+        out
+    }
+
+    /// The containing block box of absolutely positioned box `id`: its nearest
+    /// positioned ancestor that is not inline.
+    fn containing_box(&self, id: BoxId) -> Option<BoxId> {
+        let mut cur = self.tree.get(id).parent;
+        let mut positioned = false;
+        while let Some(a) = cur {
+            let b = self.tree.get(a);
+            positioned |= b.style.position != Position::Static;
+            if positioned && b.kind != BoxKind::Inline {
+                return Some(a);
+            }
+            cur = b.parent;
+        }
+        None
+    }
+
+    /// Whether the containing block of absolutely positioned box `id` (its nearest
+    /// positioned ancestor) is `root` or inside it.
+    fn containing_block_inside(&self, id: BoxId, root: BoxId) -> bool {
+        let mut cur = self.tree.get(id).parent;
+        let mut positioned = false;
+        while let Some(a) = cur {
+            if a == root {
+                return positioned || self.tree.get(a).style.position != Position::Static;
+            }
+            positioned |= self.tree.get(a).style.position != Position::Static;
+            cur = self.tree.get(a).parent;
+        }
+        false
+    }
+
     fn containing_block(&self, layout: &PagedLayout, id: BoxId) -> (usize, Rect) {
         let mut cur = self.tree.get(id).parent;
         let mut positioned = false;

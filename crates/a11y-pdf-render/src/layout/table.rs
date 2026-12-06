@@ -9,13 +9,13 @@
 
 use super::pieces::{Piece, bottom_of};
 use super::{
-    BreakBetween, BreakInside, Edges, Engine, Flow, Fragment, FragmentKind, Open, Rect,
-    border_widths, definite_height, lpa, paddings,
+    BreakInside, Edges, Engine, Flow, Fragment, FragmentKind, Open, Rect, border_widths,
+    definite_height, lpa, paddings,
 };
 use crate::boxes::{BoxId, BoxKind};
 use crate::style::ComputedStyle;
 use crate::style::properties::{
-    BorderCollapse, BoxSizing, CaptionSide, Display, TableLayout, VerticalAlign,
+    BorderCollapse, BoxSizing, BreakBetween, CaptionSide, Display, TableLayout, VerticalAlign,
 };
 use crate::style::values::LengthPercentageAuto;
 
@@ -450,6 +450,65 @@ impl Engine<'_> {
         f
     }
 
+    /// The break before (or after) table `id`: its own, or a forced break of its first
+    /// (last) row, of a cell of that row or of the first (last) box in a cell, which
+    /// propagates to the table (CSS Fragmentation 3, section 3.1).
+    fn table_break(&self, flow: &Flow, id: BoxId, after: bool) -> BreakBetween {
+        let value = |b: BoxId| {
+            let s = &self.tree.get(b).style;
+            if after { s.break_after } else { s.break_before }
+        };
+        let own = value(id);
+        if flow.forces(own) {
+            return own;
+        }
+        let in_flow = |b: BoxId| {
+            let mut c: Vec<BoxId> = self
+                .tree
+                .get(b)
+                .children
+                .iter()
+                .copied()
+                .filter(|&c| {
+                    let k = self.tree.get(c);
+                    !k.is_out_of_flow() && !k.is_inline_level()
+                })
+                .collect();
+            if after {
+                c.reverse();
+            }
+            c
+        };
+        let rows: Vec<BoxId> = in_flow(id)
+            .into_iter()
+            .flat_map(|c| match self.tree.get(c).kind {
+                BoxKind::TableRowGroup => in_flow(c)
+                    .into_iter()
+                    .filter(|&r| self.tree.get(r).kind == BoxKind::TableRow)
+                    .collect(),
+                BoxKind::TableRow => vec![c],
+                _ => Vec::new(),
+            })
+            .collect();
+        let Some(&row) = rows.first() else {
+            return own;
+        };
+        let mut candidates = vec![row];
+        for cell in in_flow(row) {
+            // The cell, then the chain of its first (last) boxes.
+            let mut b = Some(cell);
+            while let Some(c) = b {
+                candidates.push(c);
+                b = in_flow(c).first().copied();
+            }
+        }
+        candidates
+            .into_iter()
+            .map(value)
+            .find(|&v| flow.forces(v))
+            .unwrap_or(own)
+    }
+
     /// Lays out a table box (and its captions) into the flow.
     pub(super) fn layout_table(
         &mut self,
@@ -635,6 +694,34 @@ impl Engine<'_> {
             }
         }
 
+        // A definite table height is a minimum: the rows grow to fill it.
+        if let Some(height) = definite_height(&s.height)
+            && rows > 0
+        {
+            let edges = border.top + border.bottom + padding.top + padding.bottom;
+            let outer = match s.box_sizing {
+                BoxSizing::ContentBox if !collapse => height + edges,
+                _ => height,
+            };
+            let ends = if collapse {
+                hlines.last().copied().unwrap_or(0.0)
+            } else {
+                vs * 2.0
+            };
+            let grid_h = inner(0, rows, &row_h) + ends + if collapse { hlines[0] } else { 0.0 };
+            let extra = outer - edges - grid_h;
+            if extra > 0.0 {
+                let sum: f32 = row_h.iter().sum();
+                for h in row_h.iter_mut() {
+                    *h += if sum > 0.0 {
+                        extra * *h / sum
+                    } else {
+                        extra / rows as f32
+                    };
+                }
+            }
+        }
+
         // Row tops, relative to the top of the grid (after the table's top edge).
         let mut row_top = Vec::with_capacity(rows + 1);
         let mut y = 0.0;
@@ -748,6 +835,7 @@ impl Engine<'_> {
                     gap_before: 0.0,
                     height: height.max(bottom_of(&fragments)),
                     fragments,
+                    break_before: None,
                 },
             ));
             r = end + 1;
@@ -764,15 +852,9 @@ impl Engine<'_> {
         let tail = tail_grid + padding.bottom + border.bottom;
 
         // Into the flow: breaks and margins before the table.
-        if matches!(
-            s.break_before,
-            BreakBetween::Page
-                | BreakBetween::Left
-                | BreakBetween::Right
-                | BreakBetween::Recto
-                | BreakBetween::Verso
-        ) {
-            flow.pending_break = Some(s.break_before);
+        let before = self.table_break(flow, id, false);
+        if flow.forces(before) {
+            flow.pending_break = Some(before);
         }
         flow.apply_pending_break(self.page_rules);
         flow.margin.add(lpa(&s.margin_top, cb_width).unwrap_or(0.0));
@@ -858,6 +940,9 @@ impl Engine<'_> {
         }
         flow.margin
             .add(lpa(&s.margin_bottom, cb_width).unwrap_or(0.0));
-        self.after_break(flow, &s);
+        let after = self.table_break(flow, id, true);
+        if flow.forces(after) {
+            flow.pending_break = Some(after);
+        }
     }
 }

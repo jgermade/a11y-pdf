@@ -3,6 +3,7 @@
 //! and footers.
 
 use super::{Engine, Flow, Fragment, FragmentKind, Rect};
+use crate::style::properties::BreakBetween;
 
 /// Content laid out together, positioned from its top: rows joined by row-spanning
 /// cells, a flex line, the grid items that share rows.
@@ -12,6 +13,8 @@ pub(super) struct Piece {
     pub gap_before: f32,
     pub height: f32,
     pub fragments: Vec<Fragment>,
+    /// A forced break before the piece, propagated from its items.
+    pub break_before: Option<BreakBetween>,
 }
 
 /// The border box of a fragment list: its height from 0.
@@ -39,7 +42,7 @@ impl Fragment {
 
 /// Splits fragments (positioned from 0) at `cut`: what ends above the cut, and what
 /// continues below it. Lines and other leaves that straddle the cut move down whole.
-fn split(fragments: Vec<Fragment>, cut: f32) -> (Vec<Fragment>, Vec<Fragment>) {
+pub(super) fn split(fragments: Vec<Fragment>, cut: f32) -> (Vec<Fragment>, Vec<Fragment>) {
     let mut first = Vec::new();
     let mut rest = Vec::new();
     for f in fragments {
@@ -152,6 +155,20 @@ impl Engine<'_> {
         for piece in body {
             let mut piece = piece;
             let mut gap = piece.gap_before;
+            if let Some(b) = piece.break_before
+                && flow.fragmentable
+                && body_on_page
+            {
+                for p in footer {
+                    place(flow, p, true);
+                }
+                flow.pending_break = Some(b);
+                flow.apply_pending_break(self.page_rules);
+                for p in header {
+                    place(flow, p, true);
+                }
+                gap = 0.0;
+            }
             loop {
                 let fits = flow.y + gap + piece.height + footer_h <= flow.limit + 0.01;
                 if !flow.fragmentable || fits {
@@ -184,8 +201,10 @@ impl Engine<'_> {
                 flow.y += gap;
                 gap = 0.0;
                 let cut = (flow.limit - flow.y - footer_h).max(0.0);
+                // Without lines, the boxes split anywhere, as empty blocks do.
+                let boxes_only = !has_leaf(&piece.fragments);
                 let (first, mut rest) = split(piece.fragments.clone(), cut);
-                if !has_leaf(&first) {
+                if !has_leaf(&first) && !(boxes_only && cut > 0.01) {
                     if fresh {
                         // Not even a line fits on an empty page: place it whole.
                         place(flow, &piece, false);
@@ -196,7 +215,7 @@ impl Engine<'_> {
                     body_on_page = false;
                     continue;
                 }
-                if !has_leaf(&rest) {
+                if !has_leaf(&rest) && !boxes_only {
                     // Only the bottom padding and border do not fit: keep it whole.
                     place(flow, &piece, false);
                     body_on_page = true;
@@ -208,6 +227,7 @@ impl Engine<'_> {
                         gap_before: 0.0,
                         height: cut,
                         fragments: first,
+                        break_before: None,
                     },
                     false,
                 );
@@ -216,6 +236,7 @@ impl Engine<'_> {
                     gap_before: 0.0,
                     height: bottom_of(&rest),
                     fragments: rest,
+                    break_before: None,
                 };
                 next_page(self, flow);
                 body_on_page = false;

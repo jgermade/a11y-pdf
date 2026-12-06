@@ -425,6 +425,28 @@ keywords! {
 }
 
 keywords! {
+    /// `column-fill`.
+    ColumnFill {
+        /// `balance`.
+        Balance = "balance",
+        /// `balance-all`.
+        BalanceAll = "balance-all",
+        /// `auto`.
+        Auto = "auto",
+    }
+}
+
+keywords! {
+    /// `column-span`.
+    ColumnSpan {
+        /// `none`.
+        None = "none",
+        /// `all`.
+        All = "all",
+    }
+}
+
+keywords! {
     /// `border-collapse`.
     BorderCollapse {
         /// `separate`.
@@ -1136,6 +1158,42 @@ fn gap<'i>(input: &mut Parser<'i>, ctx: &ComputeContext) -> PResult<LengthPercen
     non_negative_lp(input, ctx)
 }
 
+/// `column-gap`: `normal` (`None`) is 0 in flex and grid containers and 1em in
+/// multi-column ones.
+fn column_gap<'i>(
+    input: &mut Parser<'i>,
+    ctx: &ComputeContext,
+) -> PResult<Option<LengthPercentage>> {
+    if input
+        .try_parse(|i| i.expect_ident_matching("normal"))
+        .is_ok()
+    {
+        return Ok(None);
+    }
+    non_negative_lp(input, ctx).map(Some)
+}
+
+/// `column-count`: `auto` or a positive integer.
+fn column_count<'i>(input: &mut Parser<'i>, ctx: &ComputeContext) -> PResult<Option<u32>> {
+    if input.try_parse(|i| i.expect_ident_matching("auto")).is_ok() {
+        return Ok(None);
+    }
+    positive_integer(input, ctx).map(Some)
+}
+
+/// `column-width`: `auto` or a non-negative length.
+fn column_width<'i>(input: &mut Parser<'i>, ctx: &ComputeContext) -> PResult<Option<f32>> {
+    if input.try_parse(|i| i.expect_ident_matching("auto")).is_ok() {
+        return Ok(None);
+    }
+    let v = non_negative_lp(input, ctx)?;
+    if v.has_percentage() {
+        err()
+    } else {
+        Ok(Some(v.px))
+    }
+}
+
 /// `justify-items`: `legacy` behaves as `normal` (it only matters for `text-align`
 /// values this engine does not have).
 fn justify_items<'i>(input: &mut Parser<'i>, ctx: &ComputeContext) -> PResult<ItemAlign> {
@@ -1326,7 +1384,16 @@ longhands! {
     "align-items" => align_items: ItemAlign = ItemAlign::Normal, false, ItemAlign::parse;
     "align-self" => align_self: ItemAlign = ItemAlign::Normal, false, ItemAlign::parse;
     "row-gap" => row_gap: LengthPercentage = LengthPercentage::ZERO, false, gap;
-    "column-gap" => column_gap: LengthPercentage = LengthPercentage::ZERO, false, gap;
+    "column-gap" => column_gap: Option<LengthPercentage> = None, false, column_gap;
+    "column-count" => column_count: Option<u32> = None, false, column_count;
+    "column-width" => column_width: Option<f32> = None, false, column_width;
+    "column-fill" => column_fill: ColumnFill = ColumnFill::Balance, false, ColumnFill::parse;
+    "column-span" => column_span: ColumnSpan = ColumnSpan::None, false, ColumnSpan::parse;
+    "column-rule-width" => column_rule_width: f32 = 3.0, false, border_width;
+    "column-rule-style" => column_rule_style: BorderStyle = BorderStyle::None, false, BorderStyle::parse;
+    "column-rule-color" => column_rule_color: Option<Rgba> = None, false, |i: &mut Parser, c: &ComputeContext| {
+        if i.try_parse(|i| i.expect_ident_matching("currentcolor")).is_ok() { Ok(None) } else { rgba(i, c).map(Some) }
+    };
     "justify-items" => justify_items: ItemAlign = ItemAlign::Normal, false, justify_items;
     "justify-self" => justify_self: ItemAlign = ItemAlign::Normal, false, ItemAlign::parse;
     "grid-template-columns" => grid_template_columns: TrackList = TrackList::default(), false, grid::track_list;

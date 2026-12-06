@@ -239,7 +239,7 @@ fn shorthands() {
         "flex: 1 sets a basis of 0%"
     );
     assert_eq!(x.row_gap, LengthPercentage::px(4.0));
-    assert_eq!(x.column_gap, LengthPercentage::px(8.0));
+    assert_eq!(x.column_gap, Some(LengthPercentage::px(8.0)));
     // Flex items are blockified.
     assert_eq!(style(&s, "item").display, Display::Block);
 }
@@ -429,4 +429,11 @@ fn viewport_units_and_media_features_use_the_page_area_of_page_rules() {
         panic!("a length")
     };
     assert!((h.px - 257.0 * 96.0 / 25.4).abs() < 0.01);
+}
+
+#[test]
+fn style_sheets_in_cdata_sections_apply() {
+    // XHTML documents wrap style sheets in CDATA sections.
+    let s = styled("<style><![CDATA[ #a { width: 7px } ]]></style><div id=a></div>");
+    assert_eq!(style(&s, "a").width, px(7.0));
 }

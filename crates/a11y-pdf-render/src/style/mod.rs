@@ -288,7 +288,8 @@ fn collect_author_sheets(
         if e.is_html("style") {
             let css_type = e.attr("type").unwrap_or("text/css").trim();
             if (css_type.is_empty() || css_type.eq_ignore_ascii_case("text/css")) && media_ok(e) {
-                let sheet = Stylesheet::parse(&doc.text_content(id), &options.media);
+                let text = doc.text_content(id);
+                let sheet = Stylesheet::parse(strip_cdata(&text), &options.media);
                 push_with_imports(sheet, options, diagnostics, &mut sheets, 0);
             }
         } else if e.is_html("link")
@@ -946,5 +947,18 @@ impl RuleIndex {
         out.sort_unstable();
         out.dedup();
         out
+    }
+}
+
+/// The text of a `<style>` element without the CDATA section markers that XHTML
+/// documents wrap it in (`<![CDATA[ ... ]]>`), which an XML parser would remove.
+fn strip_cdata(text: &str) -> &str {
+    let trimmed = text.trim();
+    match trimmed
+        .strip_prefix("<![CDATA[")
+        .and_then(|t| t.strip_suffix("]]>"))
+    {
+        Some(inner) => inner,
+        None => text,
     }
 }

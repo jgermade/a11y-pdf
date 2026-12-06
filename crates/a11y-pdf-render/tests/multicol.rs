@@ -1,0 +1,181 @@
+//! Multi-column layout and fragmentation in columns.
+#![cfg(any(feature = "noto", feature = "dejavu"))]
+
+use a11y_pdf_render::boxes::{BoxTree, build_box_tree};
+use a11y_pdf_render::dom::Document;
+use a11y_pdf_render::layout::{
+    Fragment, FragmentKind, LayoutOptions, PagedLayout, layout_document,
+};
+use a11y_pdf_render::style::{StyleOptions, StyledDocument, style_document};
+use a11y_pdf_render::text::{FontDb, TextContext};
+
+const PAGE: &str = "<style>@page { size: 400px 300px; margin: 50px }
+    body { margin: 0; font: 10px/20px sans-serif }
+    p { margin: 0 }</style>";
+
+fn run(html: &str) -> (StyledDocument, BoxTree, PagedLayout) {
+    let s = style_document(
+        Document::parse(&format!("{PAGE}{html}")),
+        &StyleOptions::default(),
+    );
+    let tree = build_box_tree(&s);
+    let mut cx = TextContext::new(FontDb::new());
+    let layout = layout_document(&s, &tree, &mut cx, &LayoutOptions::default());
+    (s, tree, layout)
+}
+
+/// The page and border box of every fragment of the elements with this id prefix.
+fn boxes(html: &str, prefix: &str) -> Vec<(String, usize, f32, f32, f32, f32)> {
+    let (s, tree, layout) = run(html);
+    fn walk(
+        f: &Fragment,
+        page: usize,
+        s: &StyledDocument,
+        tree: &BoxTree,
+        prefix: &str,
+        out: &mut Vec<(String, usize, f32, f32, f32, f32)>,
+    ) {
+        if matches!(f.kind, FragmentKind::Box)
+            && let Some(id) = tree
+                .get(f.id)
+                .node
+                .and_then(|n| s.document.element(n))
+                .and_then(|e| e.attr("id"))
+            && id.starts_with(prefix)
+        {
+            let r = f.rect;
+            out.push((id.to_string(), page, r.x, r.y, r.width, r.height));
+        }
+        for c in &f.children {
+            walk(c, page, s, tree, prefix, out);
+        }
+    }
+    let mut out = Vec::new();
+    for (i, p) in layout.pages.iter().enumerate() {
+        for f in &p.fragments {
+            walk(f, i, &s, &tree, prefix, &mut out);
+        }
+    }
+    out
+}
+
+fn column_rules(layout: &PagedLayout) -> usize {
+    fn count(f: &Fragment) -> usize {
+        usize::from(matches!(f.kind, FragmentKind::ColumnRule { .. }))
+            + f.children.iter().map(count).sum::<usize>()
+    }
+    layout
+        .pages
+        .iter()
+        .flat_map(|p| &p.fragments)
+        .map(count)
+        .sum()
+}
+
+#[test]
+fn content_is_balanced_between_the_columns() {
+    let html = r#"<div id="m" style="columns: 2; column-gap: 0; width: 200px">
+        <p id="p1">x</p><p id="p2">x</p><p id="p3">x</p><p id="p4">x</p></div>"#;
+    let p = boxes(html, "p");
+    let at: Vec<(f32, f32)> = p.iter().map(|b| (b.2, b.3)).collect();
+    assert_eq!(
+        at,
+        [(50.0, 50.0), (50.0, 70.0), (150.0, 50.0), (150.0, 70.0)]
+    );
+    let m = boxes(html, "m");
+    assert_eq!(m[0].5, 40.0, "{m:?}");
+}
+
+#[test]
+fn column_count_width_and_gap() {
+    // Columns of at least 90px with a 10px gap in 300px: three of 93.33px.
+    let html = r#"<div style="column-width: 90px; column-gap: 10px; width: 300px">
+        <p id="p1">x</p><p id="p2">x</p><p id="p3">x</p></div>"#;
+    let p = boxes(html, "p");
+    let x: Vec<f32> = p.iter().map(|b| b.2.round()).collect();
+    assert_eq!(x, [50.0, 153.0, 257.0]);
+    assert!(p.iter().all(|b| (b.4 - 93.33).abs() < 0.01), "{p:?}");
+}
+
+#[test]
+fn column_fill_auto_fills_columns_in_turn() {
+    let html = r#"<div style="columns: 2; column-gap: 0; column-fill: auto; height: 60px; width: 200px">
+        <p id="p1">x</p><p id="p2">x</p><p id="p3">x</p><p id="p4">x</p></div>"#;
+    let x: Vec<f32> = boxes(html, "p").iter().map(|b| b.2).collect();
+    assert_eq!(x, [50.0, 50.0, 50.0, 150.0]);
+}
+
+#[test]
+fn columns_continue_on_the_next_page() {
+    // A page area 200px tall: 10 paragraphs a column, 20 a page.
+    let ps: String = (0..25).map(|i| format!(r#"<p id="p{i}">x</p>"#)).collect();
+    let html = format!(r#"<div style="columns: 2; column-gap: 0; width: 200px">{ps}</div>"#);
+    let p = boxes(&html, "p");
+    assert_eq!((p[9].1, p[9].2, p[9].3), (0, 50.0, 230.0));
+    assert_eq!((p[10].1, p[10].2, p[10].3), (0, 150.0, 50.0));
+    assert_eq!((p[20].1, p[20].2, p[20].3), (1, 50.0, 50.0));
+}
+
+#[test]
+fn rules_go_between_columns_with_content() {
+    let html = r#"<div style="columns: 3; column-rule: 2px solid black; width: 300px">
+        <p>x</p><p>x</p></div>"#;
+    let (_, _, layout) = run(html);
+    assert_eq!(column_rules(&layout), 1);
+}
+
+#[test]
+fn balancing_honors_widows() {
+    // Two paragraphs of two lines, widows: 2 — not one line a column.
+    let html = r#"<div id="m" style="columns: 4; column-gap: 0; width: 200px; widows: 2; orphans: 1">
+        <div id="a">X<br>X</div><div id="b">X<br>X</div></div>"#;
+    let x: Vec<f32> = boxes(html, "a")
+        .iter()
+        .chain(boxes(html, "b").iter())
+        .map(|b| b.2)
+        .collect();
+    assert_eq!(x, [50.0, 100.0]);
+}
+
+#[test]
+fn a_forced_column_break_in_a_table_cell_moves_the_table() {
+    let html = r#"<div style="columns: 2; column-fill: auto; gap: 0; width: 100px; height: 200px">
+        <div id="a" style="height: 100px"></div>
+        <div id="t" style="height: 100px; width: 100%; display: table">
+          <div style="display: table-cell"></div>
+          <div style="display: table-cell; break-before: column"></div>
+        </div></div>"#;
+    let t = boxes(html, "t");
+    assert_eq!((t[0].2, t[0].3, t[0].5), (100.0, 50.0, 100.0), "{t:?}");
+}
+
+#[test]
+fn a_forced_column_break_on_a_flex_item_starts_a_column() {
+    let html = r#"<div style="columns: 2; column-fill: auto; gap: 0; width: 100px; height: 300px">
+        <div style="display: flex; flex-wrap: wrap">
+          <div id="i1" style="width: 50px; height: 100px"></div>
+          <div id="i2" style="width: 50px; height: 100px; break-before: column"></div>
+        </div></div>"#;
+    let i = boxes(html, "i");
+    assert_eq!((i[1].2, i[1].3), (100.0, 50.0), "{i:?}");
+}
+
+#[test]
+fn an_absolute_box_continues_in_the_next_column() {
+    let html = r#"<div style="columns: 2; column-fill: auto; gap: 0; width: 100px; height: 100px">
+        <div style="position: relative; height: 50px">
+          <div id="abs" style="position: absolute; top: 0; width: 50px; height: 150px"></div>
+        </div></div>"#;
+    let a = boxes(html, "abs");
+    let parts: Vec<(f32, f32, f32)> = a.iter().map(|b| (b.2, b.3, b.5)).collect();
+    assert_eq!(parts, [(50.0, 50.0, 100.0), (100.0, 50.0, 50.0)]);
+}
+
+#[test]
+fn a_table_is_at_least_as_tall_as_its_height() {
+    let html = r#"<div id="t" style="display: table; height: 100px; border: 5px solid">
+        <div style="display: table-cell">x</div></div>"#;
+    let t = boxes(html, "t");
+    // `box-sizing: content-box`: the height of the content, without the borders.
+    assert_eq!(t[0].5, 110.0, "{t:?}");
+}

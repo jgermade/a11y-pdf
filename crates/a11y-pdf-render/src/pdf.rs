@@ -556,6 +556,22 @@ impl Painter<'_, '_> {
             }
             // Replaced by the positioned box after layout.
             FragmentKind::Placeholder => {}
+            FragmentKind::ColumnRule { color, style } => {
+                if visible {
+                    let r = f.rect;
+                    let x = r.x + r.width / 2.0;
+                    self.start_artifact(surface);
+                    stroke_line(
+                        surface,
+                        (x, r.y),
+                        (x, r.y + r.height),
+                        r.width,
+                        *color,
+                        *style,
+                    );
+                    surface.end_tagged();
+                }
+            }
             FragmentKind::Box => {
                 let r = f.rect;
                 let is_root = self.tree.root == Some(f.id);
