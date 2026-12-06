@@ -393,6 +393,18 @@ impl<'e, 'a> Tree<'e, 'a> {
     }
 
     /// A leaf item laid out at a border-box width.
+    /// Whether an in-flow child of the box has a percentage height or min-height.
+    fn percent_children(&self, id: BoxId) -> bool {
+        let tree = self.engine.tree;
+        tree.get(id).children.iter().any(|&c| {
+            let s = &tree.get(c).style;
+            !tree.get(c).is_out_of_flow()
+                && [&s.height, &s.min_height]
+                    .iter()
+                    .any(|v| matches!(v, LengthPercentageAuto::Value(l) if l.has_percentage()))
+        })
+    }
+
     fn laid(&mut self, id: BoxId, width: f32) -> &Fragment {
         self.laid
             .entry((id, width.to_bits()))
@@ -505,6 +517,15 @@ impl<'e, 'a> Tree<'e, 'a> {
         let id = self.nodes[index].id;
         if self.nodes[index].kind == Kind::Leaf {
             let mut f = self.laid(id, w).clone();
+            if self.percent_children(id) {
+                // Sized by the container: percentages inside refer to that size.
+                let s = &self.engine.tree.get(id).style;
+                let (b, p) = (border_widths(s), paddings(s, 0.0));
+                let content = (h - b.top - b.bottom - p.top - p.bottom).max(0.0);
+                self.engine.forced_basis.insert(id, content);
+                f = self.engine.layout_cell(id, w);
+                self.engine.forced_basis.remove(&id);
+            }
             f.translate(x, y);
             f.rect.width = w;
             f.rect.height = h;
@@ -1082,7 +1103,12 @@ impl Engine<'_> {
         } else {
             (pieces, bottom)
         };
-        self.place_pieces(flow, pieces, &[], &[], head);
+        let foot = if clone.is_some() {
+            0.0
+        } else {
+            h.border.bottom + h.padding.bottom
+        };
+        self.place_pieces(flow, pieces, &[], &[], head, foot);
 
         // The rest of the container: free space at the end, padding and border.
         // A cloned bottom edge has its room kept on every page.

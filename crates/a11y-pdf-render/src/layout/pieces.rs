@@ -377,7 +377,9 @@ impl Engine<'_> {
     /// break between body pieces (the footer and the header are then repeated, as
     /// artifacts), gaps at the top of a page are dropped, and a piece taller than a page
     /// is split between its lines, starting on the current page. `head` is the space
-    /// above the header at the top of the box (its border and padding).
+    /// above the header at the top of the box (its border and padding); `foot` the
+    /// space below the last piece (its bottom border and padding), which does not
+    /// break away from it.
     pub(super) fn place_pieces(
         &mut self,
         flow: &mut Flow,
@@ -385,6 +387,7 @@ impl Engine<'_> {
         header: &[Piece],
         footer: &[Piece],
         head: f32,
+        foot: f32,
     ) {
         let header_h: f32 = header.iter().map(|p| p.height).sum();
         let footer_h: f32 = footer.iter().map(|p| p.height).sum();
@@ -420,7 +423,23 @@ impl Engine<'_> {
                     run += p.gap_before + p.height;
                 }
                 let page = flow.geometry.content_height() - head - header_h - footer_h;
-                if flow.y + run + footer_h > flow.limit + 0.01 && run <= page + 0.01 {
+                // Or the break would fall right on one of the avoided breaks, nothing of
+                // the piece after it fitting here.
+                let end = flow.limit - footer_h;
+                let mut y = flow.y + gap + piece.height;
+                let mut on_avoided = false;
+                for p in all[index + 1..].iter().take_while(|p| p.avoid_before) {
+                    if y > end + 0.01 {
+                        break;
+                    }
+                    if y + p.gap_before >= end - 0.01 {
+                        on_avoided = true;
+                        break;
+                    }
+                    y += p.gap_before + p.height;
+                }
+                if flow.y + run + footer_h > flow.limit + 0.01 && (run <= page + 0.01 || on_avoided)
+                {
                     for p in footer {
                         place(flow, p, true);
                     }
@@ -447,15 +466,36 @@ impl Engine<'_> {
                 }
                 gap = 0.0;
             }
+            // Space before the first piece that crossed a break (free space aligning
+            // the lines, in a container taller than them): what is left of it goes on.
+            let mut carried = false;
             loop {
-                if broke && !body_on_page {
+                if broke && !body_on_page && !carried {
                     // Gaps at the top of a page are dropped.
                     gap = 0.0;
                 }
-                let fits = flow.y + gap + piece.height + footer_h <= flow.limit + 0.01;
+                carried = false;
+                let foot = if index + 1 == all.len() { foot } else { 0.0 };
+                let fits = flow.y + gap + piece.height + footer_h + foot <= flow.limit + 0.01;
                 if !flow.fragmentable || fits {
                     flow.y += gap;
-                    place(flow, &piece, false);
+                    if flow.fragmentable
+                        && flow.limit.is_finite()
+                        && flow.y + extent_of(&piece.fragments) > flow.limit + 0.01
+                    {
+                        // It fits, but its content overflows past the break: the
+                        // overflow continues in the next fragmentainers.
+                        let top = flow.y;
+                        let mut fragments = piece.fragments.clone();
+                        for f in &mut fragments {
+                            f.translate(0.0, top);
+                        }
+                        self.push_overflowing(flow, fragments, 0.0);
+                        flow.y = top + piece.height;
+                        flow.placed = true;
+                    } else {
+                        place(flow, &piece, false);
+                    }
                     body_on_page = true;
                     break;
                 }
@@ -473,6 +513,14 @@ impl Engine<'_> {
                         place(flow, p, true);
                     }
                 };
+                if fresh && index == 0 && flow.y + gap >= flow.limit - footer_h - 0.01 {
+                    gap -= (flow.limit - footer_h - flow.y).max(0.0);
+                    flow.y = flow.limit - footer_h;
+                    next_page(self, flow);
+                    body_on_page = false;
+                    carried = true;
+                    continue;
+                }
                 if !fresh && flow.y + gap >= flow.limit - footer_h - 0.01 {
                     // Not even the gap fits: it is truncated at the break.
                     next_page(self, flow);
@@ -483,7 +531,8 @@ impl Engine<'_> {
                 // Split it, starting on this page when some of it fits.
                 flow.y += gap;
                 gap = 0.0;
-                let cut = (flow.limit - flow.y - footer_h).max(0.0);
+                // (The last piece keeps the space below it on its page.)
+                let cut = (flow.limit - flow.y - footer_h - foot).max(0.0);
                 let mut splitter = Splitter {
                     tree: self.tree,
                     page: page - head - header_h - footer_h,

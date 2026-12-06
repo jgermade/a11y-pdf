@@ -38,8 +38,8 @@ pub use page::{
 use crate::boxes::{BoxId, BoxKind, BoxTree, Replaced, inline_svg_key};
 use crate::css::PageRule;
 use crate::style::properties::{
-    BorderStyle, BoxDecorationBreak, BoxSizing, BreakBetween, BreakInside, Clear, Display, Float,
-    Position,
+    BorderStyle, BoxDecorationBreak, BoxSizing, BreakBetween, BreakInside, Clear, Display,
+    FlexDirection, FlexWrap, Float, Position,
 };
 use crate::style::values::{LengthPercentageAuto, MaxSize, Rgba};
 use crate::style::{ComputedStyle, StyledDocument};
@@ -179,6 +179,7 @@ pub fn layout_document(
         options,
         page_rules: &doc.page_rules,
         forced_width: HashMap::new(),
+        forced_basis: HashMap::new(),
         positioned_basis: HashMap::new(),
         slices: HashMap::new(),
         icb_height: 0.0,
@@ -1204,6 +1205,9 @@ struct Engine<'a> {
     page_rules: &'a [PageRule],
     /// Border-box widths imposed on boxes (table cells get their column widths).
     forced_width: HashMap<BoxId, f32>,
+    /// Content heights of boxes sized from outside (flexed and stretched flex items):
+    /// the height percentages of their children refer to them.
+    forced_basis: HashMap<BoxId, f32>,
     /// The height of the containing block of absolutely positioned boxes being placed,
     /// for their percentage heights.
     positioned_basis: HashMap<BoxId, f32>,
@@ -1223,26 +1227,39 @@ impl Engine<'_> {
             avoid(v) || matches!(v, BreakBetween::Auto | BreakBetween::AvoidColumn)
         };
         // The values on each side: the box's own and those its last (first) in-flow
-        // child propagates to it (CSS Fragmentation 3, section 3.1).
+        // child propagates to it (CSS Fragmentation 3, section 3.1); in a single-line
+        // row flex container, every item is in its first and last line (CSS Flexbox 1,
+        // section 12).
         let values = |id: BoxId, after_side: bool| {
             let mut out = Vec::new();
-            let mut cur = Some(id);
-            while let Some(i) = cur {
-                let s = &self.tree.get(i).style;
+            let mut todo = vec![id];
+            while let Some(i) = todo.pop() {
+                let b = self.tree.get(i);
+                let s = &b.style;
                 out.push(if after_side {
                     s.break_after
                 } else {
                     s.break_before
                 });
-                let mut children = self.tree.get(i).children.iter().copied().filter(|&c| {
+                let mut children = b.children.iter().copied().filter(|&c| {
                     let k = self.tree.get(c);
                     !k.is_out_of_flow() && !k.is_inline_level()
                 });
-                cur = if after_side {
+                let one_row = b.kind == BoxKind::Flex
+                    && matches!(
+                        s.flex_direction,
+                        FlexDirection::Row | FlexDirection::RowReverse
+                    )
+                    && matches!(s.flex_wrap, FlexWrap::Nowrap);
+                if one_row {
+                    todo.extend(children);
+                } else if let Some(c) = if after_side {
                     children.next_back()
                 } else {
                     children.next()
-                };
+                } {
+                    todo.push(c);
+                }
             }
             out
         };
@@ -1274,6 +1291,9 @@ impl Engine<'_> {
         }
         if self.tree.get(parent).is_out_of_flow() && !self.positioned_basis.contains_key(&parent) {
             return None;
+        }
+        if let Some(&b) = self.forced_basis.get(&parent) {
+            return Some(b);
         }
         let s = &self.tree.get(parent).style;
         let px = self.used_height(parent, &s.height)?;
@@ -1889,6 +1909,20 @@ impl Engine<'_> {
         flow.resolve_margin();
         let top = flow.y;
         fragment.translate(x - fragment.rect.x, top - fragment.rect.y);
+        self.push_overflowing(flow, vec![fragment], x);
+        flow.y = top + cap + edges;
+        flow.placed = true;
+        let s = self.tree.get(id).style.clone();
+        flow.margin
+            .add(lpa(&s.margin_bottom, cb_width).unwrap_or(0.0));
+        self.after_break(flow, &s);
+        true
+    }
+
+    /// Pushes fragments whose content reaches past the fragmentainer end: what is
+    /// above the break stays, what overflows continues in the next fragmentainers,
+    /// taking no room there.
+    pub(super) fn push_overflowing(&mut self, flow: &mut Flow, fragments: Vec<Fragment>, x: f32) {
         let page = flow.next_page_height(self.page_rules);
         let splitter = pieces::Splitter {
             tree: self.tree,
@@ -1899,7 +1933,7 @@ impl Engine<'_> {
             at_top: false,
         };
         let mut cut = flow.limit;
-        let (first, mut rest) = splitter.split(vec![fragment], cut);
+        let (first, mut rest) = splitter.split(fragments, cut);
         let mut parts = std::collections::VecDeque::new();
         let mut guard = 0;
         while !rest.is_empty() && guard < MAX_FRAGMENTAINERS {
@@ -1921,8 +1955,6 @@ impl Engine<'_> {
         for f in first {
             flow.push_fragment(f);
         }
-        flow.y = top + cap + edges;
-        flow.placed = true;
         if !parts.is_empty() {
             flow.float_rests.push(FloatRest {
                 parts,
@@ -1935,11 +1967,6 @@ impl Engine<'_> {
                 depth: flow.stack.len(),
             });
         }
-        let s = self.tree.get(id).style.clone();
-        flow.margin
-            .add(lpa(&s.margin_bottom, cb_width).unwrap_or(0.0));
-        self.after_break(flow, &s);
-        true
     }
 
     /// Lays out a block-level box (and its subtree) into the flow. `bfc_root` boxes

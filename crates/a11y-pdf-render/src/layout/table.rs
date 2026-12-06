@@ -965,7 +965,7 @@ impl Engine<'_> {
             .last()
             .and_then(|o| o.clone)
             .map_or(head, |c| c.0);
-        self.place_pieces(flow, body, &header, &footer, page_head.max(head));
+        self.place_pieces(flow, body, &header, &footer, page_head.max(head), 0.0);
         flow.y += tail;
 
         let open = flow.pop_open();

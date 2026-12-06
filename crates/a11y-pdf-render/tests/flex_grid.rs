@@ -402,3 +402,44 @@ fn an_avoided_break_before_a_first_child_keeps_the_box_before_with_it() {
         (70.0, 20.0, 50.0, 50.0)
     );
 }
+
+#[test]
+fn the_overflow_of_an_item_that_fits_continues_in_the_next_column() {
+    let (s, tree, layout) = run(
+        "<div style='columns: 2; column-fill: auto; gap: 0; width: 100px; height: 100px'>
+         <div style='display: flex; flex-direction: column; width: 50px'>
+           <div style='height: 10px'><div class=o style='height: 150px'></div></div>
+           <div class=n style='height: 10px'></div></div></div>",
+    );
+    let o: Vec<_> = rects(&layout, &s, &tree, "o").iter().map(xywh).collect();
+    assert_eq!(o, [(20.0, 20.0, 50.0, 100.0), (70.0, 20.0, 50.0, 50.0)]);
+    // The next item follows the 10px item, not its overflow.
+    assert_eq!(
+        xywh(&rects(&layout, &s, &tree, "n")[0]),
+        (20.0, 30.0, 50.0, 10.0)
+    );
+}
+
+#[test]
+fn the_last_item_does_not_break_away_from_the_bottom_border() {
+    let (s, tree, layout) = run(
+        "<div style='columns: 2; column-fill: auto; gap: 0; width: 100px; height: 100px'>
+         <div style='height: 20px'></div>
+         <div style='display: flex; flex-direction: column; border-bottom: 20px solid'>
+           <div style='height: 40px; break-inside: avoid'></div>
+           <div class=b style='height: 40px; break-inside: avoid'></div></div></div>",
+    );
+    assert_eq!(
+        xywh(&rects(&layout, &s, &tree, "b")[0]),
+        (70.0, 20.0, 50.0, 40.0)
+    );
+}
+
+#[test]
+fn percentages_in_a_flexed_item_refer_to_its_size() {
+    let (s, tree, layout) = run(
+        "<div style='display: flex; flex-direction: column; height: 200px'>
+         <div style='flex: 1'><div class=p style='height: 50%'></div></div></div>",
+    );
+    assert_eq!(rects(&layout, &s, &tree, "p")[0].height, 100.0);
+}

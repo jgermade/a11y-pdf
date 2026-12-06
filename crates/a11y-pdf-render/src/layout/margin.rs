@@ -214,6 +214,7 @@ pub fn layout_margin_boxes(
         options,
         page_rules: &doc.page_rules,
         forced_width: HashMap::new(),
+        forced_basis: HashMap::new(),
         positioned_basis: HashMap::new(),
         slices: HashMap::new(),
         icb_height: layout
