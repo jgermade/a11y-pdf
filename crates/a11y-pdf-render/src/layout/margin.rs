@@ -91,6 +91,7 @@ pub fn layout_margin_boxes(
         .filter_map(|s| Some((*page_of.get(&s.box_id?)?, s)))
         .collect();
     let mut generated: Vec<(usize, &'static str, BoxId)> = Vec::new();
+    let mut fit_height: std::collections::HashSet<BoxId> = std::collections::HashSet::new();
     // Running elements already shown, and the margin boxes that show one for the first
     // time: those carry its tagged content, the other copies are artifacts.
     let mut shown: HashSet<BoxId> = HashSet::new();
@@ -200,6 +201,20 @@ pub fn layout_margin_boxes(
                 }
             }
             tree.set_margin_box(block, name);
+            // `height: min-content | max-content | fit-content`: as tall as the content.
+            if decls
+                .iter()
+                .rev()
+                .find(|d| d.name.eq_ignore_ascii_case("height"))
+                .is_some_and(|d| {
+                    matches!(
+                        d.value.trim().to_ascii_lowercase().as_str(),
+                        "min-content" | "max-content" | "fit-content"
+                    )
+                })
+            {
+                fit_height.insert(block);
+            }
             generated.push((index, name, block));
         }
     }
@@ -270,7 +285,13 @@ pub fn layout_margin_boxes(
                     width: w,
                     height: h,
                 };
-                placed.push(engine.place_margin_box(id, area, (x == 0.0, y == 0.0), (w, h)));
+                placed.push(engine.place_margin_box(
+                    id,
+                    area,
+                    (x == 0.0, y == 0.0),
+                    (w, h),
+                    fit_height.contains(&id),
+                ));
             }
         }
         // Top and bottom: widths from the max-content widths, full margin height.
@@ -298,7 +319,13 @@ pub fn layout_margin_boxes(
                         width: size,
                         height: h,
                     };
-                    placed.push(engine.place_margin_box(id, area, (false, top), (middle_width, h)));
+                    placed.push(engine.place_margin_box(
+                        id,
+                        area,
+                        (false, top),
+                        (middle_width, h),
+                        fit_height.contains(&id),
+                    ));
                 }
             }
         }
@@ -319,13 +346,19 @@ pub fn layout_margin_boxes(
             let left = x == 0.0;
             // The width the content is laid out in, to measure its height.
             let widths =
-                ids.map(|id| id.map(|id| engine.resolve_margin_axis(id, true, w, w, left).1));
+                ids.map(|id| id.map(|id| engine.resolve_margin_axis(id, true, w, w, left, None).1));
             let fixed =
                 ids.map(|id| id.and_then(|id| engine.declared_size(id, false, middle_height)));
             let sizes = [0, 1, 2].map(|i| {
                 ids[i].map(|id| {
-                    let h = fixed[i]
-                        .unwrap_or_else(|| engine.content_height(id, widths[i].unwrap_or(w)));
+                    // Outer heights: with the margins, as the widths of the top and
+                    // bottom boxes.
+                    let h = fixed[i].unwrap_or_else(|| {
+                        let st = &engine.tree.get(id).style;
+                        let margins = lpa(&st.margin_top, middle_height).unwrap_or(0.0)
+                            + lpa(&st.margin_bottom, middle_height).unwrap_or(0.0);
+                        engine.content_height(id, widths[i].unwrap_or(w)) + margins
+                    });
                     (h, h)
                 })
             });
@@ -343,6 +376,7 @@ pub fn layout_margin_boxes(
                         area,
                         (left, false),
                         (w, middle_height),
+                        fit_height.contains(&id),
                     ));
                 }
             }
@@ -369,6 +403,24 @@ fn distribute(avail: f32, sizes: [Option<(f32, f32)>; 3], fixed: [bool; 3]) -> [
     let [fa, fb, fc] = fixed;
     let max = |s: Option<(f32, f32)>| s.map(|s| s.1);
     let (wa, wb, wc) = match b {
+        Some(b) if !fb && (fa || fc) => {
+            // An auto center box with a side box of declared size: it shares the space
+            // with twice each auto side box, and leaves twice each declared one; the
+            // smallest wins. Auto side boxes take what the center leaves.
+            let double = |s: (f32, f32)| (2.0 * s.0, 2.0 * s.1);
+            let limit = |s: Option<(f32, f32)>, fixed: bool| match s {
+                Some(s) if fixed => (avail - 2.0 * s.1).max(0.0),
+                Some(s) => share(b, double(s), avail),
+                None => avail,
+            };
+            let wb = limit(a, fa).min(limit(c, fc));
+            let rest = ((avail - wb) / 2.0).max(0.0);
+            (
+                max(a).filter(|_| fa).unwrap_or(rest),
+                wb,
+                max(c).filter(|_| fc).unwrap_or(rest),
+            )
+        }
         Some(b) if fb || fa || fc => {
             // Declared sizes: the center box keeps its own or takes what the wider side
             // box leaves on both sides; auto side boxes take what the center leaves.
@@ -829,6 +881,7 @@ impl Engine<'_> {
         avail: f32,
         reference: f32,
         outer_start: bool,
+        content: Option<f32>,
     ) -> (f32, f32, bool) {
         let s = &self.tree.get(id).style;
         let (m1, m2) = if horizontal {
@@ -837,9 +890,10 @@ impl Engine<'_> {
             (&s.margin_top, &s.margin_bottom)
         };
         let (a, b) = (lpa(m1, reference), lpa(m2, reference));
-        let size = self
-            .declared_size(id, horizontal, reference)
-            .map(|outer| outer - a.unwrap_or(0.0) - b.unwrap_or(0.0));
+        let size = content.or_else(|| {
+            self.declared_size(id, horizontal, reference)
+                .map(|outer| outer - a.unwrap_or(0.0) - b.unwrap_or(0.0))
+        });
         let Some(size) = size else {
             let (a, b) = (a.unwrap_or(0.0), b.unwrap_or(0.0));
             return (a, (avail - a - b).max(0.0), false);
@@ -871,12 +925,15 @@ impl Engine<'_> {
         area: Rect,
         outer: (bool, bool),
         reference: (f32, f32),
+        fit_height: bool,
     ) -> Fragment {
         let s = self.tree.get(id).style.clone();
-        let (x, width, _) = self.resolve_margin_axis(id, true, area.width, reference.0, outer.0);
-        let (y, declared, fixed) =
-            self.resolve_margin_axis(id, false, area.height, reference.1, outer.1);
+        let (x, width, _) =
+            self.resolve_margin_axis(id, true, area.width, reference.0, outer.0, None);
         let mut f = self.lay_out_margin_box(id, width);
+        let content = fit_height.then_some(f.rect.height);
+        let (y, declared, fixed) =
+            self.resolve_margin_axis(id, false, area.height, reference.1, outer.1, content);
         // A declared height is kept (the content may overflow it); otherwise the box
         // fills the area, growing to its content.
         let height = if fixed {
@@ -884,7 +941,17 @@ impl Engine<'_> {
         } else {
             declared.max(f.rect.height)
         };
-        let free = height - f.rect.height;
+        // (The content's own height: a declared height already makes the box taller.)
+        let content = f
+            .children
+            .iter()
+            .map(|c| c.rect.y + c.rect.height)
+            .fold(None, |m: Option<f32>, b| Some(m.map_or(b, |m| m.max(b))))
+            .map_or(f.rect.height, |b| {
+                let (bw, p) = (border_widths(&s), paddings(&s, reference.0));
+                (b - f.rect.y + bw.bottom + p.bottom).min(f.rect.height)
+            });
+        let free = height - content;
         let shift = match s.vertical_align {
             VerticalAlign::Keyword("top") => 0.0,
             VerticalAlign::Keyword("bottom") => free,

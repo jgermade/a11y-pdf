@@ -725,3 +725,49 @@ fn boxes_without_height_do_not_end_a_named_page() {
     assert_eq!(layout.pages.len(), 3);
     assert_eq!(flow_lines(&tree, &layout, 1), ["b", "c", "d"]);
 }
+
+#[test]
+fn auto_page_margins_center_a_page_area_of_given_size() {
+    let (_, layout) = run(
+        "@page { size: 400px 300px; width: 200px; height: 100px; margin: auto }",
+        "<p>x</p>",
+    );
+    let g = layout.pages[0].geometry;
+    assert_eq!((g.width, g.height), (400.0, 300.0));
+    assert_eq!((g.margin_left, g.margin_right), (100.0, 100.0));
+    assert_eq!((g.margin_top, g.margin_bottom), (100.0, 100.0));
+}
+
+#[test]
+fn page_width_and_height_percentages_refer_to_the_page_size() {
+    let (_, layout) = run(
+        "@page { size: 500px; margin: 10%; width: 40%; height: 60% }",
+        "<p>x</p>",
+    );
+    let g = layout.pages[0].geometry;
+    assert_eq!((g.width, g.height), (300.0, 400.0));
+}
+
+#[test]
+fn a_forced_break_in_an_absolute_box_starts_a_page() {
+    let (tree, layout) = run(
+        "",
+        "<div style='position: absolute'><p>one</p><p style='break-before: page'>two</p></div>",
+    );
+    assert_eq!(flow_lines(&tree, &layout, 0), ["one"]);
+    assert_eq!(flow_lines(&tree, &layout, 1), ["two"]);
+}
+
+#[test]
+fn a_margin_box_of_max_content_height_is_as_tall_as_its_content() {
+    let (tree, layout) = run(
+        "@page { @top-center { content: 'x'; height: max-content; font: 10px/20px sans-serif } }",
+        "<p>x</p>",
+    );
+    let f = layout.pages[0]
+        .fragments
+        .iter()
+        .find(|f| tree.margin_box(f.id) == Some("top-center"))
+        .unwrap();
+    assert_eq!(f.rect.height, 20.0);
+}

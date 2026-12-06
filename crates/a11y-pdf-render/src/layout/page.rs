@@ -338,6 +338,22 @@ pub fn page_context(
             .map_or(default, |l| l.resolve(reference))
     };
     let m = geometry.margin_top;
+    let auto = |i: usize| {
+        margins[i]
+            .as_deref()
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("auto"))
+    };
+    let autos = [auto(0), auto(1), auto(2), auto(3)];
+    // (`auto` margins are 0 until the page area is centered below.)
+    let margins = margins.map(|v| {
+        v.map(|v| {
+            if v.trim().eq_ignore_ascii_case("auto") {
+                "0".to_owned()
+            } else {
+                v
+            }
+        })
+    });
     geometry.margin_top = resolve(&margins[0], geometry.height, m);
     geometry.margin_right = resolve(&margins[1], geometry.width, m);
     geometry.margin_bottom = resolve(&margins[2], geometry.height, m);
@@ -381,12 +397,35 @@ pub fn page_context(
     // after them: the page is then the area with its padding, border and margins.
     {
         let after_size = |at: Option<usize>| at.is_some_and(|a| size_at.is_none_or(|s| a > s));
-        let fixed = |v: &LengthPercentageAuto| match v {
-            LengthPercentageAuto::Value(l) if !l.has_percentage() && l.px >= 0.0 => Some(l.px),
+        // (Percentages refer to the page size.)
+        let fixed = |v: &LengthPercentageAuto, reference: f32| match v {
+            LengthPercentageAuto::Value(l) => Some(l.resolve(reference)).filter(|v| *v >= 0.0),
             _ => None,
         };
-        if after_size(width_at)
-            && let Some(w) = fixed(&style.width)
+        let w = fixed(&style.width, geometry.width).filter(|_| width_at.is_some());
+        let h = fixed(&style.height, geometry.height).filter(|_| height_at.is_some());
+        // With a page size, `auto` margins center a page area of a given size in it.
+        if size_at.is_some()
+            && let Some(w) = w
+            && (autos[1] || autos[3])
+        {
+            let free = geometry.width
+                - w
+                - geometry.border[1].width
+                - geometry.border[3].width
+                - geometry.padding[1]
+                - geometry.padding[3]
+                - if autos[1] { 0.0 } else { geometry.margin_right }
+                - if autos[3] { 0.0 } else { geometry.margin_left };
+            let share = free / if autos[1] && autos[3] { 2.0 } else { 1.0 };
+            if autos[1] {
+                geometry.margin_right = share;
+            }
+            if autos[3] {
+                geometry.margin_left = share;
+            }
+        } else if after_size(width_at)
+            && let Some(w) = w
         {
             geometry.width = geometry.margin_left
                 + geometry.margin_right
@@ -396,8 +435,31 @@ pub fn page_context(
                 + geometry.padding[3]
                 + w;
         }
-        if after_size(height_at)
-            && let Some(h) = fixed(&style.height)
+        if size_at.is_some()
+            && let Some(h) = h
+            && (autos[0] || autos[2])
+        {
+            let free = geometry.height
+                - h
+                - geometry.border[0].width
+                - geometry.border[2].width
+                - geometry.padding[0]
+                - geometry.padding[2]
+                - if autos[0] { 0.0 } else { geometry.margin_top }
+                - if autos[2] {
+                    0.0
+                } else {
+                    geometry.margin_bottom
+                };
+            let share = free / if autos[0] && autos[2] { 2.0 } else { 1.0 };
+            if autos[0] {
+                geometry.margin_top = share;
+            }
+            if autos[2] {
+                geometry.margin_bottom = share;
+            }
+        } else if after_size(height_at)
+            && let Some(h) = h
         {
             geometry.height = geometry.margin_top
                 + geometry.margin_bottom

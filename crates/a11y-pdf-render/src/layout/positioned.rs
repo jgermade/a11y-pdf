@@ -21,7 +21,7 @@ use super::{
     paddings,
 };
 use crate::boxes::{BoxId, BoxKind};
-use crate::style::properties::Position;
+use crate::style::properties::{BreakBetween, Position};
 use crate::style::values::LengthPercentageAuto;
 
 /// An absolutely positioned or fixed box waiting to be placed.
@@ -454,9 +454,14 @@ impl Engine<'_> {
                 .iter()
                 .map(|f| self.visible_extent(f))
                 .fold(0.0, f32::max);
-            if end <= bottom + 0.01 || g.content_height() <= 0.0 {
+            // A forced page break inside the box ends the page there.
+            let top = rest.iter().map(|f| f.rect.y).fold(f32::INFINITY, f32::min);
+            let forced = self.forced_break(&rest, top, bottom.min(end));
+            if forced.is_none() && (end <= bottom + 0.01 || g.content_height() <= 0.0) {
                 break;
             }
+            let page_bottom = bottom;
+            let bottom = forced.unwrap_or(bottom);
             let splitter = Splitter {
                 tree: self.tree,
                 page: g.content_height(),
@@ -465,7 +470,22 @@ impl Engine<'_> {
                 slice_tall: true,
                 at_top: false,
             };
-            let (first, mut below) = splitter.split(rest, bottom);
+            let (mut first, mut below) = splitter.split(rest, bottom);
+            if forced.is_some() {
+                // Boxes broken by it extend to the end of the page (CSS Fragmentation 3,
+                // section 5.4).
+                fn stretch(f: &mut Fragment, bottom: f32) {
+                    if f.continues_after {
+                        f.rect.height = (bottom - f.rect.y).max(f.rect.height);
+                        for c in &mut f.children {
+                            stretch(c, bottom);
+                        }
+                    }
+                }
+                for f in &mut first {
+                    stretch(f, page_bottom);
+                }
+            }
             out.extend(first.into_iter().map(|f| (index, f)));
             if below.is_empty() {
                 return out;
@@ -483,6 +503,44 @@ impl Engine<'_> {
         }
         out.extend(rest.into_iter().map(|f| (index, f)));
         out
+    }
+
+    /// The highest forced page break among the fragments, strictly between `top` and
+    /// `bottom`: before a box with a forced `break-before`, or after one with a forced
+    /// `break-after` that has content after it.
+    fn forced_break(&self, fragments: &[Fragment], top: f32, bottom: f32) -> Option<f32> {
+        let forces = |v: BreakBetween| {
+            matches!(
+                v,
+                BreakBetween::Page
+                    | BreakBetween::Left
+                    | BreakBetween::Right
+                    | BreakBetween::Recto
+                    | BreakBetween::Verso
+            )
+        };
+        let mut best: Option<f32> = None;
+        let mut consider = |y: f32| {
+            if y > top + 0.01 && y < bottom - 0.01 {
+                best = Some(best.map_or(y, |b| b.min(y)));
+            }
+        };
+        for (i, f) in fragments.iter().enumerate() {
+            if !matches!(f.kind, FragmentKind::Box) {
+                continue;
+            }
+            let s = &self.tree.get(f.id).style;
+            if forces(s.break_before) {
+                consider(f.rect.y);
+            }
+            if forces(s.break_after) && i + 1 < fragments.len() {
+                consider(f.rect.y + f.rect.height);
+            }
+            if let Some(y) = self.forced_break(&f.children, top, bottom) {
+                consider(y);
+            }
+        }
+        best
     }
 
     /// The bottom of a fragment's border box or of its overflowing content, unless it
