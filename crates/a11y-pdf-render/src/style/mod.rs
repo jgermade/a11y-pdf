@@ -355,6 +355,9 @@ impl Styler<'_, '_> {
             let decls = pseudo.remove(&pe).unwrap_or_default();
             let wanted = match pe {
                 PseudoElement::Marker => style.display == Display::ListItem,
+                PseudoElement::FootnoteCall | PseudoElement::FootnoteMarker => {
+                    style.float == Float::Footnote
+                }
                 _ => !decls.is_empty(),
             };
             if !wanted {

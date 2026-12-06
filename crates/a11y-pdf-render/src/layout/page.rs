@@ -169,6 +169,91 @@ pub fn page_geometry_named(
     geometry
 }
 
+/// The `page` counter of each page (CSS Paged Media 3, section 4.5; CSS Lists 3).
+///
+/// `pages` gives the name and whether it is blank of each page; `element_values` the
+/// `counter-reset: page N` / `counter-set: page N` of elements, by the page where the
+/// element starts. For each page, the `counter-reset`, `counter-increment` and
+/// `counter-set` descriptors of the matching `@page` rules apply in that order (the counter
+/// is incremented by 1 when no rule increments it); then an element starting on the page
+/// sets the number shown on it (as Prince does: `counter-reset: page 1` on a chapter
+/// numbers its first page 1). Every page counts, blank ones included.
+pub fn page_numbers(
+    rules: &[PageRule],
+    pages: &[(Option<String>, bool)],
+    element_values: &std::collections::HashMap<usize, i32>,
+) -> Vec<i32> {
+    let mut counter: i32 = 0;
+    let mut out = Vec::with_capacity(pages.len());
+    for (index, (name, blank)) in pages.iter().enumerate() {
+        let value = |property: &str| page_counter(rules, index, *blank, name.as_deref(), property);
+        if let Some(v) = value("counter-reset") {
+            counter = v;
+        }
+        counter = counter.saturating_add(value("counter-increment").unwrap_or(1));
+        if let Some(v) = value("counter-set") {
+            counter = v;
+        }
+        if let Some(&v) = element_values.get(&index) {
+            counter = v;
+        }
+        out.push(counter);
+    }
+    out
+}
+
+/// The value the cascaded `property` (`counter-reset`, `counter-increment` or
+/// `counter-set`) of the `@page` rules matching a page gives the `page` counter, if it
+/// names it.
+fn page_counter(
+    rules: &[PageRule],
+    index: usize,
+    blank: bool,
+    name: Option<&str>,
+    property: &str,
+) -> Option<i32> {
+    let mut best: Option<((bool, Specificity, usize), &Declaration)> = None;
+    for (order, rule) in rules.iter().enumerate() {
+        let Some(spec) = rule_applies(rule, index, blank, name) else {
+            continue;
+        };
+        for d in &rule.declarations {
+            if !d.name.eq_ignore_ascii_case(property) {
+                continue;
+            }
+            let key = (d.important, spec, order);
+            if best.as_ref().is_none_or(|(k, _)| key >= *k) {
+                best = Some((key, d));
+            }
+        }
+    }
+    let (_, d) = best?;
+    let mut style = crate::style::ComputedStyle::initial();
+    let ctx = crate::style::properties::ComputeContext {
+        lengths: LengthContext {
+            em: 16.0,
+            rem: 16.0,
+            vw: 0.0,
+            vh: 0.0,
+        },
+        parent_font_size: 16.0,
+        parent_font_weight: 400,
+        color: style.color,
+    };
+    if style.set_property(property, &d.value, &ctx) != Some(true) {
+        return None;
+    }
+    let list = match property {
+        "counter-reset" => &style.counter_reset,
+        "counter-increment" => &style.counter_increment,
+        _ => &style.counter_set,
+    };
+    list.iter()
+        .rev()
+        .find(|(n, _)| n == "page")
+        .map(|&(_, v)| v)
+}
+
 /// The `size` descriptor: `auto`, a page size name, one or two lengths, and an
 /// orientation.
 fn parse_size(value: &str) -> Option<(f32, f32)> {

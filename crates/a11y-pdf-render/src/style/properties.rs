@@ -199,6 +199,9 @@ keywords! {
         Left = "left" | "inline-start",
         /// `right` or `inline-end`.
         Right = "right" | "inline-end",
+        /// `footnote` (CSS GCPM 3): moved to the footnote area at the bottom of the page,
+        /// leaving a `::footnote-call` in its place.
+        Footnote = "footnote",
     }
 }
 
@@ -768,6 +771,9 @@ pub enum ContentItem {
     TargetCounters(TargetRef, String, String, Option<String>),
     /// `target-text(target, content | before | after | first-letter)`.
     TargetText(TargetRef, String),
+    /// `leader(dotted | solid | space | <string>)` (CSS GCPM 3): the pattern that fills the
+    /// rest of the line.
+    Leader(String),
 }
 
 /// The element a `target-counter()` or `target-text()` refers to.
@@ -912,6 +918,22 @@ fn content_item<'i>(input: &mut Parser<'i>) -> PResult<ContentItem> {
                             sep,
                             optional_ident(i),
                         ))
+                    }
+                    "leader" => {
+                        let pattern = match i.next()?.clone() {
+                            Token::QuotedString(s) => s.as_ref().to_owned(),
+                            Token::Ident(k) => match k.to_ascii_lowercase().as_str() {
+                                "dotted" => ". ".to_owned(),
+                                "solid" => "_".to_owned(),
+                                "space" => " ".to_owned(),
+                                _ => return err(),
+                            },
+                            _ => return err(),
+                        };
+                        if pattern.is_empty() {
+                            return err();
+                        }
+                        Ok(ContentItem::Leader(pattern))
                     }
                     "target-text" => {
                         let target = target_ref(i)?;

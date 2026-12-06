@@ -190,6 +190,8 @@ struct Collected {
     spans: Vec<Span>,
     atomics: Vec<(usize, BoxId)>,
     out_of_flow: Vec<(usize, BoxId)>,
+    /// Leaders (they are also atomics, of no width).
+    leaders: Vec<BoxId>,
 }
 
 /// Collects the inline content of a block container.
@@ -199,6 +201,7 @@ fn collect(tree: &BoxTree, block: BoxId) -> Collected {
         spans: Vec::new(),
         atomics: Vec::new(),
         out_of_flow: Vec::new(),
+        leaders: Vec::new(),
     };
     let decoration = properties::TextDecorationLine::default();
     for &child in &tree.get(block).children {
@@ -252,6 +255,9 @@ fn collect_box(
             }
         }
         _ => {
+            if matches!(b.kind, BoxKind::Leader(_)) {
+                out.leaders.push(id);
+            }
             out.text.push(OBJECT);
             out.atomics.push((start, id));
             out.spans.push(Span {
@@ -465,7 +471,133 @@ pub fn layout_paragraph_in(
     }
     paragraph.text = collected.text;
     paragraph.out_of_flow = collected.out_of_flow;
+    if bounded && !collected.leaders.is_empty() {
+        fill_leaders(cx, tree, &mut paragraph, width);
+    }
     paragraph
+}
+
+/// Makes the leaders of each line fill its free space (CSS GCPM 3, section 6.2): the
+/// content after a leader moves to the end of the line, and the leader becomes its pattern
+/// repeated, aligned on a grid of the pattern's width so that leaders of consecutive lines
+/// line up. Several leaders on a line share the space. Lines are taken as start-aligned and
+/// as wide as the paragraph (beside a float, a leader may reach under it).
+fn fill_leaders(cx: &mut TextContext, tree: &BoxTree, paragraph: &mut Paragraph, width: f32) {
+    let mut patterns: std::collections::HashMap<BoxId, Option<(GlyphRun, f32)>> =
+        Default::default();
+    for line in &mut paragraph.lines {
+        let leaders: Vec<(usize, BoxId, f32)> = line
+            .items
+            .iter()
+            .enumerate()
+            .filter_map(|(i, item)| match item {
+                LineItem::Atomic { id, x, .. }
+                    if matches!(tree.get(*id).kind, BoxKind::Leader(_)) =>
+                {
+                    Some((i, *id, *x))
+                }
+                _ => None,
+            })
+            .collect();
+        if leaders.is_empty() {
+            continue;
+        }
+        let free = width - (line.offset + line.width);
+        let share = (free / leaders.len() as f32).max(0.0);
+        // Everything after a leader moves by the shares of the leaders before it.
+        let shift = |x: f32| leaders.iter().filter(|&&(_, _, lx)| lx <= x).count() as f32 * share;
+        for item in &mut line.items {
+            match item {
+                LineItem::Glyphs(run) => {
+                    for g in &mut run.glyphs {
+                        g.x += shift(g.x);
+                    }
+                }
+                LineItem::Atomic { x, .. } => *x += shift(*x + 0.001),
+            }
+        }
+        line.width += share * leaders.len() as f32;
+        for &(index, id, _) in leaders.iter().rev() {
+            let LineItem::Atomic { x, .. } = line.items[index] else {
+                continue;
+            };
+            // The leader's own start moved by the leaders before it.
+            let start = x - share;
+            let template = patterns
+                .entry(id)
+                .or_insert_with(|| shape_pattern(cx, tree, id))
+                .clone();
+            let Some((template, unit)) = template else {
+                line.items.remove(index);
+                continue;
+            };
+            let mut run = template;
+            let pattern_text = run.text.clone();
+            let glyphs = std::mem::take(&mut run.glyphs);
+            run.text.clear();
+            let mut pos = (start / unit).ceil() * unit;
+            let mut copies = 0;
+            while pos + unit <= start + share + 0.01 {
+                for g in &glyphs {
+                    let mut g = g.clone();
+                    g.x += pos;
+                    g.cluster = g.cluster.start + pattern_text.len() * copies
+                        ..g.cluster.end + pattern_text.len() * copies;
+                    run.glyphs.push(g);
+                }
+                run.text.push_str(&pattern_text);
+                pos += unit;
+                copies += 1;
+            }
+            run.baseline = line.baseline;
+            run.text_range = line.text_range.start..line.text_range.start;
+            if run.glyphs.is_empty() {
+                line.items.remove(index);
+            } else {
+                line.items[index] = LineItem::Glyphs(run);
+            }
+        }
+    }
+}
+
+/// The pattern of leader `id` shaped in its style: one copy of the glyphs (from x = 0)
+/// and its advance; `None` when it has no width.
+fn shape_pattern(cx: &mut TextContext, tree: &BoxTree, id: BoxId) -> Option<(GlyphRun, f32)> {
+    let b = tree.get(id);
+    let BoxKind::Leader(pattern) = &b.kind else {
+        return None;
+    };
+    let fallback = cx.fonts.fallback_families().to_vec();
+    let TextContext { fonts, layout } = cx;
+    let mut builder = layout.ranged_builder(&mut fonts.cx, pattern, 1.0, false);
+    for property in text_properties(&b.style, &fallback, false) {
+        builder.push_default(property);
+    }
+    builder.push_default(StyleProperty::Brush(Brush(id.0)));
+    builder.push_default(StyleProperty::WhiteSpaceCollapse(
+        WhiteSpaceCollapse::Preserve,
+    ));
+    let mut shaped = builder.build(pattern);
+    shaped.break_all_lines(None);
+    let line = shaped.lines().next()?;
+    let mut missing = Vec::new();
+    let mut run = line.items().find_map(|item| match item {
+        PositionedLayoutItem::GlyphRun(run) => Some(glyph_run(&run, 0, pattern, &mut missing)),
+        PositionedLayoutItem::InlineBox(_) => None,
+    })?;
+    let unit: f32 = run.glyphs.iter().map(|g| g.advance).sum();
+    if unit <= 0.01 || !missing.is_empty() {
+        return None;
+    }
+    let x0 = run.glyphs.first().map_or(0.0, |g| g.x);
+    for g in &mut run.glyphs {
+        g.x -= x0;
+        g.y = 0.0;
+    }
+    run.id = id;
+    run.underline = None;
+    run.strikethrough = None;
+    Some((run, unit))
 }
 
 /// Breaks lines one at a time, each in the band `space` gives for it. A line whose

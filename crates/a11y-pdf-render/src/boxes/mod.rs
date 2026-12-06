@@ -61,6 +61,9 @@ pub enum BoxKind {
     Text(String),
     /// A forced line break (`<br>`).
     LineBreak,
+    /// A leader (`content: leader(...)`): the pattern repeated to fill the rest of the
+    /// line, laid out as an inline of no width until lines are broken.
+    Leader(String),
     /// A replaced element.
     Replaced(Replaced),
     /// A list item marker.
@@ -211,7 +214,7 @@ pub struct StringAssignment {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Targets {
     /// Page numbers by element `id`.
-    pub pages: HashMap<String, usize>,
+    pub pages: HashMap<String, i32>,
     /// Counters (every nesting level) by element `id`.
     pub counters: HashMap<String, HashMap<String, Vec<i32>>>,
 }
@@ -340,6 +343,8 @@ impl BoxTree {
                         PseudoElement::Before => "::before",
                         PseudoElement::After => "::after",
                         PseudoElement::Marker => "::marker",
+                        PseudoElement::FootnoteCall => "::footnote-call",
+                        PseudoElement::FootnoteMarker => "::footnote-marker",
                     }
                 );
             }
@@ -396,6 +401,8 @@ pub fn build_box_tree_with(doc: &StyledDocument, targets: &Targets) -> BoxTree {
     };
     if let Some(root) = doc.document.document_element() {
         b.counters.enter();
+        // The footnote counter belongs to the document (CSS GCPM 3, section 2.5).
+        b.counters.reset("footnote", 0);
         let boxes = b.build_element(root);
         b.counters.leave();
         if let Some(&r) = boxes.first() {
@@ -607,7 +614,12 @@ impl Builder<'_> {
     fn build_element(&mut self, id: NodeId) -> Vec<BoxId> {
         let start = self.tree.strings.len();
         let boxes = self.build_element_inner(id);
-        let first = boxes.first().copied();
+        // The element's own box: a footnote call comes before it.
+        let first = boxes
+            .iter()
+            .copied()
+            .find(|&b| self.tree.boxes[b.0].pseudo != Some(PseudoElement::FootnoteCall))
+            .or(boxes.first().copied());
         for s in &mut self.tree.strings[start..] {
             if s.node == id {
                 s.box_id = first;
@@ -652,6 +664,15 @@ impl Builder<'_> {
         self.apply_counters(&style, list_item);
         if let Some(start) = reversed_start {
             self.counters.reset("list-item", start);
+        }
+        // A footnote increments the footnote counter, and leaves a call in its place.
+        let footnote = style.float == Float::Footnote;
+        let mut call = None;
+        if footnote {
+            if !style.counter_increment.iter().any(|(n, _)| n == "footnote") {
+                self.counters.increment("footnote", 1);
+            }
+            call = self.pseudo_box(id, PseudoElement::FootnoteCall);
         }
         if let Some(name) = e.attr("id") {
             self.tree
@@ -709,6 +730,9 @@ impl Builder<'_> {
         let mut children = Vec::new();
         self.counters.enter();
         if list_item && let Some(m) = self.marker(id, &style) {
+            children.push(m);
+        }
+        if footnote && let Some(m) = self.pseudo_box(id, PseudoElement::FootnoteMarker) {
             children.push(m);
         }
         if let Some(b) = self.pseudo_box(id, PseudoElement::Before) {
@@ -786,7 +810,8 @@ impl Builder<'_> {
             Display::Block | Display::ListItem | Display::FlowRoot => BoxKind::Block,
             Display::None | Display::Contents => unreachable!("handled above"),
         };
-        vec![self.new_box(kind, style, Some(id), children)]
+        let b = self.new_box(kind, style, Some(id), children);
+        call.into_iter().chain([b]).collect()
     }
 
     /// The text of `content` or `string-set` items for element `id`, without quotes or
@@ -950,6 +975,24 @@ impl Builder<'_> {
                 | ContentItem::TargetText(..) => {
                     text.push_str(&self.plain_text(id, std::slice::from_ref(item)));
                 }
+                ContentItem::Leader(pattern) => {
+                    if !text.is_empty() {
+                        out.push(self.new_box(
+                            BoxKind::Text(std::mem::take(&mut text)),
+                            style.clone(),
+                            Some(id),
+                            Vec::new(),
+                        ));
+                    }
+                    let mut s = ComputedStyle::inherit_from(style);
+                    s.display = Display::Inline;
+                    out.push(self.new_box(
+                        BoxKind::Leader(pattern.clone()),
+                        Arc::new(s),
+                        Some(id),
+                        Vec::new(),
+                    ));
+                }
                 // Only in page-margin boxes and `string-set`.
                 ContentItem::Element(..)
                 | ContentItem::NamedString(..)
@@ -983,7 +1026,8 @@ impl Builder<'_> {
         out
     }
 
-    /// The box of a `::before` or `::after` pseudo-element.
+    /// The box of a `::before`, `::after`, `::footnote-call` or `::footnote-marker`
+    /// pseudo-element.
     fn pseudo_box(&mut self, id: NodeId, pe: PseudoElement) -> Option<BoxId> {
         let style = self.doc.pseudo_style_arc(id, pe)?;
         let Content::Items(items, _alt) = &style.content else {
@@ -1170,7 +1214,7 @@ impl Builder<'_> {
             let b = self.get(c);
             if matches!(
                 b.kind,
-                BoxKind::Text(_) | BoxKind::Inline | BoxKind::LineBreak
+                BoxKind::Text(_) | BoxKind::Inline | BoxKind::LineBreak | BoxKind::Leader(_)
             ) {
                 run.push(c);
             } else {

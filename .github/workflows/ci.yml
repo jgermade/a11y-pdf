@@ -27,3 +27,13 @@ jobs:
         with:
           targets: wasm32-unknown-unknown
       - run: cargo build --locked --target wasm32-unknown-unknown -p a11y-pdf-model -p a11y-pdf-check -p a11y-pdf-render
+
+  wpt:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: tools/wpt-runner/fetch-wpt.sh
+      - run: cargo run --release --locked -p wpt-runner -- --summary wpt-summary.md
+      - if: always()
+        run: cat wpt-summary.md >> "$GITHUB_STEP_SUMMARY"

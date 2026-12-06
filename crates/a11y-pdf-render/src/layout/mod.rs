@@ -132,6 +132,9 @@ pub struct Page {
     pub blank: bool,
     /// The page's name (the `page` property of the content that starts it), if any.
     pub name: Option<String>,
+    /// The value of the `page` counter on the page (`counter(page)`): its 1-based index
+    /// unless `counter-reset`, `counter-increment` or `counter-set` change the numbering.
+    pub number: i32,
     /// The fragments on the page (normally one, for the root box).
     pub fragments: Vec<Fragment>,
 }
@@ -171,12 +174,96 @@ pub fn layout_document(
         let x = geometry.margin_left;
         engine.layout_block(&mut flow, root, x, geometry.content_width(), true, None);
     }
+    let mut pages = flow.finish();
+    // The flow is laid out at the first page's left margin: content on a page whose left
+    // margin differs (mirrored `:left` / `:right` margins) moves to it. Positioned boxes
+    // are placed afterwards, from the moved content.
+    let x0 = geometry.margin_left;
+    for page in &mut pages {
+        let dx = page.geometry.margin_left - x0;
+        if dx != 0.0 {
+            for f in &mut page.fragments {
+                f.translate(dx, 0.0);
+            }
+        }
+    }
     let mut layout = PagedLayout {
-        pages: flow.finish(),
+        pages,
         running: Vec::new(),
     };
     engine.place_positioned(&mut layout);
+    number_pages(doc, tree, &mut layout);
     layout
+}
+
+/// Sets the `page` counter of every page: see [`page::page_numbers`].
+fn number_pages(doc: &StyledDocument, tree: &BoxTree, layout: &mut PagedLayout) {
+    // `counter-reset: page N` or `counter-set: page N` on an element: the page where it
+    // starts shows N (the last such element on a page wins).
+    let page_of = box_pages(layout);
+    let mut starts: Vec<(BoxId, usize)> = page_of
+        .iter()
+        .filter(|(id, _)| {
+            let b = tree.get(**id);
+            b.node.is_some() && b.pseudo.is_none() && !b.anonymous
+        })
+        .map(|(id, page)| (*id, *page))
+        .collect();
+    starts.sort();
+    let mut values = HashMap::new();
+    let mut seen = std::collections::HashSet::new();
+    for (id, page) in starts {
+        let b = tree.get(id);
+        // Only the element's first box counts (an element may have several).
+        if !seen.insert(b.node) {
+            continue;
+        }
+        let named = |list: &[(String, i32)]| {
+            list.iter()
+                .rev()
+                .find(|(n, _)| n == "page")
+                .map(|&(_, v)| v)
+        };
+        if let Some(v) = named(&b.style.counter_set).or_else(|| named(&b.style.counter_reset)) {
+            values.insert(page, v);
+        }
+    }
+    let pages: Vec<(Option<String>, bool)> = layout
+        .pages
+        .iter()
+        .map(|p| (p.name.clone(), p.blank))
+        .collect();
+    for (page, number) in
+        layout
+            .pages
+            .iter_mut()
+            .zip(page::page_numbers(&doc.page_rules, &pages, &values))
+    {
+        page.number = number;
+    }
+}
+
+/// The page of the first fragment of each box (running elements: where they occur).
+pub(crate) fn box_pages(layout: &PagedLayout) -> HashMap<BoxId, usize> {
+    fn walk(f: &Fragment, page: usize, out: &mut HashMap<BoxId, usize>) {
+        if f.repeated {
+            return;
+        }
+        out.entry(f.id).or_insert(page);
+        for c in &f.children {
+            walk(c, page, out);
+        }
+    }
+    let mut out = HashMap::new();
+    for (i, page) in layout.pages.iter().enumerate() {
+        for f in &page.fragments {
+            walk(f, i, &mut out);
+        }
+    }
+    for &(page, id) in &layout.running {
+        out.entry(id).or_insert(page);
+    }
+    out
 }
 
 /// The start page name of a box: its `page` value, or else that of its first in-flow
@@ -281,6 +368,12 @@ struct Flow {
     bfc: u32,
     /// The last block formatting context number handed out.
     bfcs: u32,
+    /// The footnotes of the current page, in order: their fragments (with the top of
+    /// the note at 0) and their height.
+    footnotes: Vec<(Vec<Fragment>, f32)>,
+    /// Left edge and width of the footnote area.
+    footnote_x: f32,
+    footnote_width: f32,
 }
 
 impl Flow {
@@ -306,6 +399,38 @@ impl Flow {
             floats: Vec::new(),
             bfc: 0,
             bfcs: 0,
+            footnotes: Vec::new(),
+            footnote_x: geometry.margin_left,
+            footnote_width: geometry.content_width(),
+        }
+    }
+
+    /// Bottom of the page area.
+    fn area_bottom(&self) -> f32 {
+        self.geometry.margin_top + self.geometry.content_height()
+    }
+
+    /// Height of the footnote area of the current page.
+    fn footnote_height(&self) -> f32 {
+        self.footnotes.iter().map(|(_, h)| h).sum()
+    }
+
+    /// Adds a footnote to the current page: the page area left to the flow shrinks.
+    fn add_footnote(&mut self, fragments: Vec<Fragment>, height: f32) {
+        self.footnotes.push((fragments, height));
+        self.limit -= height;
+    }
+
+    /// Places the footnotes of the current page at the bottom of its page area (CSS
+    /// GCPM 3, section 2.3), one below the other.
+    fn place_footnotes(&mut self) {
+        let mut y = self.area_bottom() - self.footnote_height();
+        for (fragments, h) in std::mem::take(&mut self.footnotes) {
+            for mut f in fragments {
+                f.translate(self.footnote_x, y);
+                self.roots.push(f);
+            }
+            y += h;
         }
     }
 
@@ -460,11 +585,13 @@ impl Flow {
             open.consumed += (y - start).max(0.0);
         }
         self.roots.extend(closed);
+        self.place_footnotes();
         let index = self.pages.len();
         self.pages.push(Page {
             geometry: self.geometry,
             blank: self.blank,
             name: self.name.clone(),
+            number: 0,
             fragments: std::mem::take(&mut self.roots),
         });
 
@@ -531,11 +658,13 @@ impl Flow {
     }
 
     fn finish(mut self) -> Vec<Page> {
+        self.place_footnotes();
         if !self.roots.is_empty() || self.pages.is_empty() {
             self.pages.push(Page {
                 geometry: self.geometry,
                 blank: self.blank,
                 name: self.name.clone(),
+                number: 0,
                 fragments: std::mem::take(&mut self.roots),
             });
         }
@@ -562,7 +691,7 @@ impl Flow {
         let old_top = self.geometry.margin_top;
         self.name = name;
         self.geometry = page_geometry_named(page_rules, index, self.blank, self.name.as_deref());
-        self.limit = self.geometry.margin_top + self.geometry.content_height();
+        self.limit = self.area_bottom() - self.footnote_height();
         let dy = self.geometry.margin_top - old_top;
         self.y += dy;
         for open in &mut self.stack {
@@ -792,7 +921,7 @@ impl Engine<'_> {
             );
             let (mut min, mut max) = (p.min_content_width, p.max_content_width);
             for c in self.inline_out_of_flow(id) {
-                if self.tree.get(c).style.float != Float::None {
+                if !matches!(self.tree.get(c).style.float, Float::None | Float::Footnote) {
                     let (cmin, cmax) = self.intrinsic_outer(c);
                     min = min.max(cmin);
                     max = max.max(cmax);
@@ -804,7 +933,8 @@ impl Engine<'_> {
         let mut max: f32 = 0.0;
         for c in children {
             let child = self.tree.get(c);
-            if child.is_out_of_flow() && child.style.float == Float::None {
+            if child.is_out_of_flow() && matches!(child.style.float, Float::None | Float::Footnote)
+            {
                 continue;
             }
             let (cmin, cmax) = self.intrinsic_outer(c);
@@ -875,7 +1005,11 @@ impl Engine<'_> {
                 continue;
             }
             match b.kind {
-                BoxKind::Text(_) | BoxKind::LineBreak | BoxKind::Marker { outside: true } => {}
+                // Leaders have no fragment: they become glyphs once lines are broken.
+                BoxKind::Text(_)
+                | BoxKind::LineBreak
+                | BoxKind::Leader(_)
+                | BoxKind::Marker { outside: true } => {}
                 BoxKind::Inline | BoxKind::Marker { outside: false } => {
                     stack.extend(b.children.iter().rev().copied());
                 }
@@ -999,12 +1133,49 @@ impl Engine<'_> {
     /// Lays out the out-of-flow children of a block container at the current position:
     /// floats are placed, absolutely positioned boxes leave a placeholder.
     fn layout_out_of_flow(&mut self, flow: &mut Flow, id: BoxId, cb_x: f32, cb_width: f32) {
-        if self.tree.get(id).style.float != Float::None {
+        let float = self.tree.get(id).style.float;
+        if float == Float::Footnote {
+            if flow.fragmentable {
+                let (fragments, h) = self.layout_footnote(id, flow.footnote_width);
+                flow.add_footnote(fragments, h);
+            } else {
+                self.footnote_in_place(flow, id, cb_x, cb_width);
+            }
+        } else if float != Float::None {
             self.layout_float(flow, id, cb_x, cb_width);
         } else {
             let y = flow.y + flow.margin.collapsed();
             flow.push_placeholder(id, cb_x, y);
         }
+    }
+
+    /// A footnote laid out without breaks, `width` wide: its fragments, with the top of
+    /// its margin box at the origin, and the height of its margin box.
+    fn layout_footnote(&mut self, id: BoxId, width: f32) -> (Vec<Fragment>, f32) {
+        let mut flow = Flow::unfragmented();
+        self.layout_block(&mut flow, id, 0.0, width, true, None);
+        flow.resolve_margin();
+        let height = flow.y;
+        let fragments = flow
+            .finish()
+            .into_iter()
+            .flat_map(|p| p.fragments)
+            .collect();
+        (fragments, height)
+    }
+
+    /// A footnote where there are no pages (inside a table cell, an inline block or a
+    /// flex item): it stays where it occurs, as a block.
+    fn footnote_in_place(&mut self, flow: &mut Flow, id: BoxId, x: f32, width: f32) {
+        let (fragments, h) = self.layout_footnote(id, width);
+        flow.resolve_margin();
+        let y = flow.y;
+        for mut f in fragments {
+            f.translate(x, y);
+            flow.push_fragment(f);
+        }
+        flow.y += h;
+        flow.placed = true;
     }
 
     /// The border-box height of a block laid out without breaks.
@@ -1294,7 +1465,7 @@ impl Engine<'_> {
         // the paragraph rather than of the line they occur in).
         let out_of_flow = self.inline_out_of_flow(id);
         for &c in &out_of_flow {
-            if self.tree.get(c).style.float != Float::None {
+            if !matches!(self.tree.get(c).style.float, Float::None | Float::Footnote) {
                 self.layout_float(flow, c, x, width);
             }
         }
@@ -1344,6 +1515,32 @@ impl Engine<'_> {
 
         let lines = paragraph.lines;
         let n = lines.len();
+        // Footnotes go with the line of their call: they are laid out now, so that a
+        // line is only placed on a page with room for it and its footnotes.
+        let footnotes: Vec<(usize, BoxId)> = paragraph
+            .out_of_flow
+            .iter()
+            .copied()
+            .filter(|&(_, c)| self.tree.get(c).style.float == Float::Footnote)
+            .collect();
+        let mut line_notes: Vec<Vec<(Vec<Fragment>, f32)>> = (0..n).map(|_| Vec::new()).collect();
+        let mut in_place = Vec::new();
+        for (at, c) in footnotes {
+            if !flow.fragmentable || n == 0 {
+                in_place.push(c);
+                continue;
+            }
+            let line = lines
+                .iter()
+                .position(|l| at < l.text_range.end)
+                .unwrap_or(n - 1);
+            let note = self.layout_footnote(c, flow.footnote_width);
+            line_notes[line].push(note);
+        }
+        let note_heights: Vec<f32> = line_notes
+            .iter()
+            .map(|notes| notes.iter().map(|(_, h)| h).sum())
+            .collect();
         // The block advance of each line: the gap above it (lines moved below floats)
         // and its height.
         let mut gaps = Vec::with_capacity(n);
@@ -1372,7 +1569,8 @@ impl Engine<'_> {
                 let available = flow.remaining() - flow.margin.collapsed();
                 let mut used = 0.0;
                 let mut fit = 0;
-                for h in &heights {
+                for (k, h) in heights.iter().enumerate() {
+                    let h = h + note_heights[i + k];
                     if used + h > available + 0.01 {
                         break;
                     }
@@ -1404,6 +1602,9 @@ impl Engine<'_> {
                 let Some(mut line) = lines.next() else { break };
                 if !(k == 0 && fresh) {
                     flow.y += gaps[i + k];
+                }
+                for (fragments, h) in std::mem::take(&mut line_notes[i + k]) {
+                    flow.add_footnote(fragments, h);
                 }
                 let y = flow.y;
                 let dy = line.top;
@@ -1476,6 +1677,9 @@ impl Engine<'_> {
         for (_, c) in anchors.into_iter().rev() {
             let y = flow.y + flow.margin.collapsed();
             flow.push_placeholder(c, x, y);
+        }
+        for c in in_place {
+            self.layout_out_of_flow(flow, c, x, width);
         }
         if n == 0
             && let Some(mut m) = marker

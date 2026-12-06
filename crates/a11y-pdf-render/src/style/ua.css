@@ -123,3 +123,8 @@ hr { color: gray; border-style: inset; border-width: 1px; margin-block: 0.5em;
 
 /* The marker of list items */
 ::marker { unicode-bidi: isolate; font-variant-numeric: tabular-nums; white-space: pre; }
+
+/* Footnotes (CSS GCPM 3): the call left in the text and the number of the note */
+::footnote-call { content: counter(footnote); vertical-align: super; font-size: smaller;
+                  line-height: normal; }
+::footnote-marker { content: counter(footnote) ". "; }

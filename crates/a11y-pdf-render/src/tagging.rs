@@ -25,7 +25,7 @@ use crate::boxes::{BoxId, BoxKind, BoxTree, Replaced};
 use crate::dom::{Element, NodeId};
 use crate::layout::{Fragment, FragmentKind, PagedLayout};
 use crate::style::StyledDocument;
-use crate::style::properties::{CaptionSide, Display, ListStyleType};
+use crate::style::properties::{CaptionSide, Display, Float, ListStyleType};
 
 /// CSS pixels to PDF points.
 const PT_PER_PX: f32 = 0.75;
@@ -95,6 +95,7 @@ enum Role {
     Code,
     Link,
     Figure,
+    Note,
 }
 
 impl Role {
@@ -663,10 +664,15 @@ impl<'a> Tagger<'a> {
                 self.nodes[n].alt = alt;
                 return Owner::Struct(n);
             }
-            BoxKind::Text(_) | BoxKind::LineBreak | BoxKind::Replaced(_) => {
+            BoxKind::Text(_) | BoxKind::LineBreak | BoxKind::Leader(_) | BoxKind::Replaced(_) => {
                 return Owner::Struct(parent);
             }
             _ => {}
+        }
+        // A footnote is a note (PDF/UA-1, 7.9), wherever its call is.
+        if element.is_some() && b.style.float == Float::Footnote {
+            let node = b.node.expect("an element box has a node");
+            return Owner::Struct(self.node(Key::Element(node), Role::Note, parent, b.node));
         }
         if let Some(e) = element {
             let node = b.node;
@@ -1163,6 +1169,7 @@ impl<'a> Tagger<'a> {
             Role::Quote => Tag::InlineQuote.into(),
             Role::Code => Tag::Code.into(),
             Role::Link => Tag::Link.into(),
+            Role::Note => Tag::Note.into(),
             Role::Figure => Tag::Figure(node.alt.clone())
                 .with_bbox(node.bbox.map(|(page, rect)| BBox::new(page, rect)))
                 .into(),
