@@ -30,7 +30,7 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 
 pub use margin::{MARGIN_BOXES, layout_margin_boxes, targets};
-pub use page::{PageBorder, PageGeometry, page_geometry, page_geometry_named};
+pub use page::{PageBorder, PageGeometry, page_context, page_geometry, page_geometry_named};
 
 use crate::boxes::{BoxId, BoxKind, BoxTree, Replaced, inline_svg_key};
 use crate::css::PageRule;
@@ -166,8 +166,17 @@ pub fn layout_document(
     };
     // The first page takes the start page name of the root (section 4.4).
     let name = tree.root.and_then(|r| start_page_name(tree, r));
-    let geometry = page_geometry_named(&doc.page_rules, 0, false, name.as_deref());
+    let root_style = tree.root.map(|r| (*tree.get(r).style).clone());
+    let geometry = page_context(
+        &doc.page_rules,
+        0,
+        false,
+        name.as_deref(),
+        root_style.as_ref(),
+    )
+    .0;
     let mut flow = Flow::new(geometry, true);
+    flow.root_style = root_style;
     flow.name = name.clone();
     flow.next_name = name;
     if let Some(root) = tree.root {
@@ -374,9 +383,23 @@ struct Flow {
     /// Left edge and width of the footnote area.
     footnote_x: f32,
     footnote_width: f32,
+    /// The root element's style, which the page context inherits.
+    root_style: Option<ComputedStyle>,
 }
 
 impl Flow {
+    /// The geometry of page `index` with the current page name.
+    fn page_geometry(&self, page_rules: &[PageRule], index: usize, blank: bool) -> PageGeometry {
+        page_context(
+            page_rules,
+            index,
+            blank,
+            self.name.as_deref(),
+            self.root_style.as_ref(),
+        )
+        .0
+    }
+
     fn new(geometry: PageGeometry, fragmentable: bool) -> Self {
         Flow {
             fragmentable,
@@ -402,6 +425,7 @@ impl Flow {
             footnotes: Vec::new(),
             footnote_x: geometry.area_left(),
             footnote_width: geometry.content_width(),
+            root_style: None,
         }
     }
 
@@ -493,9 +517,13 @@ impl Flow {
     }
 
     /// The left edge and width left to a block formatting context root (a table, a
-    /// flex container) beside the floats at the next block position.
-    fn beside_floats(&self, x: f32, width: f32) -> (f32, f32) {
-        let y = self.y + self.margin.collapsed();
+    /// flex container) beside the floats at the next block position, below the floats
+    /// it clears.
+    fn beside_floats(&self, x: f32, width: f32, clear: Clear) -> (f32, f32) {
+        let mut y = self.y + self.margin.collapsed();
+        if let Some(c) = self.clearance(clear) {
+            y = y.max(c);
+        }
         if !self.floats_below(y) {
             return (x, width);
         }
@@ -596,7 +624,7 @@ impl Flow {
         });
 
         self.name = self.next_name.clone();
-        self.geometry = page_geometry_named(page_rules, index + 1, false, self.name.as_deref());
+        self.geometry = self.page_geometry(page_rules, index + 1, false);
         self.blank = false;
         self.limit = self.geometry.area_top() + self.geometry.content_height();
         self.y = self.geometry.area_top();
@@ -632,7 +660,7 @@ impl Flow {
         };
         if wrong_side {
             self.blank = true;
-            self.geometry = page_geometry_named(page_rules, index, true, self.name.as_deref());
+            self.geometry = self.page_geometry(page_rules, index, true);
             self.page_break(page_rules);
         }
     }
@@ -690,7 +718,7 @@ impl Flow {
         let index = self.pages.len();
         let old_top = self.geometry.area_top();
         self.name = name;
-        self.geometry = page_geometry_named(page_rules, index, self.blank, self.name.as_deref());
+        self.geometry = self.page_geometry(page_rules, index, self.blank);
         self.limit = self.area_bottom() - self.footnote_height();
         let dy = self.geometry.area_top() - old_top;
         self.y += dy;
@@ -945,7 +973,7 @@ impl Engine<'_> {
     }
 
     /// Min-content and max-content contributions of a box (margin box).
-    fn intrinsic_outer(&mut self, id: BoxId) -> (f32, f32) {
+    pub(super) fn intrinsic_outer(&mut self, id: BoxId) -> (f32, f32) {
         let s = self.tree.get(id).style.clone();
         let border = border_widths(&s);
         let padding = paddings(&s, 0.0);
@@ -1318,7 +1346,7 @@ impl Engine<'_> {
                 ) || child.style.display == Display::FlowRoot;
                 // Block formatting context roots do not overlap floats.
                 let (cx, cw) = if root {
-                    flow.beside_floats(content_x, h.content)
+                    flow.beside_floats(content_x, h.content, child.style.clear)
                 } else {
                     (content_x, h.content)
                 };

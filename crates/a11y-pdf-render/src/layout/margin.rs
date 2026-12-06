@@ -79,10 +79,7 @@ pub fn layout_margin_boxes(
     if doc.page_rules.iter().all(|r| r.margin_boxes.is_empty()) {
         return;
     }
-    let page_style = tree
-        .root
-        .map(|r| tree.get(r).style.clone())
-        .unwrap_or_default();
+    let root_style = tree.root.map(|r| (*tree.get(r).style).clone());
     let pages = layout.pages.len();
     // Named strings, with the page where each is set, in document order.
     let page_of = box_pages(layout);
@@ -96,6 +93,8 @@ pub fn layout_margin_boxes(
     // time: those carry its tagged content, the other copies are artifacts.
     let mut shown: HashSet<BoxId> = HashSet::new();
     let mut tagged: HashSet<BoxId> = HashSet::new();
+    // The style of each page's page context, the parent of its margin boxes.
+    let mut page_styles: HashMap<usize, ComputedStyle> = HashMap::new();
     for (index, page) in layout.pages.iter().enumerate() {
         for name in MARGIN_BOXES {
             let mut matching: Vec<(bool, _, usize, usize, &Declaration)> = Vec::new();
@@ -117,7 +116,17 @@ pub fn layout_margin_boxes(
             matching.sort_by_key(|&(important, spec, order, i, _)| (important, spec, order, i));
             let decls: Vec<&Declaration> = matching.into_iter().map(|m| m.4).collect();
             let g = &page.geometry;
-            let style = margin_box_style(&page_style, name, &decls, g.width, g.height);
+            let page_style = page_styles.entry(index).or_insert_with(|| {
+                super::page_context(
+                    &doc.page_rules,
+                    index,
+                    page.blank,
+                    page.name.as_deref(),
+                    root_style.as_ref(),
+                )
+                .1
+            });
+            let style = margin_box_style(page_style, name, &decls, g.width, g.height);
             let element = match &style.content {
                 Content::Items(items, _) => items.iter().find_map(|item| match item {
                     ContentItem::Element(name, policy) => Some((name, policy.as_deref())),
@@ -248,8 +257,9 @@ pub fn layout_margin_boxes(
             let ids = names.map(|n| boxes.get(n).copied());
             let fixed =
                 ids.map(|id| id.and_then(|id| engine.declared_size(id, true, middle_width)));
-            let sizes = [0, 1, 2]
-                .map(|i| ids[i].map(|id| fixed[i].unwrap_or_else(|| engine.max_content_width(id))));
+            let sizes = [0, 1, 2].map(|i| {
+                ids[i].map(|id| fixed[i].map_or_else(|| engine.intrinsic_outer(id), |f| (f, f)))
+            });
             let spans = distribute(middle_width, sizes, fixed.map(|f| f.is_some()));
             let top = y == 0.0;
             for (id, (start, size)) in ids.into_iter().zip(spans) {
@@ -287,7 +297,9 @@ pub fn layout_margin_boxes(
                 ids.map(|id| id.and_then(|id| engine.declared_size(id, false, middle_height)));
             let sizes = [0, 1, 2].map(|i| {
                 ids[i].map(|id| {
-                    fixed[i].unwrap_or_else(|| engine.content_height(id, widths[i].unwrap_or(w)))
+                    let h = fixed[i]
+                        .unwrap_or_else(|| engine.content_height(id, widths[i].unwrap_or(w)));
+                    (h, h)
                 })
             });
             let spans = distribute(middle_height, sizes, fixed.map(|f| f.is_some()));
@@ -316,65 +328,90 @@ pub fn layout_margin_boxes(
 }
 
 /// Splits `avail` among the start, center and end boxes of a margin edge (`None` when
-/// not generated), from their preferred sizes (section 5.3.2, with the max-content
-/// sizes as flex basis for both growing and shrinking). A `fixed` size (declared
-/// `width` or `height`) is kept; the boxes with `auto` sizes share what is left.
-/// Returns each box's offset and size along the edge.
-fn distribute(avail: f32, sizes: [Option<f32>; 3], fixed: [bool; 3]) -> [(f32, f32); 3] {
+/// not generated), from their outer min-content and max-content sizes (section 5.3.2).
+/// A `fixed` size (declared `width` or `height`) is kept; the boxes with `auto` sizes
+/// share what is left.
+fn distribute(avail: f32, sizes: [Option<(f32, f32)>; 3], fixed: [bool; 3]) -> [(f32, f32); 3] {
     let avail = avail.max(0.0);
-    let flex = |basis: f32, total: f32, space: f32| {
-        if total > 0.0 {
-            (basis + (space - total) * basis / total).max(0.0)
-        } else {
-            space / 2.0
-        }
-    };
     let [a, b, c] = sizes;
     let [fa, fb, fc] = fixed;
+    let max = |s: Option<(f32, f32)>| s.map(|s| s.1);
     let (wa, wb, wc) = match b {
         Some(b) if fb || fa || fc => {
             // Declared sizes: the center box keeps its own or takes what the wider side
             // box leaves on both sides; auto side boxes take what the center leaves.
-            let side = a
+            let side = max(a)
                 .filter(|_| fa)
                 .unwrap_or(0.0)
-                .max(c.filter(|_| fc).unwrap_or(0.0));
-            let wb = if fb { b } else { (avail - 2.0 * side).max(0.0) };
+                .max(max(c).filter(|_| fc).unwrap_or(0.0));
+            let wb = if fb {
+                b.1
+            } else {
+                (avail - 2.0 * side).max(0.0)
+            };
             let rest = ((avail - wb) / 2.0).max(0.0);
             (
-                a.filter(|_| fa).unwrap_or(rest),
+                max(a).filter(|_| fa).unwrap_or(rest),
                 wb,
-                c.filter(|_| fc).unwrap_or(rest),
+                max(c).filter(|_| fc).unwrap_or(rest),
             )
         }
         Some(b) => {
             // The center box is centered: it shares the space with an imaginary box
             // twice as wide as the wider side box.
-            let side = 2.0 * a.unwrap_or(0.0).max(c.unwrap_or(0.0));
-            let wb = if b + side > 0.0 {
-                flex(b, b + side, avail).min(avail)
+            let three = a.is_some() && c.is_some();
+            let (a, c) = (a.unwrap_or_default(), c.unwrap_or_default());
+            let side = (2.0 * a.0.max(c.0), 2.0 * a.1.max(c.1));
+            // Three empty boxes get a third each.
+            let wb = if !three || b.1 + side.1 > 0.0 {
+                share(b, side, avail)
             } else {
-                avail
+                avail / 3.0
             };
             let ws = (avail - wb) / 2.0;
             (ws, wb, ws)
         }
         None => match (a, c) {
             (Some(a), Some(c)) if fa || fc => match (fa, fc) {
-                (true, true) => (a, 0.0, c),
-                (true, false) => (a, 0.0, (avail - a).max(0.0)),
-                _ => ((avail - c).max(0.0), 0.0, c),
+                (true, true) => (a.1, 0.0, c.1),
+                (true, false) => (a.1, 0.0, (avail - a.1).max(0.0)),
+                _ => ((avail - c.1).max(0.0), 0.0, c.1),
             },
-            (Some(a), None) if fa => (a, 0.0, avail),
-            (None, Some(c)) if fc => (avail, 0.0, c),
+            (Some(a), None) if fa => (a.1, 0.0, avail),
+            (None, Some(c)) if fc => (avail, 0.0, c.1),
             (Some(a), Some(c)) => {
-                let wa = flex(a, a + c, avail).min(avail);
+                let wa = share(a, c, avail);
                 (wa, 0.0, avail - wa)
             }
             _ => (avail, 0.0, avail),
         },
     };
     [(0.0, wa), ((avail - wb) / 2.0, wb), (avail - wc, wc)]
+}
+
+/// The size of `a` when it shares `avail` with `b`, from their (min-content,
+/// max-content) sizes (section 5.3.2.1): when the max-content sizes fit, they grow in
+/// proportion to them; when only the min-content sizes fit, from those, in proportion
+/// to the difference between the two; otherwise they shrink in proportion to the
+/// min-content sizes.
+fn share(a: (f32, f32), b: (f32, f32), avail: f32) -> f32 {
+    let (min, max) = (a.0 + b.0, a.1 + b.1);
+    let size = if max <= avail {
+        if max > 0.0 {
+            a.1 + (avail - max) * a.1 / max
+        } else {
+            avail / 2.0
+        }
+    } else if min < avail {
+        let flex = (a.1 - a.0) + (b.1 - b.0);
+        let part = if flex > 0.0 { (a.1 - a.0) / flex } else { 0.5 };
+        a.0 + (avail - min) * part
+    } else if min > 0.0 {
+        avail * a.0 / min
+    } else {
+        avail / 2.0
+    };
+    size.clamp(0.0, avail)
 }
 
 /// Which of the values assigned to a running element or a named string (in document
@@ -504,8 +541,8 @@ fn content_text(
     Some(out)
 }
 
-/// The computed style of a margin box: the page context (the root element's style)
-/// is its parent, the defaults of section 5.3.1 come first, then `decls` in cascade
+/// The computed style of a margin box: the page context (which inherits from the root
+/// element) is its parent, the defaults of section 5.3.1 come first, then `decls` in cascade
 /// order (lowest priority first).
 fn margin_box_style(
     parent: &ComputedStyle,
@@ -612,11 +649,6 @@ fn margin_box_style(
 }
 
 impl Engine<'_> {
-    /// The max-content border-box width of a margin box.
-    fn max_content_width(&mut self, id: BoxId) -> f32 {
-        self.horizontal(id, 1.0e6, true).border_box()
-    }
-
     /// The size of a margin box with a declared `width` (`horizontal`) or `height`,
     /// resolved against `reference`: its border box and margins. `None` when `auto`.
     fn declared_size(&self, id: BoxId, horizontal: bool, reference: f32) -> Option<f32> {
@@ -706,10 +738,14 @@ mod tests {
 
     #[test]
     fn distribute_centers_the_center_box() {
-        let [a, b, c] = distribute(300.0, [None, Some(50.0), None], [false; 3]);
+        let [a, b, c] = distribute(300.0, [None, Some((50.0, 50.0)), None], [false; 3]);
         assert_eq!(b, (0.0, 300.0));
         assert_eq!((a.1, c.1), (0.0, 0.0));
-        let [a, b, c] = distribute(300.0, [Some(40.0), Some(50.0), Some(20.0)], [false; 3]);
+        let [a, b, c] = distribute(
+            300.0,
+            [Some((40.0, 40.0)), Some((50.0, 50.0)), Some((20.0, 20.0))],
+            [false; 3],
+        );
         // The center box grows in proportion with an imaginary 80-wide side box.
         assert!((b.1 - 300.0 * 50.0 / 130.0).abs() < 1e-3);
         assert!((b.0 - (300.0 - b.1) / 2.0).abs() < 1e-3);
@@ -719,12 +755,25 @@ mod tests {
 
     #[test]
     fn distribute_shares_between_two_side_boxes() {
-        let [a, _, c] = distribute(300.0, [Some(100.0), None, Some(50.0)], [false; 3]);
+        let [a, _, c] = distribute(
+            300.0,
+            [Some((100.0, 100.0)), None, Some((50.0, 50.0))],
+            [false; 3],
+        );
         assert!((a.1 - 200.0).abs() < 1e-3);
         assert!((c.1 - 100.0).abs() < 1e-3);
         assert!((c.0 - 200.0).abs() < 1e-3);
-        let [a, _, _] = distribute(300.0, [Some(100.0), None, None], [false; 3]);
+        let [a, _, _] = distribute(300.0, [Some((100.0, 100.0)), None, None], [false; 3]);
         assert_eq!(a, (0.0, 300.0));
+    }
+
+    #[test]
+    fn share_uses_min_content_when_max_content_does_not_fit() {
+        // dimensions-006 in WPT: 4em..17em and 2em..5em in 20em.
+        let a = share((4.0, 17.0), (2.0, 5.0), 20.0);
+        assert!((a - 15.375).abs() < 1e-3);
+        // Not even the min-content sizes fit: they shrink in proportion.
+        assert!((share((6.0, 9.0), (2.0, 3.0), 4.0) - 3.0).abs() < 1e-3);
     }
 
     #[test]

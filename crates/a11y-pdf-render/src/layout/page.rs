@@ -168,6 +168,19 @@ pub fn page_geometry_named(
     blank: bool,
     name: Option<&str>,
 ) -> PageGeometry {
+    page_context(rules, index, blank, name, None).0
+}
+
+/// The geometry of a page and the computed style of its page context, which inherits
+/// from `root`, the root element's style (CSS Paged Media 3, section 3.3), or from the
+/// initial values without one.
+pub fn page_context(
+    rules: &[PageRule],
+    index: usize,
+    blank: bool,
+    name: Option<&str>,
+    root: Option<&ComputedStyle>,
+) -> (PageGeometry, ComputedStyle) {
     let mut matching: Vec<(bool, Specificity, usize, &Declaration)> = Vec::new();
     for (order, rule) in rules.iter().enumerate() {
         if let Some(spec) = rule_applies(rule, index, blank, name) {
@@ -181,17 +194,19 @@ pub fn page_geometry_named(
     let mut geometry = PageGeometry::default();
     let mut margins: [Option<String>; 4] = Default::default();
     // The other properties of the page context, computed as for an element.
-    let mut style = ComputedStyle::initial();
+    let initial = ComputedStyle::initial();
+    let parent = root.unwrap_or(&initial);
+    let mut style = ComputedStyle::inherit_from(parent);
     let mut ctx = ComputeContext {
         lengths: LengthContext {
-            em: style.font_size,
-            rem: style.font_size,
+            em: parent.font_size,
+            rem: parent.font_size,
             vw: geometry.width,
             vh: geometry.height,
         },
-        parent_font_size: style.font_size,
-        parent_font_weight: style.font_weight,
-        color: style.color,
+        parent_font_size: parent.font_size,
+        parent_font_weight: parent.font_weight,
+        color: parent.color,
     };
     let mut longhands = Vec::new();
     // Cascade positions of the last `size`, `width` and `height`: the later of `size`
@@ -229,26 +244,38 @@ pub fn page_geometry_named(
         }
     }
     // The font first: `em` in the other properties refers to it.
+    let apply = |style: &mut ComputedStyle, name: &str, value: &str, ctx: &ComputeContext| {
+        if shorthands::is_global_keyword(value) {
+            let inherits = match value.trim().to_ascii_lowercase().as_str() {
+                "inherit" => true,
+                "initial" => false,
+                _ => crate::style::properties::is_inherited(name).unwrap_or(false),
+            };
+            style.copy_property(name, if inherits { parent } else { &initial });
+        } else {
+            style.set_property(name, value, ctx);
+        }
+    };
     for (name, value) in &longhands {
         if name.starts_with("font") {
-            style.set_property(name, value, &ctx);
+            apply(&mut style, name, value, &ctx);
         }
     }
     ctx.lengths.em = style.font_size;
     for (name, value) in &longhands {
         if name == "color" {
-            style.set_property(name, value, &ctx);
+            apply(&mut style, name, value, &ctx);
         }
     }
     ctx.color = style.color;
     for (name, value) in &longhands {
         if !name.starts_with("font") && name != "color" {
-            style.set_property(name, value, &ctx);
+            apply(&mut style, name, value, &ctx);
         }
     }
     let ctx = LengthContext {
         em: style.font_size,
-        rem: 16.0,
+        rem: parent.font_size,
         vw: geometry.width,
         vh: geometry.height,
     };
@@ -323,7 +350,7 @@ pub fn page_geometry_named(
                 + h;
         }
     }
-    geometry
+    (geometry, style)
 }
 
 /// The `page` counter of each page (CSS Paged Media 3, section 4.5; CSS Lists 3).

@@ -146,6 +146,63 @@ pub fn style_document(document: Document, options: &StyleOptions) -> StyledDocum
             author = collect_author_sheets(&document, &again, &mut diagnostics);
         }
     }
+    let (mut styles, mut pseudo) = cascade(&document, &author, media, &mut diagnostics);
+    // The page context inherits from the root element (section 3.3): its `em` and
+    // `rem` are known only now. The sheets are read and applied again if they change
+    // the first page's area.
+    if !page_rules.is_empty()
+        && let Some(root) = document
+            .document_element()
+            .and_then(|r| styles[r.0].clone())
+    {
+        let (first, _) = crate::layout::page_context(&page_rules, 0, false, None, Some(&root));
+        let area = MediaContext {
+            width: first.content_width(),
+            height: first.content_height(),
+        };
+        if area != media {
+            media = area;
+            let again = StyleOptions {
+                media,
+                stylesheets: options.stylesheets.clone(),
+                load: options.load,
+            };
+            diagnostics = StyleDiagnostics::default();
+            author = collect_author_sheets(&document, &again, &mut diagnostics);
+            (styles, pseudo) = cascade(&document, &author, media, &mut diagnostics);
+        }
+    }
+
+    let page_rules = author
+        .iter()
+        .flat_map(|s| s.page_rules.iter().cloned())
+        .collect();
+    let font_faces = author
+        .iter()
+        .flat_map(|s| s.font_faces.iter().cloned())
+        .collect();
+    StyledDocument {
+        document,
+        styles,
+        pseudo,
+        page_rules,
+        font_faces,
+        diagnostics,
+    }
+}
+
+/// The styles of the elements and pseudo-elements of `document`: the cascade of the
+/// user agent sheet and `author` for `media`.
+#[allow(clippy::type_complexity)]
+fn cascade(
+    document: &Document,
+    author: &[Stylesheet],
+    media: MediaContext,
+    diagnostics: &mut StyleDiagnostics,
+) -> (
+    Vec<Option<Arc<ComputedStyle>>>,
+    HashMap<(NodeId, PseudoElement), Arc<ComputedStyle>>,
+) {
     let ua = Stylesheet::parse(USER_AGENT_CSS, &media);
 
     let mut rules = Vec::new();
@@ -166,7 +223,7 @@ pub fn style_document(document: Document, options: &StyleOptions) -> StyledDocum
             }
         }
     }
-    for sheet in &author {
+    for sheet in author {
         diagnostics
             .dropped_rules
             .extend(sheet.errors.iter().cloned());
@@ -174,7 +231,7 @@ pub fn style_document(document: Document, options: &StyleOptions) -> StyledDocum
 
     let index = RuleIndex::new(&rules);
     let mut styler = Styler {
-        doc: &document,
+        doc: document,
         rules: &rules,
         index: &index,
         media,
@@ -183,27 +240,11 @@ pub fn style_document(document: Document, options: &StyleOptions) -> StyledDocum
         customs: vec![None; document.len()],
         pseudo: HashMap::new(),
         root_font_size: 16.0,
-        diagnostics: &mut diagnostics,
+        diagnostics,
     };
     styler.run();
     let Styler { styles, pseudo, .. } = styler;
-
-    let page_rules = author
-        .iter()
-        .flat_map(|s| s.page_rules.iter().cloned())
-        .collect();
-    let font_faces = author
-        .iter()
-        .flat_map(|s| s.font_faces.iter().cloned())
-        .collect();
-    StyledDocument {
-        document,
-        styles,
-        pseudo,
-        page_rules,
-        font_faces,
-        diagnostics,
-    }
+    (styles, pseudo)
 }
 
 /// The document's style sheets in order: `<style>` elements and stylesheet links, then
