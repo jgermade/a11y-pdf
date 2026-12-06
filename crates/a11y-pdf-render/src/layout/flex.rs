@@ -19,7 +19,7 @@ use taffy::{
     TraversePartialTree, TraverseTree,
 };
 
-use super::pieces::Piece;
+use super::pieces::{Piece, Splitter};
 use super::{
     BreakBetween, BreakInside, Engine, Flow, Fragment, FragmentKind, Open, Rect, border_widths,
     cloned_edges, lpa, paddings,
@@ -837,6 +837,125 @@ impl Engine<'_> {
             .find_map(|c| self.item_break(flow, c, after))
     }
 
+    /// The items of a column flex container, which `groups` group, with each flex line
+    /// fragmented on its own (CSS Flexbox 1, section 12): a forced break between two
+    /// items of a line, or an item of the line that cannot be split straddling a
+    /// fragmentainer end, moves the rest of the line to the next fragmentainer. The
+    /// container's border box starts `head` above the current position of `flow`.
+    fn break_flex_lines(
+        &self,
+        flow: &Flow,
+        groups: Vec<Piece>,
+        head: f32,
+        bottom: f32,
+    ) -> (Vec<Piece>, f32) {
+        let mut items = Vec::new();
+        let mut y = head;
+        for p in groups.clone() {
+            y += p.gap_before;
+            for mut f in p.fragments {
+                f.translate(0.0, y);
+                items.push(f);
+            }
+            y += p.height;
+        }
+        // The fragmentainer ends, from the container's top.
+        let first = flow.limit - (flow.y - head);
+        let page = flow.next_page_height(self.page_rules).max(1.0);
+        let boundary = |y: f32| {
+            if y <= first + 0.01 {
+                first
+            } else {
+                first + ((y - first - 0.01) / page).ceil() * page
+            }
+        };
+        let at_boundary =
+            |y: f32| (y - first).abs() < 0.01 || (y > first && (y - boundary(y)).abs() < 0.01);
+        let splitter = Splitter {
+            tree: self.tree,
+            page,
+            full: page,
+            strict: true,
+            slice_tall: flow.columns.is_none(),
+            at_top: false,
+        };
+        // Flex lines: items whose horizontal extents overlap.
+        let mut order: Vec<usize> = (0..items.len()).collect();
+        order.sort_by(|&a, &b| items[a].rect.x.total_cmp(&items[b].rect.x));
+        let mut lines: Vec<(f32, f32, Vec<usize>)> = Vec::new();
+        for i in order {
+            let r = items[i].rect;
+            match lines
+                .iter_mut()
+                .find(|(x0, x1, _)| r.x < *x1 - 0.01 && r.x + r.width > *x0 + 0.01)
+            {
+                Some((x0, x1, line)) => {
+                    *x0 = x0.min(r.x);
+                    *x1 = x1.max(r.x + r.width);
+                    line.push(i);
+                }
+                None => lines.push((r.x, r.x + r.width, vec![i])),
+            }
+        }
+        // A single line is fragmented as the pieces are placed.
+        if lines.len() < 2 {
+            return (groups, bottom);
+        }
+        for (_, _, mut line) in lines {
+            line.sort_by(|&a, &b| items[a].rect.y.total_cmp(&items[b].rect.y));
+            let mut shift = 0.0;
+            for k in 0..line.len() {
+                let i = line[k];
+                items[i].translate(0.0, shift);
+                let r = items[i].rect;
+                let forced = k > 0
+                    && (self.edge_break(flow, items[line[k - 1]].id, true).is_some()
+                        || self.edge_break(flow, items[i].id, false).is_some());
+                let end = boundary(r.y + 0.02);
+                let delta = if forced {
+                    if at_boundary(r.y) {
+                        0.0
+                    } else {
+                        boundary(r.y) - r.y
+                    }
+                } else if splitter.whole(&items[i])
+                    && end < r.y + r.height - 0.01
+                    && !at_boundary(r.y)
+                    && r.height <= page + 0.01
+                {
+                    end - r.y
+                } else {
+                    0.0
+                };
+                if delta > 0.0 {
+                    items[i].translate(0.0, delta);
+                    shift += delta;
+                } else if k > 0 && at_boundary(r.y) && r.y > first - 0.01 {
+                    // A break avoided between two items: the one before moves with it.
+                    let p = line[k - 1];
+                    let pr = items[p].rect;
+                    let avoid_column = flow.columns.is_some()
+                        && (self.tree.get(items[p].id).style.break_after
+                            == BreakBetween::AvoidColumn
+                            || self.tree.get(items[i].id).style.break_before
+                                == BreakBetween::AvoidColumn);
+                    if (self.avoids_break_between(items[p].id, items[i].id) || avoid_column)
+                        && !at_boundary(pr.y)
+                        && pr.height <= page + 0.01
+                        // (One with content breaks inside it instead: not done.)
+                        && (items[p].children.is_empty() || splitter.whole(&items[p]))
+                    {
+                        let d = r.y - pr.y;
+                        items[p].translate(0.0, d);
+                        items[i].translate(0.0, d);
+                        shift += d;
+                    }
+                }
+            }
+        }
+        pieces(items, head)
+    }
+
     /// Lays out a flex or grid container into the flow.
     pub(super) fn layout_flex_grid(
         &mut self,
@@ -848,6 +967,7 @@ impl Engine<'_> {
     ) {
         let b = self.tree.get(id);
         let s = b.style.clone();
+        let b_kind = b.kind.clone();
         let shrink = b.is_inline_level() || b.is_out_of_flow();
         let h = self.horizontal(id, cb_width, shrink);
         let x = cb_x + h.margin_left;
@@ -943,6 +1063,15 @@ impl Engine<'_> {
         flow.resolve_margin();
         flow.y += head;
         flow.placed = true;
+        let column = matches!(
+            s.flex_direction,
+            FlexDirection::Column | FlexDirection::ColumnReverse
+        );
+        let (pieces, bottom) = if b_kind == BoxKind::Flex && column && flow.fragmentable {
+            self.break_flex_lines(flow, pieces, head, bottom)
+        } else {
+            (pieces, bottom)
+        };
         self.place_pieces(flow, pieces, &[], &[], head);
 
         // The rest of the container: free space at the end, padding and border.

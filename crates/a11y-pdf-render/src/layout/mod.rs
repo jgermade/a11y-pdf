@@ -1204,11 +1204,32 @@ impl Engine<'_> {
         let soft = |v: BreakBetween| {
             avoid(v) || matches!(v, BreakBetween::Auto | BreakBetween::AvoidColumn)
         };
-        let (a, b) = (
-            self.tree.get(before).style.break_after,
-            self.tree.get(after).style.break_before,
-        );
-        (avoid(a) || avoid(b)) && soft(a) && soft(b)
+        // The values on each side: the box's own and those its last (first) in-flow
+        // child propagates to it (CSS Fragmentation 3, section 3.1).
+        let values = |id: BoxId, after_side: bool| {
+            let mut out = Vec::new();
+            let mut cur = Some(id);
+            while let Some(i) = cur {
+                let s = &self.tree.get(i).style;
+                out.push(if after_side {
+                    s.break_after
+                } else {
+                    s.break_before
+                });
+                let mut children = self.tree.get(i).children.iter().copied().filter(|&c| {
+                    let k = self.tree.get(c);
+                    !k.is_out_of_flow() && !k.is_inline_level()
+                });
+                cur = if after_side {
+                    children.next_back()
+                } else {
+                    children.next()
+                };
+            }
+            out
+        };
+        let (a, b) = (values(before, true), values(after, false));
+        a.iter().chain(&b).any(|&v| avoid(v)) && a.iter().chain(&b).all(|&v| soft(v))
     }
 
     /// The used value of a `height` or `min-height` of an in-flow box: a length, or a

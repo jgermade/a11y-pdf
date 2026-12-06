@@ -63,7 +63,7 @@ pub(super) struct Splitter<'a> {
 impl Splitter<'_> {
     /// Whether the fragment moves down whole when it straddles a break: lines,
     /// replaced elements and boxes with `break-inside: avoid` that fit a fragmentainer.
-    fn whole(self, f: &Fragment) -> bool {
+    pub(super) fn whole(self, f: &Fragment) -> bool {
         match f.kind {
             FragmentKind::Line { .. } => true,
             FragmentKind::Box => {
