@@ -217,6 +217,9 @@ pub fn layout_margin_boxes(
         forced_basis: HashMap::new(),
         positioned_basis: HashMap::new(),
         slices: HashMap::new(),
+        pending_marker: None,
+        slice_used: HashMap::new(),
+        slice_consumed: HashMap::new(),
         icb_height: layout
             .pages
             .first()

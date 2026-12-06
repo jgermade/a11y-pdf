@@ -182,6 +182,9 @@ pub fn layout_document(
         forced_basis: HashMap::new(),
         positioned_basis: HashMap::new(),
         slices: HashMap::new(),
+        pending_marker: None,
+        slice_used: HashMap::new(),
+        slice_consumed: HashMap::new(),
         icb_height: 0.0,
     };
     // The first page takes the start page name of the root (section 4.4).
@@ -1213,6 +1216,14 @@ struct Engine<'a> {
     positioned_basis: HashMap<BoxId, f32>,
     /// Boxes split around spanners, in the column set being laid out.
     slices: HashMap<BoxId, multicol::Slice>,
+    /// An outside list marker with no line of its own (its list item starts with a
+    /// block): its list item, the marker, and the block container whose first line
+    /// took it.
+    pending_marker: Option<(BoxId, Fragment, Option<BoxId>)>,
+    /// The content height a box split around spanners took in the part just laid
+    /// out, and in all its parts so far.
+    slice_used: HashMap<BoxId, f32>,
+    slice_consumed: HashMap<BoxId, f32>,
     /// The height of the initial containing block: the first page area.
     icb_height: f32,
 }
@@ -2258,7 +2269,9 @@ impl Engine<'_> {
             .map(|v| match s.box_sizing {
                 BoxSizing::ContentBox => v,
                 BoxSizing::BorderBox => (v - top_edge - bottom_edge).max(0.0),
-            });
+            })
+            // (Less what its parts before took.)
+            .map(|v| (v - slice.as_ref().map_or(0.0, |s| s.consumed)).max(0.0));
         let min_height = self
             .used_height(id, &s.min_height)
             .filter(|_| last)
@@ -2302,6 +2315,9 @@ impl Engine<'_> {
                 start + top_edge
             };
             let content_so_far = consumed + (flow.y - content_top);
+            if slice.is_some() && !last {
+                self.slice_used.insert(id, content_so_far);
+            }
             let target = match height {
                 Some(h) => (h - breaks as f32 * per_break)
                     .max(min_height)
@@ -2525,7 +2541,7 @@ impl Engine<'_> {
                 if floats { Some(&mut space) } else { None },
             )
         };
-        let marker = self.outside_marker(id);
+        let mut marker = self.outside_marker(id);
         let s = self.tree.get(id).style.clone();
         let orphans = s.orphans.max(1) as usize;
         let widows = s.widows.max(1) as usize;
@@ -2539,8 +2555,39 @@ impl Engine<'_> {
             .collect();
         anchors.reverse();
 
-        let lines = paragraph.lines;
+        let mut lines = paragraph.lines;
+        // An outside marker alone (with white space at most), with blocks after it in
+        // its list item, goes on the first line of the content that follows.
+        let item = self.tree.get(id).parent;
+        let alone = marker.is_some()
+            && lines.iter().all(|l| l.items.is_empty())
+            && item.is_some_and(|i| {
+                let children = &self.tree.get(i).children;
+                children
+                    .iter()
+                    .skip_while(|&&c| c != id)
+                    .skip(1)
+                    .any(|&c| self.has_lines(c))
+            });
+        if alone {
+            lines.clear();
+        }
         let n = lines.len();
+        if alone
+            && marker.is_some()
+            && let Some(item) = item
+            && self.tree.get(item).children.last() != Some(&id)
+        {
+            self.pending_marker = marker.take().map(|m| (item, m, None));
+        } else if n > 0
+            && marker.is_none()
+            && let Some((item, m, used)) = &mut self.pending_marker
+            && used.is_none_or(|u| u == id)
+            && std::iter::successors(Some(id), |&a| self.tree.get(a).parent).any(|a| a == *item)
+        {
+            *used = Some(id);
+            marker = Some(m.clone());
+        }
         // Footnotes go with the line of their call: they are laid out now, so that a
         // line is only placed on a page with room for it and its footnotes.
         let footnotes: Vec<(usize, BoxId)> = paragraph
@@ -2837,6 +2884,13 @@ impl Engine<'_> {
             &mut |a| sizes.get(&a).copied().unwrap_or_default(),
             Some(&mut space),
         )
+    }
+
+    /// Whether in-flow box `id` or a block inside it has inline content.
+    fn has_lines(&self, id: BoxId) -> bool {
+        let b = self.tree.get(id);
+        !b.is_out_of_flow()
+            && (self.has_inline_content(id) || b.children.iter().any(|&c| self.has_lines(c)))
     }
 
     /// The outside list marker of a block container, laid out as one line. Its

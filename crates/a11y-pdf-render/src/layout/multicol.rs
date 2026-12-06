@@ -128,6 +128,8 @@ pub(super) struct Slice {
     pub children: Vec<BoxId>,
     pub first: bool,
     pub last: bool,
+    /// The content height of the box laid out in the parts before this one.
+    pub consumed: f32,
 }
 
 /// The content of a multi-column container in document order, for finding spanners.
@@ -201,6 +203,8 @@ impl Engine<'_> {
             }
             _ => None,
         };
+        // (Sized from outside, as a flexed or stretched flex item.)
+        let fixed = self.forced_basis.get(&id).copied().or(fixed);
         let limit = fixed.map_or(max, |f| Some(max.map_or(f, |m| f.min(m))));
         let rule = (s.column_rule_style != BorderStyle::None
             && s.column_rule_style != BorderStyle::Hidden
@@ -250,22 +254,51 @@ impl Engine<'_> {
             return;
         }
         // With spanners, the column sets take the height of their content; those before
-        // a spanner are balanced (section 7.1). With `column-fill: auto`, the last set
-        // fills the height left in a container of fixed height.
+        // a spanner are balanced (section 7.1). The last set of a container of fixed
+        // height gets the height left (filled with `column-fill: auto`).
         let limit = set.limit;
         set.limit = None;
         set.fixed = None;
         flow.resolve_margin();
         let (top, top_page) = (flow.y, flow.pages.len());
         let n = parts.len();
+        // (Laid out afresh: earlier layouts of the container, as trials, took nothing.)
+        for part in &parts {
+            if let Part::Set(_, slices) = part {
+                for k in slices.keys() {
+                    self.slice_consumed.remove(k);
+                    self.slice_used.remove(k);
+                }
+            }
+        }
         for (i, part) in parts.into_iter().enumerate() {
             match part {
                 Part::Set(items, slices) => {
                     let keys: Vec<BoxId> = slices.keys().copied().collect();
+                    let mut slices = slices;
+                    for (k, sl) in &mut slices {
+                        sl.consumed = self.slice_consumed.get(k).copied().unwrap_or(0.0);
+                    }
                     self.slices.extend(slices);
                     let balance = balance || i + 1 < n;
+                    // With a `column-height`, rows after a spanner keep to the rows of
+                    // the container: they start at the next one below it.
+                    if let Some(h) = set.column_height
+                        && set.wrap
+                        && i > 0
+                        && flow.pages.len() == top_page
+                    {
+                        let pitch = h + set.row_gap;
+                        if pitch > 0.0 {
+                            let k = ((flow.y - top) / pitch - 0.001).ceil().max(0.0);
+                            flow.y = flow.y.max(top + k * pitch);
+                        }
+                    }
                     let set = match limit {
-                        Some(l) if !balance && flow.pages.len() == top_page => ColumnSet {
+                        // (The last set of a container of fixed height, balanced or
+                        // not, gets the height left: what does not fit overflows to
+                        // the side.)
+                        Some(l) if i + 1 == n && flow.pages.len() == top_page => ColumnSet {
                             limit: Some((l - (flow.y - top)).max(0.0)),
                             ..set
                         },
@@ -274,6 +307,10 @@ impl Engine<'_> {
                     self.column_set(flow, &set, Content::Blocks(&items), balance, &mut start);
                     for k in keys {
                         self.slices.remove(&k);
+                        // What the box took in this part, for its height in the next.
+                        if let Some(u) = self.slice_used.remove(&k) {
+                            *self.slice_consumed.entry(k).or_default() += u;
+                        }
                     }
                 }
                 Part::Spanner(c) => {
@@ -351,6 +388,7 @@ impl Engine<'_> {
                             children: Vec::new(),
                             first: true,
                             last: false,
+                            consumed: 0.0,
                         },
                     );
                     open.push(b);
@@ -387,6 +425,7 @@ impl Engine<'_> {
                                 children: Vec::new(),
                                 first: false,
                                 last: false,
+                                consumed: 0.0,
                             },
                         );
                     }
@@ -450,7 +489,7 @@ impl Engine<'_> {
                 h
             }
         });
-        let (first, page, one_row) = match column_height {
+        let (first, page, mut one_row) = match column_height {
             Some(h) => (h, h, !wrap),
             None => (first, page, one_row),
         };
@@ -468,6 +507,42 @@ impl Engine<'_> {
             violations,
             mut regions,
         } = self.column_pages(id, content, columns);
+        // Not even the content of the first column fits in the room left here (it
+        // cannot break): the columns start in the next fragmentainer.
+        if flow.fragmentable
+            && flow.limit.is_finite()
+            && column_height.is_none()
+            && first < page - 0.01
+            && flow.y > flow.geometry.area_top() + 0.01
+            && pages
+                .first()
+                .is_some_and(|p| content_bottom(std::slice::from_ref(p)) > first + 0.01)
+        {
+            flow.y = flow.limit;
+            flow.page_break(self.page_rules);
+            return self.column_set(flow, set, content, balance, start);
+        }
+        if balance && !one_row && pages.len() > count && column_height.is_none() {
+            // Forced breaks make more columns than a row has, their content fitting
+            // here: the extra columns overflow to the side, in one row.
+            let tall = Columns {
+                first: f32::INFINITY,
+                rest: f32::INFINITY,
+                ..columns
+            };
+            let laid = self.column_pages(id, content, tall);
+            let h = content_bottom(&laid.pages);
+            if laid.pages.len() > count && h <= first + 0.01 {
+                one_row = true;
+                columns = Columns {
+                    first: h,
+                    rest: h,
+                    ..columns
+                };
+                pages = laid.pages;
+                regions = laid.regions;
+            }
+        }
         if balance && (pages.len() <= count || !one_row) {
             // Balancing the last row (the only one, or the one on the last page): the
             // lowest height at which its content still fits in its columns. The rows
@@ -516,6 +591,15 @@ impl Engine<'_> {
                     hi = mid;
                 } else {
                     lo = mid;
+                }
+            }
+            // (A whole height close by that fits too: the bisection's imprecision would
+            // leave slivers of the heights after it.)
+            let round = hi.round();
+            if (hi - round).abs() < 0.01 {
+                let trial = self.column_pages(id, content, with(round));
+                if trial.pages.len() <= k + count && trial.violations <= violations {
+                    hi = round;
                 }
             }
             columns = with(hi);

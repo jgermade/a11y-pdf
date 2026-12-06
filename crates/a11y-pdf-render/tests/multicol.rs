@@ -332,3 +332,50 @@ fn a_line_break_alone_makes_one_line() {
     let one = boxes(r#"<div id="b">x</div>"#, "b")[0].5;
     assert_eq!(boxes(html, "b")[0].5, one);
 }
+
+#[test]
+fn forced_breaks_beyond_the_column_count_overflow_to_the_side() {
+    // Three columns of content in two: the third overflows beside them, in one row.
+    let html = r#"<div style="columns: 2; gap: 0; width: 100px">
+        <div id="a" style="height: 100px"></div>
+        <div id="b" style="break-before: column; height: 90px"></div>
+        <div id="c" style="break-before: column; height: 10px"></div></div>"#;
+    let at: Vec<(usize, f32, f32)> = boxes(html, "").iter().map(|b| (b.1, b.2, b.3)).collect();
+    // (The page margin is 50px.)
+    assert_eq!(at, [(0, 50.0, 50.0), (0, 100.0, 50.0), (0, 150.0, 50.0)]);
+}
+
+#[test]
+fn the_last_column_set_gets_the_height_left_in_the_container() {
+    // 200px: 100 for the first set, 50 for the spanner, 50 left for the last set.
+    let html = r#"<div style="columns: 2; gap: 0; width: 200px; height: 200px">
+        <div style="height: 200px"></div>
+        <div style="column-span: all; height: 50px"></div>
+        <div id="b" style="height: 200px"></div></div>"#;
+    let b: Vec<(f32, f32)> = boxes(html, "b").iter().map(|b| (b.2, b.5)).collect();
+    assert_eq!(
+        b,
+        [(50.0, 50.0), (150.0, 50.0), (250.0, 50.0), (350.0, 50.0)]
+    );
+}
+
+#[test]
+fn a_box_split_around_a_spanner_spreads_its_height_over_its_parts() {
+    let html = r#"<div style="columns: 2; gap: 0; width: 200px">
+        <div id="box" style="height: 250px">
+          <div style="height: 200px"></div>
+          <div style="column-span: all; height: 50px"></div>
+          <div style="height: 20px"></div></div></div>"#;
+    // 200 before the spanner (two columns of 100), 50 after it.
+    let total: f32 = boxes(html, "box").iter().map(|b| b.5).sum();
+    assert_eq!(total, 250.0);
+}
+
+#[test]
+fn a_marker_before_blocks_goes_on_their_first_line() {
+    let item = |html: &str| boxes(html, "li")[0].5;
+    assert_eq!(
+        item(r#"<ul><li id="li"><p style="margin: 0">one</p></li></ul>"#),
+        item(r#"<ul><li id="li">one</li></ul>"#)
+    );
+}

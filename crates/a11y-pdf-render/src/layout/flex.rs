@@ -517,7 +517,9 @@ impl<'e, 'a> Tree<'e, 'a> {
         let id = self.nodes[index].id;
         if self.nodes[index].kind == Kind::Leaf {
             let mut f = self.laid(id, w).clone();
-            if self.percent_children(id) {
+            let columns = (f.rect.height - h).abs() > 0.01
+                && super::multicol::is_multicol(&self.engine.tree.get(id).style);
+            if columns || self.percent_children(id) {
                 // Sized by the container: percentages inside refer to that size.
                 let s = &self.engine.tree.get(id).style;
                 let (b, p) = (border_widths(s), paddings(s, 0.0));
