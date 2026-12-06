@@ -188,7 +188,16 @@ fn write(
         surface.push_transform(&Transform::from_scale(PT_PER_PX, PT_PER_PX));
         if let Some(color) = canvas {
             Tagger::start_artifact(&mut surface);
-            fill_rect(&mut surface, 0.0, 0.0, g.width, g.height, color);
+            // The document canvas covers the page box's border box: the page area,
+            // not the page margins (CSS Paged Media 3, section 3.1).
+            fill_rect(
+                &mut surface,
+                g.margin_left,
+                g.margin_top,
+                g.content_width(),
+                g.content_height(),
+                color,
+            );
             surface.end_tagged();
         }
         painter.paint_page(&mut surface, &page.fragments, g.width);
@@ -227,7 +236,8 @@ fn metadata(doc: &StyledDocument, lang: Option<&str>) -> Metadata {
     }
     m
 }
-/// The root's background (or the body's, when the root has none) covers the page.
+/// The root's background (or the body's, when the root has none): the document canvas,
+/// painted on the page area of every page.
 fn canvas_background(doc: &StyledDocument, tree: &BoxTree) -> Option<Rgba> {
     let root = tree.root?;
     let root_bg = tree.get(root).style.background_color;
