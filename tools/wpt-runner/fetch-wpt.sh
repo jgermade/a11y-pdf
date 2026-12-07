@@ -5,7 +5,7 @@
 set -eu
 COMMIT=7901dcf61875fb2ace4a3cd4e3729c66fc9df06f
 DIR=${1:-"$(dirname "$0")/../../.tmp/wpt"}
-DIRS="css/css-page css/css-break css/css-content css/reference fonts images"
+DIRS="css/css-page css/css-break css/css-content css/css-multicol css/reference css/support fonts images"
 
 mkdir -p "$DIR"
 cd "$DIR"

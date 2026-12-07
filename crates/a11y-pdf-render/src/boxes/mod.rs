@@ -20,7 +20,7 @@ use crate::dom::{NodeData, NodeId};
 use crate::style::StyledDocument;
 use crate::style::properties::{
     ComputedStyle, Content, ContentItem, Display, Float, ListStylePosition, ListStyleType,
-    Position, TargetRef, TextTransform, WhiteSpace,
+    Position, Quotes, TargetRef, TextTransform, WhiteSpace, language_quotes,
 };
 
 /// Index of a box in a [`BoxTree`].
@@ -41,6 +41,13 @@ pub enum Replaced {
     Svg,
     /// Another embedded element (`video`, `canvas`, `iframe`, `object`, ...).
     Other(String),
+}
+
+/// The alternative text of an image in `content` that only decorates: a gradient, which
+/// is an artifact (`alt=""`).
+fn decorative(src: &str) -> Option<String> {
+    src.starts_with(crate::style::properties::GRADIENT_URL_PREFIX)
+        .then(String::new)
 }
 
 /// The key of an inline `<svg>` element in the images given to layout and PDF output.
@@ -157,6 +164,7 @@ impl LayoutBox {
                     | Display::InlineTable
                     | Display::InlineFlex
                     | Display::InlineGrid
+                    | Display::InlineGridLanes
             ),
         }
     }
@@ -175,6 +183,60 @@ impl LayoutBox {
     pub fn is_in_flow_block_level(&self) -> bool {
         !self.is_inline_level() && !self.is_out_of_flow()
     }
+}
+
+/// The quote marks of the generated content of element `id` with `quotes`, by
+/// nesting level; `None` for `quotes: none`. `auto` takes the marks of the language
+/// of the element's parent (the text around a quotation, as browsers do), and
+/// `match-parent` those of the parent.
+fn quote_pairs(doc: &StyledDocument, id: NodeId, quotes: &Quotes) -> Option<Vec<(String, String)>> {
+    let mut id = id;
+    let mut quotes = quotes.clone();
+    loop {
+        let parent = doc.document.node(id).parent;
+        match quotes {
+            Quotes::None => return None,
+            Quotes::Pairs(pairs) => return Some(pairs),
+            Quotes::Auto => {
+                let lang = parent.and_then(|p| lang_of(&doc.document, p));
+                let lang = lang.or_else(|| lang_of(&doc.document, id));
+                return Some(
+                    language_quotes(lang)
+                        .iter()
+                        .map(|&(o, c)| (o.to_owned(), c.to_owned()))
+                        .collect(),
+                );
+            }
+            Quotes::MatchParent => {
+                let p = parent.filter(|&p| doc.style(p).is_some())?;
+                quotes = doc.style(p).map(|s| s.quotes.clone()).unwrap_or_default();
+                id = p;
+            }
+        }
+    }
+}
+
+/// The language of an element: the nearest `lang` (or `xml:lang`) attribute.
+fn lang_of(doc: &crate::dom::Document, id: NodeId) -> Option<&str> {
+    let mut cur = Some(id);
+    while let Some(n) = cur {
+        if let Some(e) = doc.element(n) {
+            let lang = e.attr("lang").or_else(|| {
+                e.attrs
+                    .iter()
+                    .find(|a| {
+                        &*a.name.local == "lang"
+                            && &*a.name.ns == "http://www.w3.org/XML/1998/namespace"
+                    })
+                    .map(|a| &*a.value)
+            });
+            if let Some(lang) = lang {
+                return Some(lang);
+            }
+        }
+        cur = doc.node(n).parent;
+    }
+    None
 }
 
 /// The box tree of a document.
@@ -217,6 +279,9 @@ pub struct Targets {
     pub pages: HashMap<String, i32>,
     /// Counters (every nesting level) by element `id`.
     pub counters: HashMap<String, HashMap<String, Vec<i32>>>,
+    /// Footnotes that are the first on a page whose `@page` rule resets the footnote
+    /// counter, with the value it is reset to (CSS GCPM 3, section 2.5).
+    pub footnote_resets: HashMap<NodeId, i32>,
 }
 
 impl BoxTree {
@@ -669,6 +734,9 @@ impl Builder<'_> {
         let footnote = style.float == Float::Footnote;
         let mut call = None;
         if footnote {
+            if let Some(&value) = self.targets.footnote_resets.get(&id) {
+                self.counters.set("footnote", value);
+            }
             if !style.counter_increment.iter().any(|(n, _)| n == "footnote") {
                 self.counters.increment("footnote", 1);
             }
@@ -691,7 +759,22 @@ impl Builder<'_> {
         }
 
         // Replaced elements and form controls do not render their children.
-        let replaced = if &*e.name.ns == SVG_NS && local == "svg" {
+        // `content: <image>` on an element replaces its content with the image (CSS
+        // Generated Content 3, section 2); the text after `/` is its alternative text.
+        let content_image = match &style.content {
+            _ if style.display == Display::Contents => None,
+            Content::Items(items, alt) => match items.as_slice() {
+                [ContentItem::Url(u)] => Some(Replaced::Image {
+                    src: Some(u.clone()),
+                    alt: alt.clone().or_else(|| decorative(u)),
+                }),
+                _ => None,
+            },
+            _ => None,
+        };
+        let replaced = if content_image.is_some() {
+            content_image
+        } else if &*e.name.ns == SVG_NS && local == "svg" {
             Some(Replaced::Svg)
         } else if !html {
             None
@@ -806,7 +889,9 @@ impl Builder<'_> {
             Display::TableColumnGroup => BoxKind::TableColumnGroup,
             Display::TableColumn => BoxKind::TableColumn,
             Display::Flex | Display::InlineFlex => BoxKind::Flex,
-            Display::Grid | Display::InlineGrid => BoxKind::Grid,
+            Display::Grid | Display::InlineGrid | Display::GridLanes | Display::InlineGridLanes => {
+                BoxKind::Grid
+            }
             Display::Block | Display::ListItem | Display::FlowRoot => BoxKind::Block,
             Display::None | Display::Contents => unreachable!("handled above"),
         };
@@ -952,19 +1037,26 @@ impl Builder<'_> {
                     text.push_str(&parts.join(sep));
                 }
                 ContentItem::Quote(q) => {
-                    let open = self.quote_depth % 2 == 0;
+                    // Quotes nest across the document (CSS Generated Content 3, section
+                    // 3.2): each level takes the pair of its depth, or the last one.
+                    let pairs = quote_pairs(self.doc, id, &style.quotes);
+                    let mark = |depth: i32, open: bool| -> Option<String> {
+                        let pairs = pairs.as_ref()?;
+                        let i = (depth.max(0) as usize).min(pairs.len().saturating_sub(1));
+                        pairs
+                            .get(i)
+                            .map(|(o, c)| if open { o.clone() } else { c.clone() })
+                    };
                     match q.as_str() {
                         "open-quote" => {
-                            text.push(if open { '\u{201c}' } else { '\u{2018}' });
+                            text.push_str(&mark(self.quote_depth, true).unwrap_or_default());
                             self.quote_depth += 1;
                         }
                         "close-quote" => {
-                            self.quote_depth = (self.quote_depth - 1).max(0);
-                            text.push(if self.quote_depth % 2 == 0 {
-                                '\u{201d}'
-                            } else {
-                                '\u{2019}'
-                            });
+                            if self.quote_depth > 0 {
+                                self.quote_depth -= 1;
+                                text.push_str(&mark(self.quote_depth, false).unwrap_or_default());
+                            }
                         }
                         "no-open-quote" => self.quote_depth += 1,
                         _ => self.quote_depth = (self.quote_depth - 1).max(0),
@@ -1011,7 +1103,7 @@ impl Builder<'_> {
                     out.push(self.new_box(
                         BoxKind::Replaced(Replaced::Image {
                             src: Some(u.clone()),
-                            alt: None,
+                            alt: decorative(u),
                         }),
                         Arc::new(s),
                         Some(id),
@@ -1035,7 +1127,38 @@ impl Builder<'_> {
         };
         let items = items.clone();
         self.apply_counters(&style, false);
-        let children = self.content_boxes(id, &style, &items);
+        let mut children = self.content_boxes(id, &style, &items);
+        // An image without natural size (a gradient) alone in a pseudo-element fills its
+        // definite width and height.
+        if let [ContentItem::Url(u)] = items.as_slice()
+            && u.starts_with(crate::style::properties::GRADIENT_URL_PREFIX)
+            && let [child] = children.as_mut_slice()
+        {
+            let mut s = (*self.tree.boxes[child.0].style).clone();
+            if !matches!(
+                style.width,
+                crate::style::values::LengthPercentageAuto::Auto
+            ) {
+                s.width = crate::style::values::LengthPercentageAuto::Value(
+                    crate::style::values::LengthPercentage {
+                        px: 0.0,
+                        fraction: 1.0,
+                    },
+                );
+            }
+            if !matches!(
+                style.height,
+                crate::style::values::LengthPercentageAuto::Auto
+            ) {
+                s.height = crate::style::values::LengthPercentageAuto::Value(
+                    crate::style::values::LengthPercentage {
+                        px: 0.0,
+                        fraction: 1.0,
+                    },
+                );
+            }
+            self.tree.boxes[child.0].style = Arc::new(s);
+        }
         let kind = match style.display {
             Display::Block | Display::ListItem | Display::FlowRoot => BoxKind::Block,
             Display::InlineBlock => BoxKind::InlineBlock,

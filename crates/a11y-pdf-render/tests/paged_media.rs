@@ -7,6 +7,7 @@ use a11y_pdf_render::dom::Document;
 use a11y_pdf_render::layout::{
     Fragment, FragmentKind, LayoutOptions, PagedLayout, layout_document, layout_margin_boxes,
 };
+use a11y_pdf_render::style::properties::Position;
 use a11y_pdf_render::style::{StyleOptions, style_document};
 use a11y_pdf_render::text::{FontDb, TextContext};
 
@@ -109,11 +110,11 @@ fn named_pages_break_and_take_their_rules() {
     );
     assert_eq!(flow_lines(&tree, &layout, 3), ["After"]);
     // Geometry and margin boxes of the named rules.
-    let g = layout.pages[0].geometry;
+    let g = layout.pages[0].geometry.clone();
     assert_eq!((g.margin_top, g.margin_left), (10.0, 10.0));
     assert_eq!(first_line_y(&layout, 0, "Title"), 10.0);
     assert_eq!(first_line_y(&layout, 1, "Body 0"), 40.0);
-    let g = layout.pages[2].geometry;
+    let g = layout.pages[2].geometry.clone();
     assert_eq!((g.width, g.height), (300.0, 400.0));
     assert_eq!(
         margin_text(&tree, &layout, 0, "bottom-center").as_deref(),
@@ -563,4 +564,301 @@ fn footnote_counter_and_pseudo_elements_can_be_styled() {
     );
     let texts = flow_lines(&tree, &layout, 0);
     assert_eq!(texts, ["A[a]", "B[j]", "a) x", "j) y"]);
+}
+
+#[test]
+fn the_footnote_area_has_a_separator_above_the_notes() {
+    let (tree, layout) = run(
+        &format!(
+            "{NOTE} @page {{ @footnote {{ margin-top: 5px; border-top: 2px solid; padding-top: 3px }} }}"
+        ),
+        "<p>One<span class=fn>Note</span></p>",
+    );
+    let lines = lines_at(&tree, &layout, 0);
+    // The note ends at the bottom of the page area; the area's border box holds the
+    // border, the padding and the note.
+    assert_eq!(lines[1].1, 240.0);
+    let area = layout.pages[0].footnote_area.expect("footnote area");
+    assert_eq!(
+        (area.x, area.y, area.width, area.height),
+        (40.0, 235.0, 320.0, 25.0)
+    );
+    // A page without notes has no area.
+    let (_, layout) = run(NOTE, "<p>No notes</p>");
+    assert!(layout.pages[0].footnote_area.is_none());
+}
+
+#[test]
+fn notes_beyond_the_max_height_wait_for_the_next_page() {
+    let (tree, layout) = run(
+        &format!("{NOTE} @page {{ @footnote {{ max-height: 30px }} }}"),
+        "<p>A<span class=fn>first</span> B<span class=fn>second</span> C<span class=fn>third</span></p>",
+    );
+    // One 20px note fits in 30px: the others wait, in order, for pages of their own.
+    assert_eq!(layout.pages.len(), 3);
+    assert_eq!(flow_lines(&tree, &layout, 0), ["A1 B2 C3", "1. first"]);
+    assert_eq!(flow_lines(&tree, &layout, 1), ["2. second"]);
+    assert_eq!(flow_lines(&tree, &layout, 2), ["3. third"]);
+}
+
+#[test]
+fn page_rules_can_number_footnotes_per_page() {
+    use a11y_pdf_render::boxes::build_box_tree_with;
+    use a11y_pdf_render::layout::targets;
+    let html = format!(
+        "<!doctype html><style>@page {{ size: 400px 300px; margin: 40px; counter-reset: footnote }}
+         body {{ margin: 0; font: 10px/20px sans-serif }} p {{ margin: 0 }} {NOTE}
+         .break {{ break-before: page }}</style>
+         <p>A<span class=fn>a</span> B<span class=fn>b</span></p>
+         <p class=break>C<span class=fn>c</span></p>"
+    );
+    let s = style_document(Document::parse(&html), &StyleOptions::default());
+    let tree = build_box_tree(&s);
+    let mut cx = TextContext::new(FontDb::new());
+    let options = LayoutOptions::default();
+    let layout = layout_document(&s, &tree, &mut cx, &options);
+    let found = targets(&s, &tree, &layout);
+    let tree = build_box_tree_with(&s, &found);
+    let layout = layout_document(&s, &tree, &mut cx, &options);
+    assert_eq!(flow_lines(&tree, &layout, 0), ["A1 B2", "1. a", "2. b"]);
+    assert_eq!(flow_lines(&tree, &layout, 1), ["C1", "1. c"]);
+}
+
+#[test]
+fn content_takes_the_width_of_each_page() {
+    // The first page has 120px of content width, the others 320px.
+    let words = "word ".repeat(150);
+    let (tree, layout) = run(
+        "@page :first { size: 200px 300px }",
+        &format!("<p id=p>{words}</p><div id=d style='width:50%; height:10px'></div>"),
+    );
+    assert!(layout.pages.len() >= 2);
+    let widest = |page: usize| {
+        fn walk(f: &Fragment, out: &mut f32) {
+            if let FragmentKind::Line { line, .. } = &f.kind {
+                *out = out.max(line.width);
+            }
+            f.children.iter().for_each(|c| walk(c, out));
+        }
+        let mut w = 0.0f32;
+        layout.pages[page]
+            .fragments
+            .iter()
+            .for_each(|f| walk(f, &mut w));
+        w
+    };
+    assert!(widest(0) <= 120.5, "{}", widest(0));
+    assert!(widest(1) > 200.0, "{}", widest(1));
+    // No word is lost or repeated at the break.
+    let total: usize = (0..layout.pages.len())
+        .flat_map(|p| flow_lines(&tree, &layout, p))
+        .map(|l| l.split_whitespace().count())
+        .sum();
+    assert_eq!(total, 150);
+    // Boxes take the width of the page they are on: the paragraph continued on the
+    // second page, and the div (50%) after it.
+    let body = |page: usize| &layout.pages[page].fragments[0].children[0];
+    assert_eq!(body(0).rect.width, 120.0);
+    assert_eq!(body(1).children[0].rect.width, 320.0);
+    let last = body(layout.pages.len() - 1);
+    assert_eq!(last.children.last().unwrap().rect.width, 160.0);
+}
+
+#[test]
+fn page_names_propagate_from_first_children() {
+    // The second div starts with a descendant on page `a`: no break before it.
+    let (tree, layout) = run(
+        "",
+        r#"<div style="page: a"><p>one</p></div>
+           <div style="page: b"><div style="page: c"><p style="page: a">two</p></div></div>
+           <div style="page: b"><p>three</p></div>"#,
+    );
+    assert_eq!(layout.pages.len(), 2);
+    assert_eq!(flow_lines(&tree, &layout, 0), ["one", "two"]);
+    assert_eq!(layout.pages[1].name.as_deref(), Some("b"));
+}
+
+#[test]
+fn positioned_boxes_continue_on_added_pages() {
+    // 220px of page area: a 500px box from the top fills three pages.
+    let (tree, layout) = run(
+        "",
+        r#"<p>flow</p><div id=abs style="position: absolute; top: 0; height: 500px"></div>"#,
+    );
+    assert_eq!(layout.pages.len(), 3);
+    let abs = (0..tree.len())
+        .map(a11y_pdf_render::boxes::BoxId)
+        .find(|&i| tree.get(i).style.position == Position::Absolute)
+        .unwrap();
+    let heights: Vec<f32> = layout
+        .pages
+        .iter()
+        .flat_map(|p| p.fragments.iter().filter(|f| f.id == abs))
+        .map(|f| f.rect.height)
+        .collect();
+    assert_eq!(heights.len(), 3);
+    assert!(
+        (heights.iter().sum::<f32>() - 500.0).abs() < 0.5,
+        "{heights:?}"
+    );
+}
+
+#[test]
+fn percentage_heights_resolve_against_the_page_area() {
+    let (tree, layout) = run(
+        "html { height: 100%; box-sizing: border-box; border: 10px solid } body { height: 50% }",
+        "<p>x</p>",
+    );
+    let root = layout.pages[0].fragments[0].clone();
+    assert_eq!(root.id, tree.root.unwrap());
+    assert!((root.rect.height - 220.0).abs() < 0.01, "{:?}", root.rect);
+    assert!((root.children[0].rect.height - 100.0).abs() < 0.01);
+}
+
+#[test]
+fn boxes_without_height_do_not_end_a_named_page() {
+    let (tree, layout) = run(
+        "",
+        r#"<p style="page: a">a</p><div style="page: b; height: 0">b</div>
+           <div style="page: c; height: 0">c</div><p style="page: d">d</p><p style="page: e">e</p>"#,
+    );
+    assert_eq!(layout.pages.len(), 3);
+    assert_eq!(flow_lines(&tree, &layout, 1), ["b", "c", "d"]);
+}
+
+#[test]
+fn auto_page_margins_center_a_page_area_of_given_size() {
+    let (_, layout) = run(
+        "@page { size: 400px 300px; width: 200px; height: 100px; margin: auto }",
+        "<p>x</p>",
+    );
+    let g = layout.pages[0].geometry.clone();
+    assert_eq!((g.width, g.height), (400.0, 300.0));
+    assert_eq!((g.margin_left, g.margin_right), (100.0, 100.0));
+    assert_eq!((g.margin_top, g.margin_bottom), (100.0, 100.0));
+}
+
+#[test]
+fn page_width_and_height_percentages_refer_to_the_page_size() {
+    let (_, layout) = run(
+        "@page { size: 500px; margin: 10%; width: 40%; height: 60% }",
+        "<p>x</p>",
+    );
+    let g = layout.pages[0].geometry.clone();
+    assert_eq!((g.width, g.height), (300.0, 400.0));
+}
+
+#[test]
+fn a_forced_break_in_an_absolute_box_starts_a_page() {
+    let (tree, layout) = run(
+        "",
+        "<div style='position: absolute'><p>one</p><p style='break-before: page'>two</p></div>",
+    );
+    assert_eq!(flow_lines(&tree, &layout, 0), ["one"]);
+    assert_eq!(flow_lines(&tree, &layout, 1), ["two"]);
+}
+
+#[test]
+fn a_margin_box_of_max_content_height_is_as_tall_as_its_content() {
+    let (tree, layout) = run(
+        "@page { @top-center { content: 'x'; height: max-content; font: 10px/20px sans-serif } }",
+        "<p>x</p>",
+    );
+    let f = layout.pages[0]
+        .fragments
+        .iter()
+        .find(|f| tree.margin_box(f.id) == Some("top-center"))
+        .unwrap();
+    assert_eq!(f.rect.height, 20.0);
+}
+
+/// The slices on a page (outside margin boxes): (y, height, repeated) and what they hold
+/// (line text, or "box" for a box).
+fn slices(layout: &PagedLayout, page: usize) -> Vec<(f32, f32, bool, String)> {
+    fn walk(f: &Fragment, out: &mut Vec<(f32, f32, bool, String)>) {
+        if let FragmentKind::Slice = f.kind {
+            let what = match &f.children[0].kind {
+                FragmentKind::Line { text, .. } => text.clone(),
+                _ => "box".to_owned(),
+            };
+            out.push((f.rect.y, f.rect.height, f.repeated, what));
+            return;
+        }
+        for c in &f.children {
+            walk(c, out);
+        }
+    }
+    let mut out = Vec::new();
+    for f in &layout.pages[page].fragments {
+        walk(f, &mut out);
+    }
+    out
+}
+
+/// The top of the line with `text` on a page.
+fn line_top(layout: &PagedLayout, page: usize, text: &str) -> Option<f32> {
+    fn walk(f: &Fragment, text: &str) -> Option<f32> {
+        if let FragmentKind::Line { text: t, .. } = &f.kind
+            && t == text
+        {
+            return Some(f.rect.y);
+        }
+        f.children.iter().find_map(|c| walk(c, text))
+    }
+    layout.pages[page]
+        .fragments
+        .iter()
+        .find_map(|f| walk(f, text))
+}
+
+#[test]
+fn lines_taller_than_a_page_are_sliced() {
+    // A 500px line: 220px on the first page, 220 on the second, 60 on the third, where
+    // the next line follows it.
+    let (_, layout) = run("", "<p style='line-height: 500px'>tall</p><p>after</p>");
+    assert_eq!(layout.pages.len(), 3);
+    assert_eq!(slices(&layout, 0), [(40.0, 220.0, false, "tall".into())]);
+    assert_eq!(slices(&layout, 1), [(40.0, 220.0, true, "tall".into())]);
+    assert_eq!(slices(&layout, 2), [(40.0, 60.0, true, "tall".into())]);
+    assert_eq!(line_top(&layout, 2, "after"), Some(100.0));
+}
+
+#[test]
+fn images_taller_than_a_page_are_sliced() {
+    // After a line, the image starts on a new page and runs on to the next one.
+    let (_, layout) = run(
+        "",
+        "<p>before</p><img style='display: block' width=50 height=300><p>after</p>",
+    );
+    assert_eq!(layout.pages.len(), 3);
+    assert_eq!(slices(&layout, 1), [(40.0, 220.0, false, "box".into())]);
+    assert_eq!(slices(&layout, 2), [(40.0, 80.0, true, "box".into())]);
+    assert_eq!(line_top(&layout, 2, "after"), Some(120.0));
+}
+
+#[test]
+fn relatively_positioned_inline_boxes_move_their_text() {
+    let glyph_start = |body: &str| {
+        let (_, layout) = run("", body);
+        fn walk(f: &Fragment) -> Option<(f32, f32)> {
+            if let FragmentKind::Line { line, .. } = &f.kind {
+                return line.items.iter().find_map(|i| match i {
+                    a11y_pdf_render::text::LineItem::Glyphs(r) => {
+                        Some((f.rect.x + r.glyphs[0].x, f.rect.y + r.baseline))
+                    }
+                    _ => None,
+                });
+            }
+            f.children.iter().find_map(walk)
+        }
+        layout.pages[0]
+            .fragments
+            .iter()
+            .find_map(walk)
+            .expect("a line")
+    };
+    let (x, y) = glyph_start("<p><span>x</span></p>");
+    let (rx, ry) =
+        glyph_start("<p><span style='position: relative; left: 30px; top: 5px'>x</span></p>");
+    assert_eq!((rx - x, ry - y), (30.0, 5.0));
 }

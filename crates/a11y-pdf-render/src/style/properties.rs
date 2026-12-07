@@ -102,6 +102,10 @@ keywords! {
         Grid = "grid",
         /// `inline-grid`.
         InlineGrid = "inline-grid",
+        /// `grid-lanes` (CSS Grid Layout 3: masonry).
+        GridLanes = "grid-lanes",
+        /// `inline-grid-lanes`.
+        InlineGridLanes = "inline-grid-lanes",
     }
 }
 
@@ -128,6 +132,8 @@ impl Display {
             ["flex", "inline"] => Display::InlineFlex,
             ["block", "grid"] => Display::Grid,
             ["grid", "inline"] => Display::InlineGrid,
+            ["block", "grid-lanes"] => Display::GridLanes,
+            ["grid-lanes", "inline"] => Display::InlineGridLanes,
             ["block", "table"] => Display::Table,
             ["inline", "table"] => Display::InlineTable,
             ["block", "list-item"] | ["flow", "list-item"] | ["block", "flow", "list-item"] => {
@@ -145,6 +151,7 @@ impl Display {
             Display::InlineTable => Display::Table,
             Display::InlineFlex => Display::Flex,
             Display::InlineGrid => Display::Grid,
+            Display::InlineGridLanes => Display::GridLanes,
             Display::TableRowGroup
             | Display::TableHeaderGroup
             | Display::TableFooterGroup
@@ -167,6 +174,7 @@ impl Display {
                 | Display::Table
                 | Display::Flex
                 | Display::Grid
+                | Display::GridLanes
         )
     }
 }
@@ -425,6 +433,50 @@ keywords! {
 }
 
 keywords! {
+    /// `column-fill`.
+    ColumnFill {
+        /// `balance`.
+        Balance = "balance",
+        /// `balance-all`.
+        BalanceAll = "balance-all",
+        /// `auto`.
+        Auto = "auto",
+    }
+}
+
+keywords! {
+    /// `column-wrap` (CSS Multi-column Layout 2).
+    ColumnWrap {
+        /// `auto`: `wrap` with a `column-height`, `nowrap` otherwise.
+        Auto = "auto",
+        /// `nowrap`.
+        Nowrap = "nowrap",
+        /// `wrap`.
+        Wrap = "wrap",
+    }
+}
+
+keywords! {
+    /// `column-span`.
+    ColumnSpan {
+        /// `none`.
+        None = "none",
+        /// `all`.
+        All = "all",
+    }
+}
+
+keywords! {
+    /// `box-decoration-break`.
+    BoxDecorationBreak {
+        /// `slice`.
+        Slice = "slice",
+        /// `clone`.
+        Clone = "clone",
+    }
+}
+
+keywords! {
     /// `border-collapse`.
     BorderCollapse {
         /// `separate`.
@@ -517,6 +569,35 @@ keywords! {
         Center = "center",
         /// `baseline`.
         Baseline = "baseline",
+    }
+}
+
+keywords! {
+    /// `overflow-x` and `overflow-y`.
+    Overflow {
+        /// `visible`.
+        Visible = "visible",
+        /// `hidden`.
+        Hidden = "hidden",
+        /// `clip`.
+        Clip = "clip",
+        /// `scroll`.
+        Scroll = "scroll",
+        /// `auto`.
+        Auto = "auto",
+    }
+}
+
+impl Overflow {
+    /// Whether the box clips its content (in paged media, every value but `visible`).
+    pub fn clips(self) -> bool {
+        self != Overflow::Visible
+    }
+
+    /// Whether the box is a scroll container (which establishes a block formatting
+    /// context): `hidden`, `scroll` and `auto`.
+    pub fn scrolls(self) -> bool {
+        matches!(self, Overflow::Hidden | Overflow::Scroll | Overflow::Auto)
     }
 }
 
@@ -721,6 +802,235 @@ fn text_decoration_line<'i>(
     Ok(d)
 }
 
+/// `contain` as flags (CSS Containment 2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Contain {
+    /// Size containment: the box is sized as if empty, and is monolithic.
+    pub size: bool,
+    /// Inline-size containment.
+    pub inline_size: bool,
+    /// Layout containment: an independent formatting context and the containing
+    /// block of positioned descendants.
+    pub layout: bool,
+    /// Paint containment: like layout containment, and descendants are clipped.
+    pub paint: bool,
+    /// Style containment.
+    pub style: bool,
+}
+
+/// One 2D transform function.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum TransformFunction {
+    /// `translate()` and its variants; percentages of the border box.
+    Translate(LengthPercentage, LengthPercentage),
+    /// `scale()` and its variants.
+    Scale(f32, f32),
+    /// `rotate()`, in degrees, clockwise.
+    Rotate(f32),
+    /// `skew()` and its variants, in degrees.
+    Skew(f32, f32),
+    /// `matrix(a, b, c, d, e, f)`.
+    Matrix([f32; 6]),
+}
+
+/// `transform`: a list of 2D functions (3D ones keep their 2D part or are ignored).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Transform(pub Vec<TransformFunction>);
+
+impl Transform {
+    /// Whether there is a transform (it makes a containing block for positioned
+    /// descendants, even when it does nothing, as `translate(0)`).
+    pub fn is_some(&self) -> bool {
+        !self.0.is_empty()
+    }
+
+    /// The translation, when the transform is only translations.
+    pub fn translation(&self) -> Option<(LengthPercentage, LengthPercentage)> {
+        let mut x = LengthPercentage::ZERO;
+        let mut y = LengthPercentage::ZERO;
+        for f in &self.0 {
+            let TransformFunction::Translate(tx, ty) = f else {
+                return None;
+            };
+            x = LengthPercentage {
+                px: x.px + tx.px,
+                fraction: x.fraction + tx.fraction,
+            };
+            y = LengthPercentage {
+                px: y.px + ty.px,
+                fraction: y.fraction + ty.fraction,
+            };
+        }
+        Some((x, y))
+    }
+
+    /// The matrix `(a, b, c, d, e, f)` for a border box of `width` x `height`, about
+    /// `origin` (from its top left corner).
+    pub fn matrix(&self, width: f32, height: f32, origin: (f32, f32)) -> [f32; 6] {
+        let mul = |m: [f32; 6], n: [f32; 6]| {
+            [
+                m[0] * n[0] + m[2] * n[1],
+                m[1] * n[0] + m[3] * n[1],
+                m[0] * n[2] + m[2] * n[3],
+                m[1] * n[2] + m[3] * n[3],
+                m[0] * n[4] + m[2] * n[5] + m[4],
+                m[1] * n[4] + m[3] * n[5] + m[5],
+            ]
+        };
+        let (ox, oy) = origin;
+        let mut m = [1.0, 0.0, 0.0, 1.0, ox, oy];
+        for f in &self.0 {
+            let n = match *f {
+                TransformFunction::Translate(x, y) => {
+                    [1.0, 0.0, 0.0, 1.0, x.resolve(width), y.resolve(height)]
+                }
+                TransformFunction::Scale(x, y) => [x, 0.0, 0.0, y, 0.0, 0.0],
+                TransformFunction::Rotate(deg) => {
+                    let (sin, cos) = deg.to_radians().sin_cos();
+                    [cos, sin, -sin, cos, 0.0, 0.0]
+                }
+                TransformFunction::Skew(x, y) => [
+                    1.0,
+                    y.to_radians().tan(),
+                    x.to_radians().tan(),
+                    1.0,
+                    0.0,
+                    0.0,
+                ],
+                TransformFunction::Matrix(n) => n,
+            };
+            m = mul(m, n);
+        }
+        mul(m, [1.0, 0.0, 0.0, 1.0, -ox, -oy])
+    }
+}
+
+fn transform<'i>(input: &mut Parser<'i>, ctx: &ComputeContext) -> PResult<Transform> {
+    if input.try_parse(|i| i.expect_ident_matching("none")).is_ok() {
+        return Ok(Transform::default());
+    }
+    let angle = |i: &mut Parser<'i>| -> PResult<f32> {
+        match i.next()?.clone() {
+            Token::Dimension { value, unit, .. } => Ok(match unit.to_ascii_lowercase().as_str() {
+                "deg" => value,
+                "rad" => value.to_degrees(),
+                "grad" => value * 0.9,
+                "turn" => value * 360.0,
+                _ => return err(),
+            }),
+            Token::Number { value: 0.0, .. } => Ok(0.0),
+            _ => err(),
+        }
+    };
+    let number = |i: &mut Parser<'i>| -> PResult<f32> {
+        match i.next()?.clone() {
+            Token::Number { value, .. } => Ok(value),
+            Token::Percentage { unit_value, .. } => Ok(unit_value),
+            _ => err(),
+        }
+    };
+    let comma = |i: &mut Parser<'i>| i.try_parse(|i| i.expect_comma()).is_ok();
+    let mut out = Vec::new();
+    while !input.is_exhausted() {
+        let name = match input.next()?.clone() {
+            Token::Function(name) => name.to_ascii_lowercase(),
+            _ => return err(),
+        };
+        let f = input.parse_nested_block(|i| {
+            use TransformFunction as T;
+            let zero = LengthPercentage::ZERO;
+            Ok(match name.as_str() {
+                "translate" => {
+                    let x = lp(i, ctx)?;
+                    let y = if comma(i) { lp(i, ctx)? } else { zero };
+                    Some(T::Translate(x, y))
+                }
+                "translatex" => Some(T::Translate(lp(i, ctx)?, zero)),
+                "translatey" => Some(T::Translate(zero, lp(i, ctx)?)),
+                "translate3d" => {
+                    let x = lp(i, ctx)?;
+                    comma(i);
+                    let y = lp(i, ctx)?;
+                    while i.next().is_ok() {}
+                    Some(T::Translate(x, y))
+                }
+                "translatez" | "perspective" => {
+                    while i.next().is_ok() {}
+                    None
+                }
+                "scale" => {
+                    let x = number(i)?;
+                    let y = if comma(i) { number(i)? } else { x };
+                    Some(T::Scale(x, y))
+                }
+                "scalex" => Some(T::Scale(number(i)?, 1.0)),
+                "scaley" => Some(T::Scale(1.0, number(i)?)),
+                "rotate" | "rotatez" => Some(T::Rotate(angle(i)?)),
+                "skew" => {
+                    let x = angle(i)?;
+                    let y = if comma(i) { angle(i)? } else { 0.0 };
+                    Some(T::Skew(x, y))
+                }
+                "skewx" => Some(T::Skew(angle(i)?, 0.0)),
+                "skewy" => Some(T::Skew(0.0, angle(i)?)),
+                "matrix" => {
+                    let mut m = [0.0; 6];
+                    for (k, v) in m.iter_mut().enumerate() {
+                        if k > 0 {
+                            i.expect_comma()?;
+                        }
+                        *v = number(i)?;
+                    }
+                    Some(T::Matrix(m))
+                }
+                _ => return err(),
+            })
+        })?;
+        // (A no-op function still makes a containing block.)
+        out.push(f.unwrap_or(TransformFunction::Translate(
+            LengthPercentage::ZERO,
+            LengthPercentage::ZERO,
+        )));
+    }
+    if out.is_empty() {
+        err()
+    } else {
+        Ok(Transform(out))
+    }
+}
+
+fn contain<'i>(input: &mut Parser<'i>, _ctx: &ComputeContext) -> PResult<Contain> {
+    let mut c = Contain::default();
+    let first = ident(input)?;
+    match first.as_str() {
+        "none" => return Ok(c),
+        "strict" | "content" => {
+            c.size = first == "strict";
+            c.layout = true;
+            c.paint = true;
+            c.style = true;
+            return Ok(c);
+        }
+        _ => {}
+    }
+    let mut word = Some(first);
+    while let Some(w) = word {
+        match w.as_str() {
+            "size" => c.size = true,
+            "inline-size" => c.inline_size = true,
+            "layout" => c.layout = true,
+            "paint" => c.paint = true,
+            "style" => c.style = true,
+            _ => return err(),
+        }
+        word = input.try_parse(ident).ok();
+    }
+    if c.size && c.inline_size {
+        return err();
+    }
+    Ok(c)
+}
+
 /// `list-style-type`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ListStyleType {
@@ -742,6 +1052,85 @@ fn list_style_type<'i>(input: &mut Parser<'i>, _ctx: &ComputeContext) -> PResult
     } else {
         ListStyleType::Named(name)
     })
+}
+
+/// `quotes` (CSS Generated Content 3, section 3.1).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum Quotes {
+    /// `auto`: the marks of the content's language.
+    #[default]
+    Auto,
+    /// `none`: quotes generate no marks.
+    None,
+    /// `match-parent`: the parent's marks (with `auto` for the parent's language).
+    MatchParent,
+    /// Pairs of open and close marks, by nesting level.
+    Pairs(Vec<(String, String)>),
+}
+
+/// The quote marks of a language (`auto`, from CLDR as browsers use them): the open and
+/// close marks of the outer and of the nested level.
+pub fn language_quotes(lang: Option<&str>) -> [(&'static str, &'static str); 2] {
+    const EN: [(&str, &str); 2] = [("\u{201c}", "\u{201d}"), ("\u{2018}", "\u{2019}")];
+    const GUILLEMETS: [(&str, &str); 2] = [("\u{ab}", "\u{bb}"), ("\u{2039}", "\u{203a}")];
+    const LOW: [(&str, &str); 2] = [("\u{201e}", "\u{201c}"), ("\u{201a}", "\u{2018}")];
+    const CORNER: [(&str, &str); 2] = [("\u{300c}", "\u{300d}"), ("\u{300e}", "\u{300f}")];
+    let Some(lang) = lang else { return EN };
+    let lang = lang.to_ascii_lowercase().replace('_', "-");
+    let mut tag = lang.as_str();
+    loop {
+        let found = match tag {
+            "fr-ch" | "de-ch" | "it-ch" | "am" | "fa" | "rm" => Some(GUILLEMETS),
+            "fr" => Some([("\u{ab}", "\u{bb}"), ("\u{ab}", "\u{bb}")]),
+            "el" | "es" | "it" | "ca" | "pt-pt" | "sq" | "hy" => {
+                Some([("\u{ab}", "\u{bb}"), ("\u{201c}", "\u{201d}")])
+            }
+            "ru" | "uk" | "be" => Some([("\u{ab}", "\u{bb}"), ("\u{201e}", "\u{201c}")]),
+            "nb" | "nn" | "no" => Some([("\u{ab}", "\u{bb}"), ("\u{2018}", "\u{2019}")]),
+            "de" | "cs" | "sk" | "sl" | "lt" | "is" | "et" | "lb" => Some(LOW),
+            "pl" | "ro" | "hr" | "bs" => Some([("\u{201e}", "\u{201d}"), ("\u{ab}", "\u{bb}")]),
+            "bg" | "ka" => Some([("\u{201e}", "\u{201c}"), ("\u{201e}", "\u{201c}")]),
+            "hu" => Some([("\u{201e}", "\u{201d}"), ("\u{bb}", "\u{ab}")]),
+            "sv" | "fi" => Some([("\u{201d}", "\u{201d}"), ("\u{2019}", "\u{2019}")]),
+            "he" => Some([("\u{201d}", "\u{201d}"), ("\u{2019}", "\u{2019}")]),
+            "ar" => Some([("\u{201d}", "\u{201c}"), ("\u{2019}", "\u{2018}")]),
+            "nl" => Some([("\u{2018}", "\u{2019}"), ("\u{2018}", "\u{2019}")]),
+            "ja" | "zh-hant" | "zh-tw" | "zh-hk" | "zh-mo" => Some(CORNER),
+            _ => None,
+        };
+        if let Some(q) = found {
+            return q;
+        }
+        match tag.rfind('-') {
+            Some(i) => tag = &tag[..i],
+            None => return EN,
+        }
+    }
+}
+
+fn quotes<'i>(input: &mut Parser<'i>, _ctx: &ComputeContext) -> PResult<Quotes> {
+    if input.try_parse(|i| i.expect_ident_matching("auto")).is_ok() {
+        return Ok(Quotes::Auto);
+    }
+    if input.try_parse(|i| i.expect_ident_matching("none")).is_ok() {
+        return Ok(Quotes::None);
+    }
+    if input
+        .try_parse(|i| i.expect_ident_matching("match-parent"))
+        .is_ok()
+    {
+        return Ok(Quotes::MatchParent);
+    }
+    let mut pairs = Vec::new();
+    while !input.is_exhausted() {
+        let open = input.expect_string()?.as_ref().to_owned();
+        let close = input.expect_string()?.as_ref().to_owned();
+        pairs.push((open, close));
+    }
+    if pairs.is_empty() {
+        return err();
+    }
+    Ok(Quotes::Pairs(pairs))
 }
 
 /// One item of the `content` property.
@@ -856,7 +1245,33 @@ fn target_ref<'i>(input: &mut Parser<'i>) -> PResult<TargetRef> {
 }
 
 /// One item of `content` or of a `string-set` value.
+/// The prefix of the image source a `linear-gradient()` in `content` becomes; the rest is
+/// the gradient's CSS text ([`parse_gradient_url`]).
+pub const GRADIENT_URL_PREFIX: &str = "a11y-pdf-gradient:";
+
+/// The gradient of an image source made from a `linear-gradient()` in `content`. Relative
+/// lengths use the initial font size and `currentcolor` is black.
+pub fn parse_gradient_url(src: &str) -> Option<LinearGradient> {
+    let css = src.strip_prefix(GRADIENT_URL_PREFIX)?;
+    let ctx = ComputeContext {
+        lengths: LengthContext {
+            em: 16.0,
+            rem: 16.0,
+            vw: 0.0,
+            vh: 0.0,
+        },
+        parent_font_size: 16.0,
+        parent_font_weight: 400,
+        color: Rgba::BLACK,
+    };
+    super::values::parse_all(css, |i| {
+        i.expect_function_matching("linear-gradient")?;
+        i.parse_nested_block(|i| linear_gradient(i, &ctx))
+    })
+}
+
 fn content_item<'i>(input: &mut Parser<'i>) -> PResult<ContentItem> {
+    let start = input.position();
     let token = input.next()?.clone();
     Ok(match token {
         Token::QuotedString(s) => ContentItem::String(s.as_ref().to_owned()),
@@ -867,10 +1282,27 @@ fn content_item<'i>(input: &mut Parser<'i>) -> PResult<ContentItem> {
             }
             _ => return err(),
         },
+        Token::Function(f) if f.eq_ignore_ascii_case("linear-gradient") => {
+            input.parse_nested_block(|i| {
+                rest_of_layers(i);
+                Ok(())
+            })?;
+            ContentItem::Url(format!("{GRADIENT_URL_PREFIX}{}", input.slice_from(start)))
+        }
         Token::Function(f) => {
             let f = f.to_ascii_lowercase();
             input.parse_nested_block(|i| -> PResult<ContentItem> {
                 match f.as_str() {
+                    // The first image of the set.
+                    "image-set" | "-webkit-image-set" => {
+                        let item = content_item(i)?;
+                        rest_of_layers(i);
+                        match item {
+                            ContentItem::Url(_) => Ok(item),
+                            ContentItem::String(u) => Ok(ContentItem::Url(u)),
+                            _ => err(),
+                        }
+                    }
                     "attr" => Ok(ContentItem::Attr(i.expect_ident()?.as_ref().to_owned())),
                     "url" => Ok(ContentItem::Url(i.expect_string()?.as_ref().to_owned())),
                     "counter" => {
@@ -1065,6 +1497,381 @@ fn border_width<'i>(input: &mut Parser<'i>, ctx: &ComputeContext) -> PResult<f32
     }
 }
 
+keywords! {
+    /// `background-origin`: the box the background image is positioned in.
+    BackgroundOrigin {
+        /// `padding-box`.
+        PaddingBox = "padding-box",
+        /// `border-box`.
+        BorderBox = "border-box",
+        /// `content-box`.
+        ContentBox = "content-box",
+    }
+}
+
+/// `background-repeat`: whether the image repeats along each axis (`space` and `round`
+/// repeat it as `repeat` does).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BackgroundRepeat {
+    /// Repeats horizontally.
+    pub x: bool,
+    /// Repeats vertically.
+    pub y: bool,
+}
+
+impl BackgroundRepeat {
+    /// `repeat`.
+    pub const REPEAT: BackgroundRepeat = BackgroundRepeat { x: true, y: true };
+}
+
+/// `background-position`: offsets of the image in its positioning area, where
+/// percentages refer to the area's size minus the image's.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BackgroundPosition {
+    /// Horizontal offset.
+    pub x: LengthPercentage,
+    /// Vertical offset.
+    pub y: LengthPercentage,
+}
+
+/// `background-size`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum BackgroundSize {
+    /// `cover`.
+    Cover,
+    /// `contain`.
+    Contain,
+    /// Width and height; `None` is `auto`.
+    Explicit(Option<LengthPercentage>, Option<LengthPercentage>),
+}
+
+/// A background image.
+#[derive(Debug, Clone, PartialEq)]
+pub enum BackgroundImage {
+    /// `url()`.
+    Url(String),
+    /// `linear-gradient()`.
+    Linear(LinearGradient),
+}
+
+/// The direction of a linear gradient.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum GradientDirection {
+    /// An angle in degrees, clockwise from "to top".
+    Angle(f32),
+    /// `to <corner>`: towards the right (else left) and the bottom (else top).
+    Corner {
+        /// Towards the right side.
+        right: bool,
+        /// Towards the bottom side.
+        bottom: bool,
+    },
+}
+
+/// A `linear-gradient()`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LinearGradient {
+    /// Its direction.
+    pub direction: GradientDirection,
+    /// Color stops, with their positions on the gradient line when given.
+    pub stops: Vec<(Rgba, Option<LengthPercentage>)>,
+}
+
+/// The image of the bottom background layer and how it is laid out.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BackgroundLayer {
+    /// The image.
+    pub image: BackgroundImage,
+    /// `background-repeat`.
+    pub repeat: BackgroundRepeat,
+    /// `background-position`.
+    pub position: BackgroundPosition,
+    /// `background-size`.
+    pub size: BackgroundSize,
+    /// `background-origin`.
+    pub origin: BackgroundOrigin,
+}
+
+impl ComputedStyle {
+    /// The background image with its layout, if the box has one.
+    pub fn background_layer(&self) -> Option<BackgroundLayer> {
+        self.background_image.as_ref().map(|image| BackgroundLayer {
+            image: image.clone(),
+            repeat: self.background_repeat,
+            position: self.background_position,
+            size: self.background_size,
+            origin: self.background_origin,
+        })
+    }
+}
+
+/// Skips the rest of a comma-separated list: only the first layer is used.
+fn rest_of_layers(input: &mut Parser<'_>) {
+    while input.next().is_ok() {}
+}
+
+/// `background-image`: the first layer, a `url()` or a `linear-gradient()`; other
+/// gradients give no image.
+fn background_image<'i>(
+    input: &mut Parser<'i>,
+    ctx: &ComputeContext,
+) -> PResult<Option<BackgroundImage>> {
+    let image = match input.next()?.clone() {
+        Token::UnquotedUrl(u) => Some(BackgroundImage::Url(u.as_ref().to_owned())),
+        Token::Ident(k) if k.eq_ignore_ascii_case("none") => None,
+        Token::Function(f) if f.eq_ignore_ascii_case("url") => {
+            Some(BackgroundImage::Url(input.parse_nested_block(|i| {
+                Ok(i.expect_string()?.as_ref().to_owned())
+            })?))
+        }
+        Token::Function(f) if f.eq_ignore_ascii_case("linear-gradient") => Some(
+            BackgroundImage::Linear(input.parse_nested_block(|i| linear_gradient(i, ctx))?),
+        ),
+        Token::Function(f) if f.to_ascii_lowercase().ends_with("gradient") => {
+            input.parse_nested_block(|i| {
+                rest_of_layers(i);
+                Ok(())
+            })?;
+            None
+        }
+        _ => return err(),
+    };
+    if !input.is_exhausted() {
+        input.expect_comma()?;
+        rest_of_layers(input);
+    }
+    Ok(image.filter(|i| !matches!(i, BackgroundImage::Url(u) if u.is_empty())))
+}
+
+/// The arguments of `linear-gradient()`.
+fn linear_gradient<'i>(input: &mut Parser<'i>, ctx: &ComputeContext) -> PResult<LinearGradient> {
+    let angle = |i: &mut Parser<'i>| -> PResult<f32> {
+        match i.next()?.clone() {
+            Token::Dimension { value, unit, .. } => Ok(match unit.to_ascii_lowercase().as_str() {
+                "deg" => value,
+                "rad" => value.to_degrees(),
+                "grad" => value * 0.9,
+                "turn" => value * 360.0,
+                _ => return err(),
+            }),
+            Token::Number { value: 0.0, .. } => Ok(0.0),
+            _ => err(),
+        }
+    };
+    let to = |i: &mut Parser<'i>| -> PResult<GradientDirection> {
+        i.expect_ident_matching("to")?;
+        let (mut h, mut v) = (None, None);
+        for _ in 0..2 {
+            match i.try_parse(ident).as_deref() {
+                Ok("left") if h.is_none() => h = Some(false),
+                Ok("right") if h.is_none() => h = Some(true),
+                Ok("top") if v.is_none() => v = Some(false),
+                Ok("bottom") if v.is_none() => v = Some(true),
+                Ok(_) => return err(),
+                Err(_) => break,
+            }
+        }
+        Ok(match (h, v) {
+            (Some(right), Some(bottom)) => GradientDirection::Corner { right, bottom },
+            (Some(right), None) => GradientDirection::Angle(if right { 90.0 } else { 270.0 }),
+            (None, Some(bottom)) => GradientDirection::Angle(if bottom { 180.0 } else { 0.0 }),
+            (None, None) => return err(),
+        })
+    };
+    let direction = if let Ok(a) = input.try_parse(angle) {
+        input.expect_comma()?;
+        GradientDirection::Angle(a)
+    } else if let Ok(d) = input.try_parse(to) {
+        input.expect_comma()?;
+        d
+    } else {
+        GradientDirection::Angle(180.0)
+    };
+    let mut stops = Vec::new();
+    loop {
+        let c = color(input, ctx.color)?;
+        let first = input.try_parse(|i| lp(i, ctx)).ok();
+        stops.push((c, first));
+        if first.is_some()
+            && let Ok(second) = input.try_parse(|i| lp(i, ctx))
+        {
+            stops.push((c, Some(second)));
+        }
+        if input.is_exhausted() {
+            break;
+        }
+        input.expect_comma()?;
+    }
+    if stops.len() < 2 {
+        return err();
+    }
+    Ok(LinearGradient { direction, stops })
+}
+
+fn background_repeat<'i>(
+    input: &mut Parser<'i>,
+    _ctx: &ComputeContext,
+) -> PResult<BackgroundRepeat> {
+    let axis = |k: &str| match k {
+        "repeat" | "space" | "round" => Some(true),
+        "no-repeat" => Some(false),
+        _ => None,
+    };
+    let first = ident(input)?;
+    let v = match first.as_str() {
+        "repeat-x" => BackgroundRepeat { x: true, y: false },
+        "repeat-y" => BackgroundRepeat { x: false, y: true },
+        k => {
+            let x = axis(k).ok_or(ParseError::custom(()))?;
+            let y = input
+                .try_parse(|i| ident(i).ok().and_then(|k| axis(&k)).ok_or(()))
+                .unwrap_or(x);
+            BackgroundRepeat { x, y }
+        }
+    };
+    if !input.is_exhausted() {
+        input.expect_comma()?;
+        rest_of_layers(input);
+    }
+    Ok(v)
+}
+
+/// One keyword of `background-position`: its axis (`None` for `center`) and fraction.
+fn position_keyword(k: &str) -> Option<(Option<bool>, f32)> {
+    match k {
+        "left" => Some((Some(true), 0.0)),
+        "right" => Some((Some(true), 1.0)),
+        "top" => Some((Some(false), 0.0)),
+        "bottom" => Some((Some(false), 1.0)),
+        "center" => Some((None, 0.5)),
+        _ => None,
+    }
+}
+
+fn background_position<'i>(
+    input: &mut Parser<'i>,
+    ctx: &ComputeContext,
+) -> PResult<BackgroundPosition> {
+    // Keywords and lengths; in the three- and four-value forms a keyword may be
+    // followed by an offset from that side.
+    enum Item {
+        Key(Option<bool>, f32),
+        Len(LengthPercentage),
+    }
+    let mut items = Vec::new();
+    while items.len() < 4 {
+        if let Ok(k) = input.try_parse(ident) {
+            let (axis, f) = position_keyword(&k).ok_or(ParseError::custom(()))?;
+            items.push(Item::Key(axis, f));
+        } else if let Ok(l) = input.try_parse(|i| lp(i, ctx)) {
+            items.push(Item::Len(l));
+        } else {
+            break;
+        }
+    }
+    if items.is_empty() {
+        return err();
+    }
+    enum Part {
+        Key(Option<bool>, f32, Option<LengthPercentage>),
+        Len(LengthPercentage),
+    }
+    let offsets = items.len() > 2;
+    let mut parts = Vec::new();
+    let mut it = items.into_iter().peekable();
+    while let Some(item) = it.next() {
+        match item {
+            Item::Key(axis, f) => {
+                let offset = match it.peek() {
+                    Some(Item::Len(l)) if offsets && axis.is_some() => {
+                        let l = *l;
+                        it.next();
+                        Some(l)
+                    }
+                    _ => None,
+                };
+                parts.push(Part::Key(axis, f, offset));
+            }
+            Item::Len(l) => parts.push(Part::Len(l)),
+        }
+    }
+    let from = |f: f32, offset: Option<LengthPercentage>| {
+        let o = offset.unwrap_or(LengthPercentage::ZERO);
+        if f == 1.0 {
+            LengthPercentage {
+                px: -o.px,
+                fraction: 1.0 - o.fraction,
+            }
+        } else {
+            LengthPercentage {
+                px: o.px,
+                fraction: f + o.fraction,
+            }
+        }
+    };
+    let center = LengthPercentage {
+        px: 0.0,
+        fraction: 0.5,
+    };
+    let (mut x, mut y) = (None, None);
+    let mut centers = 0;
+    for (i, part) in parts.iter().enumerate() {
+        match *part {
+            Part::Len(l) if i == 0 => x = Some(l),
+            Part::Len(l) => y = Some(l),
+            Part::Key(Some(true), f, o) => x = Some(from(f, o)),
+            Part::Key(Some(false), f, o) => y = Some(from(f, o)),
+            Part::Key(None, _, _) => centers += 1,
+        }
+    }
+    // `center` fills whichever axis is left.
+    for _ in 0..centers {
+        if x.is_none() {
+            x = Some(center);
+        } else if y.is_none() {
+            y = Some(center);
+        }
+    }
+    if !input.is_exhausted() {
+        input.expect_comma()?;
+        rest_of_layers(input);
+    }
+    Ok(BackgroundPosition {
+        x: x.unwrap_or(center),
+        y: y.unwrap_or(center),
+    })
+}
+
+fn background_size<'i>(input: &mut Parser<'i>, ctx: &ComputeContext) -> PResult<BackgroundSize> {
+    let one = |i: &mut Parser<'i>| -> PResult<Option<LengthPercentage>> {
+        if i.try_parse(|i| i.expect_ident_matching("auto")).is_ok() {
+            Ok(None)
+        } else {
+            non_negative_lp(i, ctx).map(Some)
+        }
+    };
+    let v = if input
+        .try_parse(|i| i.expect_ident_matching("cover"))
+        .is_ok()
+    {
+        BackgroundSize::Cover
+    } else if input
+        .try_parse(|i| i.expect_ident_matching("contain"))
+        .is_ok()
+    {
+        BackgroundSize::Contain
+    } else {
+        let w = one(input)?;
+        let h = input.try_parse(one).unwrap_or(None);
+        BackgroundSize::Explicit(w, h)
+    };
+    if !input.is_exhausted() {
+        input.expect_comma()?;
+        rest_of_layers(input);
+    }
+    Ok(v)
+}
+
 fn rgba<'i>(input: &mut Parser<'i>, ctx: &ComputeContext) -> PResult<Rgba> {
     color(input, ctx.color)
 }
@@ -1134,6 +1941,42 @@ fn gap<'i>(input: &mut Parser<'i>, ctx: &ComputeContext) -> PResult<LengthPercen
         return Ok(LengthPercentage::ZERO);
     }
     non_negative_lp(input, ctx)
+}
+
+/// `column-gap`: `normal` (`None`) is 0 in flex and grid containers and 1em in
+/// multi-column ones.
+fn column_gap<'i>(
+    input: &mut Parser<'i>,
+    ctx: &ComputeContext,
+) -> PResult<Option<LengthPercentage>> {
+    if input
+        .try_parse(|i| i.expect_ident_matching("normal"))
+        .is_ok()
+    {
+        return Ok(None);
+    }
+    non_negative_lp(input, ctx).map(Some)
+}
+
+/// `column-count`: `auto` or a positive integer.
+fn column_count<'i>(input: &mut Parser<'i>, ctx: &ComputeContext) -> PResult<Option<u32>> {
+    if input.try_parse(|i| i.expect_ident_matching("auto")).is_ok() {
+        return Ok(None);
+    }
+    positive_integer(input, ctx).map(Some)
+}
+
+/// `column-width` and `column-height`: `auto` or a non-negative length.
+fn column_width<'i>(input: &mut Parser<'i>, ctx: &ComputeContext) -> PResult<Option<f32>> {
+    if input.try_parse(|i| i.expect_ident_matching("auto")).is_ok() {
+        return Ok(None);
+    }
+    let v = non_negative_lp(input, ctx)?;
+    if v.has_percentage() {
+        err()
+    } else {
+        Ok(Some(v.px))
+    }
 }
 
 /// `justify-items`: `legacy` behaves as `normal` (it only matters for `text-align`
@@ -1235,7 +2078,27 @@ longhands! {
     };
     "color" => color: Rgba = Rgba::BLACK, true, color_property;
     "background-color" => background_color: Rgba = Rgba::TRANSPARENT, false, rgba;
+    "background-image" => background_image: Option<BackgroundImage> = None, false, background_image;
+    "background-repeat" => background_repeat: BackgroundRepeat = BackgroundRepeat::REPEAT, false, background_repeat;
+    "transform-origin" => transform_origin: BackgroundPosition = BackgroundPosition {
+        x: LengthPercentage { px: 0.0, fraction: 0.5 }, y: LengthPercentage { px: 0.0, fraction: 0.5 },
+    }, false, |i: &mut Parser, c| {
+        let v = background_position(i, c)?;
+        // (A z offset is ignored.)
+        let _ = i.try_parse(|i| lp(i, c));
+        Ok(v)
+    };
+    "background-position" => background_position: BackgroundPosition = BackgroundPosition {
+        x: LengthPercentage::ZERO, y: LengthPercentage::ZERO,
+    }, false, background_position;
+    "background-origin" => background_origin: BackgroundOrigin = BackgroundOrigin::PaddingBox, false, |i: &mut Parser, c| {
+        let v = BackgroundOrigin::parse(i, c)?;
+        if !i.is_exhausted() { i.expect_comma()?; rest_of_layers(i); }
+        Ok(v)
+    };
+    "background-size" => background_size: BackgroundSize = BackgroundSize::Explicit(None, None), false, background_size;
     "opacity" => opacity: f32 = 1.0, false, opacity;
+    "transform" => transform: Transform = Transform::default(), false, transform;
     "visibility" => visibility: Visibility = Visibility::Visible, true, Visibility::parse;
     "font-family" => font_family: Vec<String> = vec!["serif".to_owned()], true, font_family;
     "font-size" => font_size: f32 = 16.0, true, font_size;
@@ -1257,6 +2120,8 @@ longhands! {
     "white-space" => white_space: WhiteSpace = WhiteSpace::Normal, true, WhiteSpace::parse;
     "letter-spacing" => letter_spacing: f32 = 0.0, true, spacing;
     "word-spacing" => word_spacing: f32 = 0.0, true, spacing;
+    "overflow-x" => overflow_x: Overflow = Overflow::Visible, false, Overflow::parse;
+    "overflow-y" => overflow_y: Overflow = Overflow::Visible, false, Overflow::parse;
     "overflow-wrap" => overflow_wrap: OverflowWrap = OverflowWrap::Normal, true, OverflowWrap::parse;
     "hyphens" => hyphens: Hyphens = Hyphens::Manual, true, Hyphens::parse;
     "vertical-align" => vertical_align: VerticalAlign = VerticalAlign::Keyword("baseline"), false, vertical_align;
@@ -1300,6 +2165,7 @@ longhands! {
     "list-style-type" => list_style_type: ListStyleType = ListStyleType::Named("disc".to_owned()), true, list_style_type;
     "list-style-position" => list_style_position: ListStylePosition = ListStylePosition::Outside, true, ListStylePosition::parse;
     "content" => content: Content = Content::Normal, false, content;
+    "quotes" => quotes: Quotes = Quotes::Auto, true, quotes;
     "string-set" => string_set: Vec<(String, Vec<ContentItem>)> = Vec::new(), false, string_set;
     "counter-reset" => counter_reset: Vec<(String, i32)> = Vec::new(), false, counter_reset;
     "counter-increment" => counter_increment: Vec<(String, i32)> = Vec::new(), false, counter_increment;
@@ -1307,6 +2173,7 @@ longhands! {
     "break-before" => break_before: BreakBetween = BreakBetween::Auto, false, BreakBetween::parse;
     "break-after" => break_after: BreakBetween = BreakBetween::Auto, false, BreakBetween::parse;
     "break-inside" => break_inside: BreakInside = BreakInside::Auto, false, BreakInside::parse;
+    "contain" => contain: Contain = Contain::default(), false, contain;
     "orphans" => orphans: u32 = 2, true, positive_integer;
     "widows" => widows: u32 = 2, true, positive_integer;
     "page" => page: Option<String> = None, false, page_name;
@@ -1326,7 +2193,19 @@ longhands! {
     "align-items" => align_items: ItemAlign = ItemAlign::Normal, false, ItemAlign::parse;
     "align-self" => align_self: ItemAlign = ItemAlign::Normal, false, ItemAlign::parse;
     "row-gap" => row_gap: LengthPercentage = LengthPercentage::ZERO, false, gap;
-    "column-gap" => column_gap: LengthPercentage = LengthPercentage::ZERO, false, gap;
+    "column-gap" => column_gap: Option<LengthPercentage> = None, false, column_gap;
+    "column-count" => column_count: Option<u32> = None, false, column_count;
+    "column-width" => column_width: Option<f32> = None, false, column_width;
+    "column-height" => column_height: Option<f32> = None, false, column_width;
+    "column-wrap" => column_wrap: ColumnWrap = ColumnWrap::Auto, false, ColumnWrap::parse;
+    "column-fill" => column_fill: ColumnFill = ColumnFill::Balance, false, ColumnFill::parse;
+    "column-span" => column_span: ColumnSpan = ColumnSpan::None, false, ColumnSpan::parse;
+    "box-decoration-break" => box_decoration_break: BoxDecorationBreak = BoxDecorationBreak::Slice, false, BoxDecorationBreak::parse;
+    "column-rule-width" => column_rule_width: f32 = 3.0, false, border_width;
+    "column-rule-style" => column_rule_style: BorderStyle = BorderStyle::None, false, BorderStyle::parse;
+    "column-rule-color" => column_rule_color: Option<Rgba> = None, false, |i: &mut Parser, c: &ComputeContext| {
+        if i.try_parse(|i| i.expect_ident_matching("currentcolor")).is_ok() { Ok(None) } else { rgba(i, c).map(Some) }
+    };
     "justify-items" => justify_items: ItemAlign = ItemAlign::Normal, false, justify_items;
     "justify-self" => justify_self: ItemAlign = ItemAlign::Normal, false, ItemAlign::parse;
     "grid-template-columns" => grid_template_columns: TrackList = TrackList::default(), false, grid::track_list;
@@ -1355,5 +2234,23 @@ impl ComputedStyle {
             LineHeight::Number(n) => self.font_size * n,
             LineHeight::Length(l) => l,
         }
+    }
+
+    /// Whether the box is the containing block of its absolutely positioned
+    /// descendants: it is positioned, or has layout or paint containment.
+    pub fn contains_positioned(&self) -> bool {
+        self.position != Position::Static || self.contains_fixed()
+    }
+
+    /// Whether the box is the containing block of its fixed positioned descendants: with
+    /// a transform or layout or paint containment.
+    pub fn contains_fixed(&self) -> bool {
+        self.transform.is_some() || self.contain.layout || self.contain.paint
+    }
+
+    /// Whether the box is monolithic in the block direction (CSS Fragmentation 3,
+    /// section 4.1): with size containment.
+    pub fn monolithic(&self) -> bool {
+        self.contain.size
     }
 }

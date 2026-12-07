@@ -2,7 +2,10 @@
 //! after another, split across pages when taller than a page, with repeated headers
 //! and footers.
 
-use super::{Engine, Flow, Fragment, FragmentKind, Rect};
+use super::{Engine, Flow, Fragment, FragmentKind, Rect, border_widths};
+use crate::boxes::{BoxKind, BoxTree};
+use crate::style::properties::{BreakBetween, BreakInside};
+use crate::style::values::LengthPercentageAuto;
 
 /// Content laid out together, positioned from its top: rows joined by row-spanning
 /// cells, a flex line, the grid items that share rows.
@@ -12,6 +15,20 @@ pub(super) struct Piece {
     pub gap_before: f32,
     pub height: f32,
     pub fragments: Vec<Fragment>,
+    /// A forced break before the piece, propagated from its items.
+    pub break_before: Option<BreakBetween>,
+    /// Whether a break between the previous piece and this one is avoided.
+    pub avoid_before: bool,
+}
+
+/// The box pieces are placed in: the space above the header at its top (border and
+/// padding), the space below the last piece (bottom border and padding), and whether
+/// pieces grow with content pushed down by a break.
+#[derive(Clone, Copy)]
+pub(super) struct Container {
+    pub head: f32,
+    pub foot: f32,
+    pub grow: bool,
 }
 
 /// The border box of a fragment list: its height from 0.
@@ -37,102 +54,422 @@ impl Fragment {
     }
 }
 
-/// Splits fragments (positioned from 0) at `cut`: what ends above the cut, and what
-/// continues below it. Lines and other leaves that straddle the cut move down whole.
-fn split(fragments: Vec<Fragment>, cut: f32) -> (Vec<Fragment>, Vec<Fragment>) {
-    let mut first = Vec::new();
-    let mut rest = Vec::new();
-    for f in fragments {
-        let (a, b) = split_one(f, cut);
-        first.extend(a);
-        rest.extend(b);
-    }
-    (first, rest)
+/// How content splits: what moves to the next fragmentainer whole.
+#[derive(Clone, Copy)]
+pub(super) struct Splitter<'a> {
+    pub tree: &'a BoxTree,
+    /// The fragmentainer height: boxes that avoid breaks inside move whole only when
+    /// they fit in one.
+    pub page: f32,
+    /// The whole fragmentainer height: monolithic content is sliced only when taller.
+    pub full: f32,
+    /// Whether `orphans`, `widows` and `break-inside: avoid` are honored.
+    pub strict: bool,
+    /// Whether monolithic content taller than a fragmentainer is sliced (on pages; in
+    /// columns it overflows).
+    pub slice_tall: bool,
+    /// Whether the content split starts at the top of the fragmentainer.
+    pub at_top: bool,
 }
 
-fn split_one(f: Fragment, cut: f32) -> (Option<Fragment>, Option<Fragment>) {
-    let bottom = f.rect.y + f.rect.height;
-    if bottom <= cut + 0.01 {
-        return (Some(f), None);
-    }
-    if f.rect.y >= cut - 0.01 || matches!(f.kind, FragmentKind::Line { .. }) {
-        return (None, Some(f));
-    }
-    let (a, b) = split(f.children.clone(), cut);
-    let upper = Fragment {
-        rect: Rect {
-            height: cut - f.rect.y,
-            ..f.rect
-        },
-        children: a,
-        continues_after: true,
-        ..f.clone()
-    };
-    let lower = Fragment {
-        rect: Rect {
-            y: cut,
-            height: bottom - cut,
-            ..f.rect
-        },
-        children: b,
-        continues_before: true,
-        ..f
-    };
-    (Some(upper), Some(lower))
-}
-
-/// Whether any line or other leaf is among the fragments.
-fn has_leaf(fragments: &[Fragment]) -> bool {
-    fragments
-        .iter()
-        .any(|f| matches!(f.kind, FragmentKind::Line { .. }) || has_leaf(&f.children))
-}
-
-/// Moves the continuation of a split up: content moves up so the first line that did
-/// not fit starts at the top, and boxes that were split start at 0.
-fn normalize_rest(rest: &mut [Fragment], cut: f32) {
-    fn min_leaf(f: &Fragment) -> f32 {
-        if matches!(f.kind, FragmentKind::Line { .. }) || f.children.is_empty() {
-            return f.rect.y;
+impl Splitter<'_> {
+    /// Whether the fragment moves down whole when it straddles a break: lines,
+    /// replaced elements and boxes with `break-inside: avoid` that fit a fragmentainer.
+    pub(super) fn whole(self, f: &Fragment) -> bool {
+        match f.kind {
+            FragmentKind::Line { .. } => true,
+            FragmentKind::Box => {
+                let b = self.tree.get(f.id);
+                let fits = f.rect.height <= self.page + 0.01;
+                ((matches!(b.kind, BoxKind::Replaced(_)) || b.style.monolithic())
+                    && (f.rect.height <= self.full + 0.01 || !self.slice_tall))
+                    || (self.strict && !matches!(b.style.break_inside, BreakInside::Auto) && fits)
+            }
+            _ => false,
         }
-        f.children
+    }
+
+    /// Whether any line or other content that moves whole is among the fragments.
+    pub(super) fn has_leaf(self, fragments: &[Fragment]) -> bool {
+        fragments
             .iter()
-            .map(min_leaf)
-            .fold(f32::INFINITY, f32::min)
+            .any(|f| self.whole(f) || self.has_leaf(&f.children))
     }
-    fn fix_tops(f: &mut Fragment, top: f32) {
-        if f.continues_before
+
+    /// Splits fragments (positioned from 0) at `cut`: what ends above the cut, and
+    /// what continues below it. Lines and other content that moves whole go below when
+    /// they straddle the cut; content overflowing a box that ends above the cut
+    /// continues below it, in an empty continuation of the box.
+    pub(super) fn split(
+        self,
+        fragments: Vec<Fragment>,
+        cut: f32,
+    ) -> (Vec<Fragment>, Vec<Fragment>) {
+        self.split_in(fragments, cut, self.at_top)
+    }
+
+    /// [`Self::split`], with `at_top` when the fragments start at the top of the
+    /// fragmentainer: content there that moves whole stays, overflowing it, since
+    /// moving it would gain nothing.
+    fn split_in(
+        self,
+        fragments: Vec<Fragment>,
+        cut: f32,
+        at_top: bool,
+    ) -> (Vec<Fragment>, Vec<Fragment>) {
+        let top = fragments
+            .iter()
+            .map(|f| f.rect.y)
+            .fold(f32::INFINITY, f32::min);
+        let mut first = Vec::new();
+        let mut rest = Vec::new();
+        for f in fragments {
+            let at_top = at_top && f.rect.y <= top + 0.01;
+            let (a, b) = self.split_one(f, cut, at_top);
+            first.extend(a);
+            rest.extend(b);
+        }
+        (first, rest)
+    }
+
+    fn split_one(
+        self,
+        f: Fragment,
+        cut: f32,
+        at_top: bool,
+    ) -> (Option<Fragment>, Option<Fragment>) {
+        let bottom = f.rect.y + f.rect.height;
+        if f.rect.y >= cut - 0.01 && bottom > cut + 0.01 {
+            return (None, Some(f));
+        }
+        // A slice is cut in two: both show the same content, clipped.
+        if matches!(f.kind, FragmentKind::Slice) {
+            if bottom <= cut + 0.01 {
+                return (Some(f), None);
+            }
+            return (
+                Some(slice(
+                    f.rect.y,
+                    cut - f.rect.y,
+                    f.children.clone(),
+                    f.repeated,
+                    true,
+                )),
+                Some(slice(cut, bottom - cut, f.children, true, false)),
+            );
+        }
+        // Monolithic content taller than a fragmentainer is sliced: it runs on in the
+        // next one as it is.
+        if self.slice_tall
             && matches!(f.kind, FragmentKind::Box)
-            && (f.rect.y - top).abs() < 0.01
+            && matches!(self.tree.get(f.id).kind, BoxKind::Replaced(_))
+            && f.rect.height > self.full + 0.01
+            && f.rect.y < cut - 0.01
+            && bottom > cut + 0.01
         {
-            f.rect.height += f.rect.y;
-            f.rect.y = 0.0;
+            let (y, repeated) = (f.rect.y, f.repeated);
+            return (
+                Some(slice(y, cut - y, vec![f.clone()], repeated, true)),
+                Some(slice(cut, bottom - cut, vec![f], true, false)),
+            );
         }
-        for c in &mut f.children {
-            fix_tops(c, top);
+        // Monolithic content that fits, but whose overflow reaches past the cut, is
+        // sliced on pages: the overflow continues below.
+        let overflows = self.slice_tall && bottom <= cut + 0.01 && extent(&f) > cut + 0.01;
+        if self.whole(&f) && !overflows {
+            return if bottom <= cut + 0.01 || at_top {
+                (Some(f), None)
+            } else {
+                (None, Some(f))
+            };
         }
+        if bottom <= cut + 0.01 {
+            if extent(&f) <= cut + 0.01 {
+                return (Some(f), None);
+            }
+            // Its overflow continues in the next fragmentainer. Monolithic content at
+            // its top that straddles the cut stays, overflowing, and the content after
+            // it continues from where it ends.
+            let keep = f
+                .children
+                .first()
+                .is_some_and(|c| matches!(c.kind, FragmentKind::Box) && self.whole(c));
+            let (a, mut b) = self.split_in(f.children.clone(), cut, keep);
+            let used = a
+                .iter()
+                .filter(|c| !c.continues_after)
+                .map(|c| c.rect.y + c.rect.height)
+                .fold(cut, f32::max);
+            for c in &mut b {
+                c.translate(0.0, cut - used);
+            }
+            let lower = Fragment {
+                rect: Rect {
+                    y: cut,
+                    height: 0.0,
+                    ..f.rect
+                },
+                children: b,
+                continues_before: true,
+                continues_after: true,
+                ..f.clone()
+            };
+            let upper = Fragment { children: a, ..f };
+            return (Some(upper), Some(lower));
+        }
+        let (mut a, mut b) = self.split_in(f.children.clone(), self.line_cut(&f, cut), at_top);
+        // Nothing of a box with no top edge stays above the cut: it starts below it,
+        // as a box with nothing placed starts on the next page.
+        if self.strict
+            && !at_top
+            && a.is_empty()
+            && matches!(f.kind, FragmentKind::Box)
+            && f.children
+                .first()
+                .is_some_and(|c| c.rect.y <= f.rect.y + 0.01)
+        {
+            return (None, Some(f));
+        }
+        if self.strict && !self.has_leaf(&b) && self.has_leaf(&a) && self.only_end_below(&f, cut) {
+            // Only the end of the box (its bottom padding and border) is below the cut:
+            // its last lines go along, as `orphans` allows, or the whole box.
+            if let Some(last) = f
+                .children
+                .iter()
+                .rev()
+                .find(|c| matches!(c.kind, FragmentKind::Line { .. }))
+            {
+                let line_cut = self.line_cut(&f, last.rect.y);
+                (a, b) = self.split_in(f.children.clone(), line_cut.min(last.rect.y), at_top);
+                if !self.has_leaf(&a) {
+                    return (None, Some(f));
+                }
+            }
+        }
+        // Monolithic content that stayed, overflowing, uses up the box as far as it
+        // reaches.
+        let used = a
+            .iter()
+            .filter(|c| !c.continues_after)
+            .map(|c| c.rect.y + c.rect.height)
+            .fold(cut, f32::max);
+        if b.is_empty() && bottom <= used + 0.01 {
+            return (Some(Fragment { children: a, ..f }), None);
+        }
+        let upper = Fragment {
+            rect: Rect {
+                height: cut - f.rect.y,
+                ..f.rect
+            },
+            children: a,
+            continues_after: true,
+            ..f.clone()
+        };
+        let lower = Fragment {
+            rect: Rect {
+                y: cut,
+                height: (bottom - used).max(0.0),
+                ..f.rect
+            },
+            children: b,
+            continues_before: true,
+            ..f
+        };
+        (Some(upper), Some(lower))
     }
-    let shift = rest.iter().map(min_leaf).fold(cut, f32::min).max(0.0);
-    for f in rest.iter_mut() {
-        f.translate(0.0, -shift);
-        fix_tops(f, cut - shift);
+}
+
+impl Splitter<'_> {
+    /// Where the lines of a block split, honoring `orphans` and `widows`: the top of
+    /// the first line that moves below the cut.
+    fn line_cut(self, f: &Fragment, cut: f32) -> f32 {
+        let lines: Vec<&Fragment> = f
+            .children
+            .iter()
+            .filter(|c| matches!(c.kind, FragmentKind::Line { .. }))
+            .collect();
+        if !self.strict || lines.len() != f.children.len() || lines.is_empty() {
+            return cut;
+        }
+        let s = &self.tree.get(f.id).style;
+        let (orphans, widows) = (s.orphans.max(1) as usize, s.widows.max(1) as usize);
+        let n = lines.len();
+        let mut above = lines
+            .iter()
+            .take_while(|l| l.rect.y + l.rect.height <= cut + 0.01)
+            .count();
+        if above == 0 || above == n {
+            return cut;
+        }
+        if n - above < widows {
+            above = n.saturating_sub(widows);
+        }
+        if above < orphans {
+            above = 0;
+        }
+        lines[above].rect.y.min(cut)
     }
+}
+
+/// A slice of `children` (all of one box) from `y`, `height` tall.
+fn slice(
+    y: f32,
+    height: f32,
+    children: Vec<Fragment>,
+    repeated: bool,
+    continues_after: bool,
+) -> Fragment {
+    let first = &children[0];
+    Fragment {
+        id: first.id,
+        rect: Rect {
+            x: first.rect.x,
+            y,
+            width: first.rect.width,
+            height,
+        },
+        kind: FragmentKind::Slice,
+        children,
+        continues_before: repeated,
+        continues_after,
+        repeated,
+    }
+}
+
+/// The bottom of fragments and everything in them.
+pub(super) fn extent_of(fragments: &[Fragment]) -> f32 {
+    fragments.iter().map(extent).fold(0.0, f32::max)
+}
+
+/// The bottom of a fragment and everything in it.
+pub(super) fn extent(f: &Fragment) -> f32 {
+    f.children
+        .iter()
+        .map(extent)
+        .fold(f.rect.y + f.rect.height, f32::max)
+}
+
+impl Splitter<'_> {
+    /// Moves the continuation of a split up to start at 0. Content that moved below the
+    /// cut whole (lines, monolithic boxes) starts at the top of its box there, pushing
+    /// the content after it down, and boxes with an automatic height grow to hold it.
+    pub(super) fn normalize_rest(self, rest: &mut [Fragment], cut: f32) {
+        for f in rest.iter_mut() {
+            f.translate(0.0, -cut);
+        }
+        self.settle(rest, 0.0);
+    }
+
+    /// Pushes fragments that start above `top` down to it, and the ones below them
+    /// along (side by side ones, like table cells, stay); returns how far the bottom of
+    /// the content was pushed.
+    fn settle(self, fragments: &mut [Fragment], top: f32) -> f32 {
+        // (original top, original bottom, how far its bottom moved)
+        let mut moved: Vec<(f32, f32, f32)> = Vec::new();
+        let mut push_bottom = 0.0f32;
+        for f in fragments.iter_mut() {
+            let (y0, b0) = (f.rect.y, f.rect.y + f.rect.height);
+            let along = moved
+                .iter()
+                .filter(|&&(t, b, _)| t < y0 - 0.01 && b <= y0 + 0.01)
+                .map(|&(_, _, d)| d)
+                .fold(0.0f32, f32::max);
+            if along > 0.0 {
+                f.translate(0.0, along);
+            }
+            if f.rect.y < top - 0.01 {
+                let d = top - f.rect.y;
+                f.translate(0.0, d);
+            }
+            if matches!(f.kind, FragmentKind::Box) && !f.children.is_empty() {
+                let inner = f.rect.y.max(top);
+                let grown = self.settle(&mut f.children, inner);
+                if grown > 0.0 && self.grows(f) {
+                    let bottom = bottom_of_children(f);
+                    f.rect.height += (bottom - (f.rect.y + f.rect.height)).max(0.0);
+                }
+            }
+            let d = f.rect.y + f.rect.height - b0;
+            if d > 0.0 {
+                moved.push((y0, b0, d));
+                push_bottom = push_bottom.max(d);
+            }
+        }
+        push_bottom
+    }
+
+    /// Whether only the end of a box (its bottom padding and border) is below the cut.
+    fn only_end_below(self, f: &Fragment, cut: f32) -> bool {
+        let s = &self.tree.get(f.id).style;
+        let edge = border_widths(s).bottom
+            + match &s.padding_bottom {
+                l if !l.has_percentage() => l.px,
+                _ => 0.0,
+            };
+        let content_bottom = f
+            .children
+            .iter()
+            .map(|c| c.rect.y + c.rect.height)
+            .fold(f.rect.y, f32::max);
+        edge > 0.0
+            && f.rect.y + f.rect.height - edge <= cut + 0.01
+            && content_bottom >= f.rect.y + f.rect.height - edge - 0.5
+    }
+
+    /// Whether a box grows to hold content pushed down by a break.
+    fn grows(self, f: &Fragment) -> bool {
+        let b = self.tree.get(f.id);
+        f.rect.height > 0.0
+            && (matches!(b.kind, BoxKind::TableCell | BoxKind::TableRow)
+                || matches!(b.style.height, LengthPercentageAuto::Auto))
+    }
+}
+
+fn bottom_of_children(f: &Fragment) -> f32 {
+    f.children
+        .iter()
+        .map(|c| c.rect.y + c.rect.height)
+        .fold(f.rect.y, f32::max)
 }
 
 impl Engine<'_> {
+    /// How much of a piece must fit for it to start on the current page: the first
+    /// two lines (as `orphans` asks by default) when it holds text or content that
+    /// moves whole; nothing when it is boxes alone, which split anywhere.
+    pub(super) fn piece_start(&self, flow: &Flow, piece: &Piece, line_height: f32) -> f32 {
+        let page = flow.geometry.content_height();
+        let splitter = Splitter {
+            tree: self.tree,
+            page,
+            full: page,
+            strict: true,
+            slice_tall: flow.columns.is_none(),
+            at_top: false,
+        };
+        if splitter.has_leaf(&piece.fragments) {
+            piece.height.min(2.0 * line_height)
+        } else {
+            0.0
+        }
+    }
+
     /// Places pieces into the flow: the header, the body pieces and the footer. Pages
     /// break between body pieces (the footer and the header are then repeated, as
     /// artifacts), gaps at the top of a page are dropped, and a piece taller than a page
     /// is split between its lines, starting on the current page. `head` is the space
-    /// above the header at the top of the box (its border and padding).
+    /// above the header at the top of the box (its border and padding); `foot` the
+    /// space below the last piece (its bottom border and padding), which does not
+    /// break away from it. Without `grow` (grid rows of a container of fixed height),
+    /// content pushed down by a break overflows its piece instead of making it taller.
     pub(super) fn place_pieces(
         &mut self,
         flow: &mut Flow,
         body: Vec<Piece>,
         header: &[Piece],
         footer: &[Piece],
-        head: f32,
+        container: Container,
     ) {
+        let Container { head, foot, grow } = container;
         let header_h: f32 = header.iter().map(|p| p.height).sum();
         let footer_h: f32 = footer.iter().map(|p| p.height).sum();
         let place = |flow: &mut Flow, piece: &Piece, repeated: bool| {
@@ -149,21 +486,104 @@ impl Engine<'_> {
             place(flow, p, false);
         }
         let mut body_on_page = false;
-        for piece in body {
+        // Whether the pieces broke across pages.
+        let mut broke = false;
+        let all = body;
+        for (index, piece) in all.iter().cloned().enumerate() {
             let mut piece = piece;
             let mut gap = piece.gap_before;
+            // Pieces kept together by avoided breaks between them go to the next page
+            // together when they do not fit here but fit there.
+            if flow.fragmentable
+                && body_on_page
+                && piece.break_before.is_none()
+                && all.get(index + 1).is_some_and(|p| p.avoid_before)
+            {
+                let mut run = gap + piece.height;
+                for p in all[index + 1..].iter().take_while(|p| p.avoid_before) {
+                    run += p.gap_before + p.height;
+                }
+                let page = flow.geometry.content_height() - head - header_h - footer_h;
+                // Or the break would fall right on one of the avoided breaks, nothing of
+                // the piece after it fitting here.
+                let end = flow.limit - footer_h;
+                let mut y = flow.y + gap + piece.height;
+                let mut on_avoided = false;
+                for p in all[index + 1..].iter().take_while(|p| p.avoid_before) {
+                    if y > end + 0.01 {
+                        break;
+                    }
+                    if y + p.gap_before >= end - 0.01 {
+                        on_avoided = true;
+                        break;
+                    }
+                    y += p.gap_before + p.height;
+                }
+                if flow.y + run + footer_h > flow.limit + 0.01 && (run <= page + 0.01 || on_avoided)
+                {
+                    for p in footer {
+                        place(flow, p, true);
+                    }
+                    flow.page_break(self.page_rules);
+                    for p in header {
+                        place(flow, p, true);
+                    }
+                    body_on_page = false;
+                    broke = true;
+                    gap = 0.0;
+                }
+            }
+            if let Some(b) = piece.break_before
+                && flow.fragmentable
+                && body_on_page
+            {
+                for p in footer {
+                    place(flow, p, true);
+                }
+                flow.pending_break = Some(b);
+                flow.apply_pending_break(self.page_rules);
+                for p in header {
+                    place(flow, p, true);
+                }
+                gap = 0.0;
+            }
+            // Space before the first piece that crossed a break (free space aligning
+            // the lines, in a container taller than them): what is left of it goes on.
+            let mut carried = false;
             loop {
-                let fits = flow.y + gap + piece.height + footer_h <= flow.limit + 0.01;
+                if broke && !body_on_page && !carried {
+                    // Gaps at the top of a page are dropped.
+                    gap = 0.0;
+                }
+                carried = false;
+                let foot = if index + 1 == all.len() { foot } else { 0.0 };
+                let fits = flow.y + gap + piece.height + footer_h + foot <= flow.limit + 0.01;
                 if !flow.fragmentable || fits {
                     flow.y += gap;
-                    place(flow, &piece, false);
+                    if flow.fragmentable
+                        && flow.limit.is_finite()
+                        && flow.y + extent_of(&piece.fragments) > flow.limit + 0.01
+                    {
+                        // It fits, but its content overflows past the break: the
+                        // overflow continues in the next fragmentainers.
+                        let top = flow.y;
+                        let mut fragments = piece.fragments.clone();
+                        for f in &mut fragments {
+                            f.translate(0.0, top);
+                        }
+                        self.push_overflowing(flow, fragments, 0.0);
+                        flow.y = top + piece.height;
+                        flow.placed = true;
+                    } else {
+                        place(flow, &piece, false);
+                    }
                     body_on_page = true;
                     break;
                 }
                 let page = flow.geometry.content_height();
-                let fits_page = head + header_h + piece.height + footer_h <= page;
                 let fresh =
-                    !body_on_page && flow.y <= flow.geometry.margin_top + head + header_h + 0.01;
+                    !body_on_page && flow.y <= flow.geometry.area_top() + head + header_h + 0.01;
+                broke = true;
                 let next_page = |engine: &Self, flow: &mut Flow| {
                     // Next page, with the footer and header repeated.
                     for p in footer {
@@ -174,18 +594,44 @@ impl Engine<'_> {
                         place(flow, p, true);
                     }
                 };
-                if fits_page && !fresh {
+                if fresh && index == 0 && flow.y + gap >= flow.limit - footer_h - 0.01 {
+                    gap -= (flow.limit - footer_h - flow.y).max(0.0);
+                    flow.y = flow.limit - footer_h;
+                    next_page(self, flow);
+                    body_on_page = false;
+                    carried = true;
+                    continue;
+                }
+                if !fresh && flow.y + gap >= flow.limit - footer_h - 0.01 {
+                    // Not even the gap fits: it is truncated at the break.
                     next_page(self, flow);
                     body_on_page = false;
                     gap = 0.0;
                     continue;
                 }
-                // Taller than a page: split it, starting on this page when a line fits.
+                // Split it, starting on this page when some of it fits.
                 flow.y += gap;
                 gap = 0.0;
-                let cut = (flow.limit - flow.y - footer_h).max(0.0);
-                let (first, mut rest) = split(piece.fragments.clone(), cut);
-                if !has_leaf(&first) {
+                // (The last piece keeps the space below it on its page.)
+                let cut = (flow.limit - flow.y - footer_h - foot).max(0.0);
+                let mut splitter = Splitter {
+                    tree: self.tree,
+                    page: page - head - header_h - footer_h,
+                    full: page,
+                    strict: true,
+                    slice_tall: flow.columns.is_none(),
+                    at_top: fresh,
+                };
+                // Without lines, the boxes split anywhere, as empty blocks do.
+                let boxes_only = !splitter.has_leaf(&piece.fragments);
+                let (mut first, mut rest) = splitter.split(piece.fragments.clone(), cut);
+                if fresh && !splitter.has_leaf(&first) && !boxes_only {
+                    // Nothing fits on an empty page: break where rules forbid.
+                    splitter.strict = false;
+                    (first, rest) = splitter.split(piece.fragments.clone(), cut);
+                }
+                let has_leaf = |f: &[Fragment]| splitter.has_leaf(f);
+                if !has_leaf(&first) && !(boxes_only && cut > 0.01) {
                     if fresh {
                         // Not even a line fits on an empty page: place it whole.
                         place(flow, &piece, false);
@@ -196,26 +642,57 @@ impl Engine<'_> {
                     body_on_page = false;
                     continue;
                 }
-                if !has_leaf(&rest) {
-                    // Only the bottom padding and border do not fit: keep it whole.
-                    place(flow, &piece, false);
-                    body_on_page = true;
-                    break;
-                }
+                // Monolithic content that stayed, overflowing, ends the piece here.
+                let done = rest.is_empty() && bottom_of(&first) > cut + 0.01;
                 place(
                     flow,
                     &Piece {
                         gap_before: 0.0,
                         height: cut,
                         fragments: first,
+                        break_before: None,
+                        avoid_before: false,
                     },
                     false,
                 );
-                normalize_rest(&mut rest, cut);
+                if done {
+                    // Monolithic content stayed, overflowing: nothing continues on the
+                    // next page.
+                    next_page(self, flow);
+                    body_on_page = false;
+                    break;
+                }
+                let ends: Vec<f32> = rest
+                    .iter()
+                    .map(|f| f.rect.y + f.rect.height - cut)
+                    .collect();
+                splitter.normalize_rest(&mut rest, cut);
+                // Content pushed down makes the piece taller: the items that were as
+                // tall as it (stretched) grow with it.
+                let end = piece.height - cut;
+                let grown = bottom_of(&rest);
+                if !grow {
+                    for (f, e) in rest.iter_mut().zip(ends) {
+                        f.rect.height = (e - f.rect.y).max(0.0);
+                    }
+                } else if grown > end + 0.01 {
+                    for f in &mut rest {
+                        if (f.rect.y + f.rect.height - end).abs() < 0.01 {
+                            f.rect.height = grown - f.rect.y;
+                        }
+                    }
+                }
                 piece = Piece {
                     gap_before: 0.0,
-                    height: bottom_of(&rest),
+                    // The rest of the piece, or more when content was pushed down.
+                    height: if grow {
+                        bottom_of(&rest).max(piece.height - cut)
+                    } else {
+                        piece.height - cut
+                    },
                     fragments: rest,
+                    break_before: None,
+                    avoid_before: false,
                 };
                 next_page(self, flow);
                 body_on_page = false;

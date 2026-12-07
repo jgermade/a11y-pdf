@@ -14,13 +14,16 @@
 
 use std::collections::VecDeque;
 
+use super::multicol::Region;
+use super::pieces::Splitter;
 use super::{
     Engine, Flow, Fragment, FragmentKind, PagedLayout, Rect, border_widths, definite_height, lpa,
     paddings,
 };
 use crate::boxes::{BoxId, BoxKind};
-use crate::style::properties::Position;
+use crate::style::properties::{BreakBetween, Position};
 use crate::style::values::LengthPercentageAuto;
+use crate::text::LineItem;
 
 /// An absolutely positioned or fixed box waiting to be placed.
 struct Pending {
@@ -30,15 +33,15 @@ struct Pending {
     /// Static position.
     x: f32,
     y: f32,
-    /// Whether it is inside a repeated copy.
-    repeated: bool,
+    /// The outermost repeated copy it is inside, if any.
+    repeated: Option<BoxId>,
 }
 
 /// Removes the placeholders below `fragments`, collecting them.
 fn take_placeholders(
     fragments: &mut Vec<Fragment>,
     page: usize,
-    repeated: bool,
+    repeated: Option<BoxId>,
     out: &mut Vec<Pending>,
 ) {
     let mut i = 0;
@@ -54,7 +57,7 @@ fn take_placeholders(
             });
             continue;
         }
-        let rep = repeated || fragments[i].repeated;
+        let rep = repeated.or(fragments[i].repeated.then_some(fragments[i].id));
         take_placeholders(&mut fragments[i].children, page, rep, out);
         i += 1;
     }
@@ -76,9 +79,32 @@ fn find_fragment(layout: &PagedLayout, id: BoxId) -> Option<(usize, Rect)> {
     })
 }
 
+/// The total height of the fragments of a box.
+fn fragments_height(layout: &PagedLayout, id: BoxId) -> f32 {
+    fn walk(f: &Fragment, id: BoxId) -> f32 {
+        if f.id == id && matches!(f.kind, FragmentKind::Box) {
+            return f.rect.height;
+        }
+        f.children.iter().map(|c| walk(c, id)).sum()
+    }
+    layout
+        .pages
+        .iter()
+        .flat_map(|p| &p.fragments)
+        .map(|f| walk(f, id))
+        .sum()
+}
+
 impl Engine<'_> {
     /// Applies relative offsets, then places absolutely positioned and fixed boxes.
-    pub(super) fn place_positioned(&mut self, layout: &mut PagedLayout) {
+    pub(super) fn place_positioned(&mut self, layout: &mut PagedLayout, regions: &[Region]) {
+        // Column boxes move with the relative offsets of their container.
+        let mut containers: Vec<BoxId> = regions.iter().map(|g| g.container).collect();
+        containers.dedup();
+        let before: Vec<Option<(usize, Rect)>> = containers
+            .iter()
+            .map(|&c| find_fragment(layout, c))
+            .collect();
         let mut pending = Vec::new();
         for (index, page) in layout.pages.iter_mut().enumerate() {
             let (w, h) = (
@@ -88,22 +114,54 @@ impl Engine<'_> {
             for f in &mut page.fragments {
                 self.offset_relative(f, w, h);
             }
-            take_placeholders(&mut page.fragments, index, false, &mut pending);
+            take_placeholders(&mut page.fragments, index, None, &mut pending);
         }
+        let mut regions = regions.to_vec();
+        for (c, before) in containers.iter().zip(before) {
+            if let (Some((_, a)), Some((_, b))) = (before, find_fragment(layout, *c))
+                && (a.x != b.x || a.y != b.y)
+            {
+                for g in regions.iter_mut().filter(|g| g.container == *c) {
+                    g.rect.x += b.x - a.x;
+                    g.rect.y += b.y - a.y;
+                }
+            }
+        }
+        let regions = &regions[..];
         let mut queue: VecDeque<Pending> = pending.into();
         while let Some(p) = queue.pop_front() {
+            // A fixed box inside a transform or containment is positioned like an
+            // absolutely positioned one.
+            let fixed =
+                self.tree.get(p.id).style.position == Position::Fixed && !self.fixed_in_box(p.id);
+            // Fixed boxes wait for the absolutely positioned ones, which can add pages.
+            if fixed
+                && queue
+                    .iter()
+                    .any(|q| self.tree.get(q.id).style.position != Position::Fixed)
+            {
+                queue.push_back(p);
+                continue;
+            }
             // Running elements are only shown in page-margin boxes ([`super::margin`]).
             if self.tree.get(p.id).style.position == Position::Running {
-                if !p.repeated {
+                if p.repeated.is_none() {
                     layout.running.push((p.page, p.id));
                 }
                 continue;
             }
-            let fixed = self.tree.get(p.id).style.position == Position::Fixed;
+            // An absolutely positioned box in a repeated copy (a table header or footer)
+            // is repeated only when its containing block is repeated with it.
+            if !fixed
+                && let Some(root) = p.repeated
+                && !self.containing_block_inside(p.id, root)
+            {
+                continue;
+            }
             let placed: Vec<(usize, Fragment)> = if fixed {
                 (0..layout.pages.len())
                     .map(|index| {
-                        let g = layout.pages[index].geometry;
+                        let g = layout.pages[index].geometry.clone();
                         let cb = Rect {
                             x: g.margin_left,
                             y: g.margin_top,
@@ -111,7 +169,7 @@ impl Engine<'_> {
                             height: g.content_height(),
                         };
                         let mut f = self.place_absolute(p.id, cb, (p.x, p.y));
-                        f.repeated = p.repeated || index != p.page;
+                        f.repeated = p.repeated.is_some() || index != p.page;
                         (index, f)
                     })
                     .collect()
@@ -122,8 +180,11 @@ impl Engine<'_> {
                     && matches!(s.bottom, LengthPercentageAuto::Auto);
                 let page = if vertical_static { p.page } else { page };
                 let mut f = self.place_absolute(p.id, cb, (p.x, p.y));
-                f.repeated = p.repeated;
-                vec![(page, f)]
+                f.repeated = p.repeated.is_some();
+                self.through_columns(regions, p.id, page, cb, (p.page, p.x, p.y), f)
+                    .into_iter()
+                    .flat_map(|(page, f)| self.through_pages(layout, page, f))
+                    .collect()
             };
             for (index, mut f) in placed {
                 let Some(page) = layout.pages.get_mut(index) else {
@@ -134,7 +195,7 @@ impl Engine<'_> {
                     self.offset_relative(c, w, h);
                 }
                 let mut nested = Vec::new();
-                let repeated = f.repeated;
+                let repeated = f.repeated.then_some(p.repeated.unwrap_or(f.id));
                 let mut one = vec![f];
                 take_placeholders(&mut one[0].children, index, repeated, &mut nested);
                 queue.extend(nested);
@@ -159,6 +220,43 @@ impl Engine<'_> {
                     f.translate(dx, dy);
                 }
             }
+            // A translation moves each fragment, by percentages of its own size.
+            if let Some((tx, ty)) = s.transform.translation() {
+                let (dx, dy) = (tx.resolve(f.rect.width), ty.resolve(f.rect.height));
+                if dx != 0.0 || dy != 0.0 {
+                    f.translate(dx, dy);
+                }
+            }
+        }
+        // Relatively positioned inline boxes move the text and atomic inlines in them
+        // (CSS 2.1 section 9.4.3).
+        if let FragmentKind::Line { line, .. } = &mut f.kind {
+            let block = f.id;
+            for item in &mut line.items {
+                if let LineItem::Glyphs(run) = item {
+                    let (dx, dy) = self.inline_offset(run.id, block, cb_width, cb_height);
+                    if dx != 0.0 || dy != 0.0 {
+                        for g in &mut run.glyphs {
+                            g.x += dx;
+                        }
+                        run.baseline += dy;
+                    }
+                }
+            }
+            for b in &mut line.inline_boxes {
+                let (dx, dy) = self.inline_offset(b.id, block, cb_width, cb_height);
+                b.x += dx;
+                b.y += dy;
+            }
+            for c in &mut f.children {
+                let parent = self.tree.get(c.id).parent;
+                if let Some(p) = parent {
+                    let (dx, dy) = self.inline_offset(p, block, cb_width, cb_height);
+                    if dx != 0.0 || dy != 0.0 {
+                        c.translate(dx, dy);
+                    }
+                }
+            }
         }
         let (w, h) = (f.rect.width, f.rect.height);
         for c in &mut f.children {
@@ -166,21 +264,472 @@ impl Engine<'_> {
         }
     }
 
-    /// The containing block of an absolutely positioned box: the padding box of the
-    /// first fragment of its nearest positioned ancestor that has one, or the page area
-    /// of the first page.
+    /// The sum of the relative offsets of the inline boxes from `id` up to `block`.
+    fn inline_offset(&self, id: BoxId, block: BoxId, cb_width: f32, cb_height: f32) -> (f32, f32) {
+        let (mut dx, mut dy) = (0.0, 0.0);
+        let mut cur = Some(id);
+        while let Some(c) = cur
+            && c != block
+        {
+            let b = self.tree.get(c);
+            if b.kind == BoxKind::Inline
+                && matches!(b.style.position, Position::Relative | Position::Sticky)
+            {
+                let s = &b.style;
+                dx += lpa(&s.left, cb_width)
+                    .or_else(|| lpa(&s.right, cb_width).map(|r| -r))
+                    .unwrap_or(0.0);
+                dy += lpa(&s.top, cb_height)
+                    .or_else(|| lpa(&s.bottom, cb_height).map(|b| -b))
+                    .unwrap_or(0.0);
+            }
+            cur = b.parent;
+        }
+        (dx, dy)
+    }
+
+    /// An absolutely positioned box whose containing block (`cb`, on `page`) is in the
+    /// columns of a multi-column container: the part below the column continues at the
+    /// top of the next column (CSS Positioned Layout 3, section 4.3).
+    fn through_columns(
+        &self,
+        regions: &[Region],
+        id: BoxId,
+        page: usize,
+        cb: Rect,
+        static_pos: (usize, f32, f32),
+        f: Fragment,
+    ) -> Vec<(usize, Fragment)> {
+        // Relative offsets of the boxes around it moved its containing block and static
+        // position, but not the columns: it flows through them unmoved, then moves.
+        let (mut dx, mut dy) = (0.0, 0.0);
+        let mut cur = self.tree.get(id).parent;
+        while let Some(a) = cur {
+            if regions.iter().any(|g| g.container == a) {
+                break;
+            }
+            let s = &self.tree.get(a).style;
+            if matches!(s.position, Position::Relative | Position::Sticky) {
+                dx += lpa(&s.left, cb.width)
+                    .or_else(|| lpa(&s.right, cb.width).map(|r| -r))
+                    .unwrap_or(0.0);
+                dy += lpa(&s.top, cb.height)
+                    .or_else(|| lpa(&s.bottom, cb.height).map(|b| -b))
+                    .unwrap_or(0.0);
+            }
+            cur = self.tree.get(a).parent;
+        }
+        if cur.is_none() || (dx == 0.0 && dy == 0.0) {
+            return self.through_columns_at(regions, id, page, cb, static_pos, f);
+        }
+        let mut f = f;
+        f.translate(-dx, -dy);
+        let cb = Rect {
+            x: cb.x - dx,
+            y: cb.y - dy,
+            ..cb
+        };
+        let static_pos = (static_pos.0, static_pos.1 - dx, static_pos.2 - dy);
+        let mut out = self.through_columns_at(regions, id, page, cb, static_pos, f);
+        for (_, f) in &mut out {
+            f.translate(dx, dy);
+        }
+        out
+    }
+
+    /// [`Self::through_columns`] with the relative offsets around the box undone.
+    fn through_columns_at(
+        &self,
+        regions: &[Region],
+        id: BoxId,
+        page: usize,
+        cb: Rect,
+        static_pos: (usize, f32, f32),
+        f: Fragment,
+    ) -> Vec<(usize, Fragment)> {
+        // The innermost multi-column container around the containing block (a box
+        // whose containing block is the container itself is not in its columns).
+        let cb_box = self.containing_box(id);
+        let mut cur = cb_box.and_then(|c| self.tree.get(c).parent);
+        let container = loop {
+            let Some(c) = cur else {
+                return vec![(page, f)];
+            };
+            if regions.iter().any(|g| g.container == c) {
+                break c;
+            }
+            cur = self.tree.get(c).parent;
+        };
+        let mut columns: Vec<Region> = regions
+            .iter()
+            .filter(|g| g.container == container)
+            .copied()
+            .collect();
+        let inside = |g: &Region, x: f32, y: f32| {
+            g.page == page
+                && x >= g.rect.x - 0.01
+                && x < g.rect.x + g.rect.width - 0.01
+                && y >= g.rect.y - 0.01
+                && y < g.rect.y + g.rect.height
+        };
+        // Content past the last column overflows into more columns beside it, as tall
+        // as the last one (CSS Multi-column Layout 1, section 8.2).
+        let n = columns.len();
+        let last = columns[n - 1];
+        let pitch = match n {
+            2.. if columns[n - 2].page == last.page && columns[n - 2].rect.y == last.rect.y => {
+                last.rect.x - columns[n - 2].rect.x
+            }
+            _ => last.rect.width,
+        };
+        let extra = |i: usize| Region {
+            rect: Rect {
+                x: last.rect.x + i as f32 * pitch,
+                ..last.rect
+            },
+            start: last.start + i as f32 * last.rect.height,
+            ..last
+        };
+        // A containing block or static position in those overflow columns.
+        if last.overflows && last.rect.height > 0.0 && pitch > 0.0 {
+            let right = cb.x.max(if static_pos.0 == page {
+                static_pos.1
+            } else {
+                cb.x
+            });
+            while columns.len() < n + 1000
+                && columns[columns.len() - 1].page == page
+                && columns[columns.len() - 1].rect.x + pitch <= right + 0.01
+            {
+                columns.push(extra(columns.len() - n + 1));
+            }
+        }
+        // A static position in another column than the containing block's is an
+        // offset in that column: the box is positioned against the column of each
+        // coordinate, then flows from the column of its block position.
+        let s = &self.tree.get(id).style;
+        let static_column = columns.iter().position(|g| {
+            g.page == static_pos.0
+                && static_pos.1 >= g.rect.x - 0.01
+                && static_pos.1 < g.rect.x + g.rect.width - 0.01
+                && static_pos.2 >= g.rect.y - 0.01
+                && static_pos.2 <= g.rect.y + g.rect.height + 0.01
+        });
+        let horizontal_static = matches!(s.left, LengthPercentageAuto::Auto)
+            && matches!(s.right, LengthPercentageAuto::Auto);
+        let vertical_static = matches!(s.top, LengthPercentageAuto::Auto)
+            && matches!(s.bottom, LengthPercentageAuto::Auto);
+        // The column of the top of the containing block, or the first one below it
+        // (the containing block may start above the columns, in a spanner).
+        let Some(k) = columns
+            .iter()
+            .position(|g| inside(g, cb.x, cb.y))
+            .or_else(|| {
+                columns.iter().position(|g| {
+                    g.page == page
+                        && g.rect.height > 0.0
+                        && g.rect.y >= cb.y - 0.01
+                        && g.rect.y < cb.y + cb.height
+                })
+            })
+            .or(static_column)
+        else {
+            return vec![(page, f)];
+        };
+        let mut f = f;
+        let xc = static_column.filter(|_| horizontal_static).unwrap_or(k);
+        let k = static_column.filter(|_| vertical_static).unwrap_or(k);
+        f.translate(columns[k].rect.x - columns[xc].rect.x, 0.0);
+        // The top of the box in the content of the container, and its column.
+        let top = columns[k].start + (f.rect.y - columns[k].rect.y);
+        if last.overflows && last.rect.height > 0.0 {
+            while extra(columns.len() - n + 1).start <= top + 0.01 && columns.len() < n + 1000 {
+                columns.push(extra(columns.len() - n + 1));
+            }
+        }
+        let Some(mut j) = columns
+            .iter()
+            .rposition(|g| g.start <= top + 0.01)
+            .filter(|_| top >= -0.01)
+        else {
+            return vec![(page, f)];
+        };
+        f.translate(
+            columns[j].rect.x - columns[k].rect.x,
+            columns[j].rect.y + (top - columns[j].start) - f.rect.y,
+        );
+        let mut out = Vec::new();
+        let mut rest = vec![f];
+        loop {
+            let g = columns[j];
+            let bottom = g.rect.y + g.rect.height;
+            let end = rest
+                .iter()
+                .map(|f| self.visible_extent(f))
+                .fold(0.0, f32::max);
+            if end <= bottom + 0.01 || g.rect.height <= 0.0 {
+                break;
+            }
+            if j + 1 == columns.len() {
+                if !last.overflows || columns.len() > n + 1000 {
+                    break;
+                }
+                columns.push(extra(columns.len() - n + 1));
+            }
+            let next = columns[j + 1];
+            let splitter = Splitter {
+                tree: self.tree,
+                page: g.rect.height,
+                full: g.rect.height,
+                strict: false,
+                slice_tall: false,
+                at_top: false,
+            };
+            let (first, mut below) = splitter.split(rest, bottom);
+            out.extend(first.into_iter().map(|f| (g.page, f)));
+            for f in &mut below {
+                f.translate(next.rect.x - g.rect.x, next.rect.y - bottom);
+            }
+            rest = below;
+            j += 1;
+        }
+        out.extend(rest.into_iter().map(|f| (columns[j].page, f)));
+        out
+    }
+
+    /// An absolutely positioned box below the page area of `page` (CSS Positioned
+    /// Layout 3, section 4.3, CSS Fragmentation 3): the part below continues at the top
+    /// of the next page area, on pages added after the last one when needed.
+    fn through_pages(
+        &self,
+        layout: &mut PagedLayout,
+        page: usize,
+        f: Fragment,
+    ) -> Vec<(usize, Fragment)> {
+        // Inside a box that clips its overflow, nothing goes past it.
+        let mut cur = self.tree.get(f.id).parent;
+        while let Some(a) = cur {
+            let s = &self.tree.get(a).style;
+            if s.overflow_x.clips() || s.overflow_y.clips() {
+                return vec![(page, f)];
+            }
+            cur = self.tree.get(a).parent;
+        }
+        let mut out = Vec::new();
+        let mut rest = vec![f];
+        let mut index = page;
+        // A guard against content that never fits (a box that keeps growing).
+        while index < page + 1000 {
+            let Some(g) = layout.pages.get(index).map(|p| p.geometry.clone()) else {
+                break;
+            };
+            let bottom = g.area_top() + g.content_height();
+            let end = rest
+                .iter()
+                .map(|f| self.visible_extent(f))
+                .fold(0.0, f32::max);
+            // A forced page break inside the box ends the page there.
+            let top = rest.iter().map(|f| f.rect.y).fold(f32::INFINITY, f32::min);
+            let forced = self.forced_break(&rest, top, bottom.min(end));
+            if forced.is_none() && (end <= bottom + 0.01 || g.content_height() <= 0.0) {
+                break;
+            }
+            let page_bottom = bottom;
+            let bottom = forced.unwrap_or(bottom);
+            let splitter = Splitter {
+                tree: self.tree,
+                page: g.content_height(),
+                full: g.content_height(),
+                strict: false,
+                slice_tall: true,
+                at_top: false,
+            };
+            let (mut first, mut below) = splitter.split(rest, bottom);
+            if forced.is_some() {
+                // Boxes broken by it extend to the end of the page (CSS Fragmentation 3,
+                // section 5.4).
+                fn stretch(f: &mut Fragment, bottom: f32) {
+                    if f.continues_after {
+                        f.rect.height = (bottom - f.rect.y).max(f.rect.height);
+                        for c in &mut f.children {
+                            stretch(c, bottom);
+                        }
+                    }
+                }
+                for f in &mut first {
+                    stretch(f, page_bottom);
+                }
+            }
+            out.extend(first.into_iter().map(|f| (index, f)));
+            if below.is_empty() {
+                return out;
+            }
+            if index + 1 == layout.pages.len() {
+                self.add_page(layout);
+            }
+            let next = layout.pages[index + 1].geometry.clone();
+            let dx = next.area_left() - g.area_left();
+            for f in &mut below {
+                f.translate(dx, next.area_top() - bottom);
+            }
+            rest = below;
+            index += 1;
+        }
+        out.extend(rest.into_iter().map(|f| (index, f)));
+        out
+    }
+
+    /// The highest forced page break among the fragments, strictly between `top` and
+    /// `bottom`: before a box with a forced `break-before`, or after one with a forced
+    /// `break-after` that has content after it.
+    fn forced_break(&self, fragments: &[Fragment], top: f32, bottom: f32) -> Option<f32> {
+        let forces = |v: BreakBetween| {
+            matches!(
+                v,
+                BreakBetween::Page
+                    | BreakBetween::Left
+                    | BreakBetween::Right
+                    | BreakBetween::Recto
+                    | BreakBetween::Verso
+            )
+        };
+        let mut best: Option<f32> = None;
+        let mut consider = |y: f32| {
+            if y > top + 0.01 && y < bottom - 0.01 {
+                best = Some(best.map_or(y, |b| b.min(y)));
+            }
+        };
+        for (i, f) in fragments.iter().enumerate() {
+            if !matches!(f.kind, FragmentKind::Box) {
+                continue;
+            }
+            let s = &self.tree.get(f.id).style;
+            if forces(s.break_before) {
+                consider(f.rect.y);
+            }
+            if forces(s.break_after) && i + 1 < fragments.len() {
+                consider(f.rect.y + f.rect.height);
+            }
+            if let Some(y) = self.forced_break(&f.children, top, bottom) {
+                consider(y);
+            }
+        }
+        best
+    }
+
+    /// The bottom of a fragment's border box or of its overflowing content, unless it
+    /// clips it.
+    fn visible_extent(&self, f: &Fragment) -> f32 {
+        let bottom = f.rect.y + f.rect.height;
+        let s = &self.tree.get(f.id).style;
+        if matches!(f.kind, FragmentKind::Box) && (s.overflow_y.clips() || s.overflow_x.clips()) {
+            return bottom;
+        }
+        f.children
+            .iter()
+            .map(|c| self.visible_extent(c))
+            .fold(bottom, f32::max)
+    }
+
+    /// Adds a page after the last one, with the same name, for content that overflows
+    /// it.
+    fn add_page(&self, layout: &mut PagedLayout) {
+        let index = layout.pages.len();
+        let name = layout.pages.last().and_then(|p| p.name.clone());
+        let root = self.tree.root.map(|r| (*self.tree.get(r).style).clone());
+        let geometry = super::page::page_context(
+            self.page_rules,
+            index,
+            false,
+            name.as_deref(),
+            root.as_ref(),
+        )
+        .0;
+        layout.pages.push(super::Page {
+            geometry,
+            blank: false,
+            name,
+            number: index as i32 + 1,
+            fragments: Vec::new(),
+            footnote_area: None,
+        });
+    }
+
+    /// Whether a box with `style` is the containing block of positioned box `id`.
+    fn makes_containing_block(&self, id: BoxId, style: &crate::style::ComputedStyle) -> bool {
+        if self.tree.get(id).style.position == Position::Fixed {
+            style.contains_fixed()
+        } else {
+            style.contains_positioned()
+        }
+    }
+
+    /// Whether fixed positioned box `id` has a containing block other than the page:
+    /// an ancestor with a transform or containment.
+    fn fixed_in_box(&self, id: BoxId) -> bool {
+        let mut cur = self.tree.get(id).parent;
+        while let Some(a) = cur {
+            if self.tree.get(a).style.contains_fixed() {
+                return true;
+            }
+            cur = self.tree.get(a).parent;
+        }
+        false
+    }
+
+    /// The containing block box of absolutely positioned box `id`: its nearest
+    /// positioned ancestor that is not inline.
+    pub(super) fn containing_box(&self, id: BoxId) -> Option<BoxId> {
+        let mut cur = self.tree.get(id).parent;
+        let mut positioned = false;
+        while let Some(a) = cur {
+            let b = self.tree.get(a);
+            positioned |= self.makes_containing_block(id, &b.style);
+            if positioned && b.kind != BoxKind::Inline {
+                return Some(a);
+            }
+            cur = b.parent;
+        }
+        None
+    }
+
+    /// Whether the containing block of absolutely positioned box `id` (its nearest
+    /// positioned ancestor) is `root` or inside it.
+    fn containing_block_inside(&self, id: BoxId, root: BoxId) -> bool {
+        let mut cur = self.tree.get(id).parent;
+        let mut positioned = false;
+        while let Some(a) = cur {
+            let style = &self.tree.get(a).style;
+            if a == root {
+                return positioned || self.makes_containing_block(id, style);
+            }
+            positioned |= self.makes_containing_block(id, style);
+            cur = self.tree.get(a).parent;
+        }
+        false
+    }
+
+    /// The containing block of an absolutely positioned box: the padding box of its
+    /// nearest positioned ancestor that has a fragment (from its first fragment, as tall
+    /// as all of them), or the page area of the first page.
     fn containing_block(&self, layout: &PagedLayout, id: BoxId) -> (usize, Rect) {
         let mut cur = self.tree.get(id).parent;
         let mut positioned = false;
         while let Some(a) = cur {
             let b = self.tree.get(a);
-            positioned |= b.style.position != Position::Static;
+            positioned |= self.makes_containing_block(id, &b.style);
             // An inline ancestor has no fragment of its own: the block around it
             // stands in for it.
             if positioned
                 && b.kind != BoxKind::Inline
                 && let Some((page, r)) = find_fragment(layout, a)
             {
+                // A fragmented containing block is as tall as all its fragments: its
+                // box as if it were laid out in one piece.
+                let r = Rect {
+                    height: fragments_height(layout, a).max(r.height),
+                    ..r
+                };
                 let border = border_widths(&b.style);
                 return (
                     page,
@@ -194,7 +743,11 @@ impl Engine<'_> {
             }
             cur = b.parent;
         }
-        let g = layout.pages.first().map(|p| p.geometry).unwrap_or_default();
+        let g = layout
+            .pages
+            .first()
+            .map(|p| p.geometry.clone())
+            .unwrap_or_default();
         (
             0,
             Rect {
@@ -208,7 +761,12 @@ impl Engine<'_> {
 
     /// Lays out an absolutely positioned box in the containing block `cb` (a padding
     /// box) with the static position `static_pos`; returns its fragment in place.
-    fn place_absolute(&mut self, id: BoxId, cb: Rect, static_pos: (f32, f32)) -> Fragment {
+    pub(super) fn place_absolute(
+        &mut self,
+        id: BoxId,
+        cb: Rect,
+        static_pos: (f32, f32),
+    ) -> Fragment {
         let b = self.tree.get(id);
         let s = b.style.clone();
         let replaced = matches!(b.kind, BoxKind::Replaced(_));
@@ -256,9 +814,11 @@ impl Engine<'_> {
         };
 
         self.forced_width.insert(id, border_box);
+        self.positioned_basis.insert(id, cb.height);
         let mut flow = Flow::unfragmented();
         self.layout_block(&mut flow, id, 0.0, cb_w, true, None);
         self.forced_width.remove(&id);
+        self.positioned_basis.remove(&id);
         let mut fragment = flow
             .finish()
             .into_iter()

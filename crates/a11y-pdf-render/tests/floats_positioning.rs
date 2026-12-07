@@ -246,13 +246,14 @@ fn block_formatting_contexts_contain_and_avoid_floats() {
 #[test]
 fn a_float_that_does_not_fit_moves_to_the_next_page() {
     let (s, tree, layout) = run("<div style='height: 200px'></div>
-         <div class=f style='float: left; width: 50px; height: 100px'></div>
+         <div class=f style='float: left; width: 50px; height: 100px; break-inside: avoid'></div>
          <p class=after>after</p>");
     let f = find(&layout, &s, &tree, "f");
     assert_eq!(f.len(), 1);
     assert_eq!((f[0].0, f[0].1.rect.y), (1, 20.0));
-    // The content after the float follows it on the next page.
-    assert_eq!(find(&layout, &s, &tree, "after")[0].0, 1);
+    // The content after the float goes on where it was, on the first page
+    // (CSS Fragmentation 3, section 4.1).
+    assert_eq!(find(&layout, &s, &tree, "after")[0].0, 0);
 }
 
 #[test]
@@ -371,4 +372,50 @@ fn no_placeholders_remain() {
         ))
         .is_empty()
     );
+}
+
+#[test]
+fn a_cleared_flow_root_takes_the_full_width_below_the_floats() {
+    let (_, _, l) = run(r#"<div style="float:left; width:100px; height:100px"></div>
+<div style="float:left; width:100px; height:100px"></div>
+<div id="r" style="display:flow-root; clear:both; height:10px"></div>"#);
+    let root = l.pages[0].fragments[0].children[0].children[2].rect;
+    assert_eq!((root.x, root.y, root.width), (20.0, 120.0, 360.0));
+}
+
+#[test]
+fn float_percentage_heights_use_the_parent() {
+    let (s, tree, layout) = run(
+        "<div style='height: 120px; width: 400px; display: flow-root'>\
+         <div class=a style='float: left; width: 150px; height: 100%'>\
+         <div class=in style='height: 50%'></div></div>\
+         <div class=b style='float: left; width: 150px; height: 100%; margin-left: 10px'></div>\
+         </div>",
+    );
+    assert_eq!(
+        xywh(rect(&layout, &s, &tree, "a")),
+        (20.0, 20.0, 150.0, 120.0)
+    );
+    assert_eq!(
+        xywh(rect(&layout, &s, &tree, "in")),
+        (20.0, 20.0, 150.0, 60.0)
+    );
+    assert_eq!(
+        xywh(rect(&layout, &s, &tree, "b")),
+        (180.0, 20.0, 150.0, 120.0)
+    );
+}
+
+#[test]
+fn translations_move_fragments_by_their_own_size() {
+    let (s, tree, layout) = run(
+        "<div class=a style='transform: translate(10px, 50%); height: 20px'></div>
+         <div class=c style='height: 20px'></div>",
+    );
+    assert_eq!(
+        xywh(rect(&layout, &s, &tree, "a")),
+        (30.0, 30.0, 360.0, 20.0)
+    );
+    // The flow is not affected.
+    assert_eq!(rect(&layout, &s, &tree, "c").y, 40.0);
 }

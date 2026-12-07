@@ -1,0 +1,26 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Images and figures</title>
+<style>
+@page { size: A4; margin: 20mm }
+body { font: 11pt/1.45 serif }
+h1, h2, h3 { font-family: sans-serif; line-height: 1.2 }
+figure { margin: 6mm 0 } figcaption { font-style: italic }
+</style>
+</head>
+<body>
+<h1>Images and figures</h1>
+<p><img src="assets/logo.svg" alt="ACME" width="120" height="40"></p>
+<figure>
+<img src="assets/chart.png" alt="Bar chart: sales grow from 40 in January to 95 in April, then fall to 80 in May." width="360">
+<figcaption>Figure 1. Monthly sales, January to May.</figcaption>
+</figure>
+<p>A decorative divider follows; it has an empty text alternative.</p>
+<p><img src="assets/rule.png" alt="" width="120" height="40"></p>
+<p>An inline SVG with a title:</p>
+<svg role="img" aria-label="A green circle" width="60" height="60" viewBox="0 0 60 60"><circle cx="30" cy="30" r="25" fill="green"/></svg>
+<p>Lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do eiusmod tempor incididunt ut labore et dolore magna aliqua. Ut enim ad minim veniam, quis nostrud exercitation ullamco laboris nisi ut aliquip ex ea commodo consequat.</p>
+</body>
+</html>

@@ -258,3 +258,83 @@ fn text_transform_and_floats() {
     assert!(kinds.contains(&"replaced".to_owned()));
     assert!(!kinds.iter().any(|k| k.starts_with("Text(\" ")));
 }
+
+/// The generated text of the document's quotes, in order.
+fn quote_marks(html: &str) -> String {
+    boxes(html)
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("Text \""))
+        .filter_map(|t| t.strip_suffix('"'))
+        .filter(|t| t.chars().all(|c| !c.is_alphanumeric()))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[test]
+fn quotes_follow_the_property_and_the_language() {
+    let nested = "<p><q>a <q>b <q>c</q></q></q></p>";
+    // Pairs by nesting level; the last pair repeats deeper.
+    assert_eq!(
+        quote_marks(&format!(
+            "<style>p {{ quotes: '<' '>' '[' ']' }}</style>{nested}"
+        )),
+        "< [ [ ] ] >"
+    );
+    // `auto`: the marks of the language around the quotation.
+    assert_eq!(
+        quote_marks(&format!("<div lang=de>{nested}</div>")),
+        "„ ‚ ‚ ‘ ‘ “"
+    );
+    assert_eq!(
+        quote_marks("<div lang=fr-CH><q lang=en>a <q>b</q></q></div>"),
+        "« ‘ ’ »"
+    );
+    // `none` generates no marks, but the nesting still counts.
+    assert_eq!(
+        quote_marks("<p><q style='quotes: none'>a <q style='quotes: auto'>b</q></q></p>"),
+        "‘ ’"
+    );
+    // `match-parent`: the parent's marks.
+    assert_eq!(
+        quote_marks(
+            "<style>q q { quotes: match-parent }</style>
+             <div lang=fr><q lang=de>a <q lang=en>b</q></q></div>"
+        ),
+        "« « » »"
+    );
+}
+
+#[test]
+fn content_with_an_image_replaces_an_element() {
+    use a11y_pdf_render::boxes::Replaced;
+    let s = style_document(
+        Document::parse(
+            "<div id=a style='content: url(x.png) / \"A cat\"'>text</div>\
+             <div style='display: contents; content: url(y.png)'>kept</div>",
+        ),
+        &StyleOptions::default(),
+    );
+    let tree = build_box_tree(&s);
+    let ids = tree.descendants(tree.root.unwrap());
+    let images: Vec<_> = ids
+        .iter()
+        .filter_map(|&b| match &tree.get(b).kind {
+            BoxKind::Replaced(Replaced::Image { src, alt }) => Some((src.clone(), alt.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        images,
+        [(Some("x.png".to_owned()), Some("A cat".to_owned()))]
+    );
+    // The replaced element's text is gone; `display: contents` keeps its children.
+    let texts: Vec<_> = ids
+        .iter()
+        .filter_map(|&b| match &tree.get(b).kind {
+            BoxKind::Text(t) => Some(t.trim().to_owned()),
+            _ => None,
+        })
+        .filter(|t| !t.is_empty())
+        .collect();
+    assert_eq!(texts, ["kept"]);
+}

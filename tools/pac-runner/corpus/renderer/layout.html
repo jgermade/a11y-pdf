@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Layout</title>
+<style>
+@page { size: A4; margin: 20mm }
+body { font: 11pt/1.45 serif }
+h1, h2, h3 { font-family: sans-serif; line-height: 1.2 }
+.bar { display: flex; align-items: center; gap: 6mm; border-bottom: 2px solid #1d4f91 }
+.cards { display: flex; gap: 4mm } .card { flex: 1; border: 1px solid #aaa; padding: 2mm 4mm }
+.left { float: left; margin: 0 4mm 2mm 0 }
+.grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 2mm }
+.grid p { margin: 0; padding: 2mm; background: #eef }
+.sr { position: absolute; width: 1px; height: 1px; overflow: hidden; white-space: nowrap }
+</style>
+</head>
+<body>
+<h1>Layout</h1>
+<header class="bar"><img src="assets/logo.svg" alt="ACME" width="90" height="30"><p>Annual report 2026</p></header>
+<h2>Cards</h2>
+<div class="cards">
+<section class="card"><h3>Revenue</h3><p>12.4 million, up 8 %.</p></section>
+<section class="card"><h3>Customers</h3><p>3,200 active accounts.</p></section>
+<section class="card"><h3>Staff</h3><p>48 people in 3 offices.</p></section>
+</div>
+<h2>Floats</h2>
+<p><img class="left" src="assets/chart.png" alt="Bar chart of monthly sales." width="160">Lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do eiusmod tempor incididunt ut labore et dolore magna aliqua. Ut enim ad minim veniam, quis nostrud exercitation ullamco laboris nisi ut aliquip ex ea commodo consequat. Lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do eiusmod tempor incididunt ut labore et dolore magna aliqua. Ut enim ad minim veniam, quis nostrud exercitation ullamco laboris nisi ut aliquip ex ea commodo consequat.</p>
+<h2>A grid</h2>
+<div class="grid"><p>One</p><p>Two</p><p>Three</p><p>Four</p><p>Five</p><p>Six</p></div>
+<p class="sr">This sentence is hidden visually but read by screen readers.</p>
+</body>
+</html>

@@ -299,3 +299,193 @@ fn grid_style_values() {
     assert_eq!(st.align_items, ItemAlign::Center);
     assert_eq!(st.justify_items, ItemAlign::End);
 }
+
+#[test]
+fn flex_items_split_inside_and_their_overflow_continues() {
+    let (s, tree, layout) = run(
+        "<div style='height: 200px'></div><div style='display: flex'>
+         <div class=i style='width: 50px; height: 10px'><div class=o style='height: 100px'></div></div>
+         <div class=j style='width: 50px; height: 100px'></div></div>",
+    );
+    // 60px are left on the first page: the 100px item splits there, and the content
+    // overflowing the 10px item continues on the next page.
+    let j = find(&layout, &s, &tree, "j");
+    assert_eq!(j.len(), 2);
+    assert_eq!((j[0].0, j[0].1.rect.height), (0, 60.0));
+    assert_eq!((j[1].0, j[1].1.rect.height), (1, 40.0));
+    let o = find(&layout, &s, &tree, "o");
+    assert_eq!(o.len(), 2);
+    assert_eq!((o[1].0, o[1].1.rect.y, o[1].1.rect.height), (1, 20.0, 40.0));
+}
+
+#[test]
+fn size_containment_makes_boxes_monolithic() {
+    let (s, tree, layout) = run(
+        "<div style='height: 200px'></div><div class=m style='contain: size; height: 100px'>
+         <p>text</p></div><div class=e style='contain: size'><p>gone</p></div>",
+    );
+    // It does not fit the 60px left: it moves to the next page whole.
+    let m = find(&layout, &s, &tree, "m");
+    assert_eq!(m.len(), 1);
+    assert_eq!(
+        (m[0].0, m[0].1.rect.y, m[0].1.rect.height),
+        (1, 20.0, 100.0)
+    );
+    // Sized as if empty.
+    assert_eq!(rects(&layout, &s, &tree, "e")[0].height, 0.0);
+}
+
+#[test]
+fn grid_rows_keep_their_tracks_across_pages() {
+    // Rows of 200px, 100px (empty) and 60px with a 20px gap; 260px pages. The item
+    // aligned to the end of the first row stays there, and the empty row splits.
+    let (s, tree, layout) = run(
+        "<div style='display: grid; grid-template-rows: 200px 100px 60px; row-gap: 20px'>
+         <div class=a style='height: 50px; align-self: end'></div>
+         <div class=c style='grid-row: 3'></div></div>",
+    );
+    let a = find(&layout, &s, &tree, "a");
+    assert_eq!((a[0].0, a[0].1.rect.y), (0, 170.0));
+    // Row 2 runs from 240 to 340: 40px on the first page, 60px on the second (20 to
+    // 80); then the gap, and row 3.
+    let c = find(&layout, &s, &tree, "c");
+    assert_eq!((c[0].0, c[0].1.rect.y), (1, 100.0));
+}
+
+#[test]
+fn each_line_of_a_column_flex_container_breaks_on_its_own() {
+    // Two lines of a column flex container in columns of 100px: a forced break moves
+    // the rest of its line only; an item that cannot be split moves whole.
+    let (s, tree, layout) = run(
+        "<div style='columns: 4; column-fill: auto; gap: 0; width: 160px; height: 100px'>
+         <div style='display: flex; flex-flow: column wrap; height: 200px'>
+           <div class=a style='width: 20px; height: 50px'></div>
+           <div class=a style='width: 20px; height: 50px; break-before: column'></div>
+           <div class=a style='width: 20px; height: 100px'></div>
+           <div class=b style='width: 20px; height: 80px'></div>
+           <div class=b style='width: 20px; height: 40px; break-inside: avoid'></div>
+         </div></div>",
+    );
+    let place = |class: &str| -> Vec<(f32, f32, f32)> {
+        rects(&layout, &s, &tree, class)
+            .iter()
+            .map(|r| (r.x, r.y, r.height))
+            .collect()
+    };
+    // Line 1 (columns at x 20, 60, 100): 50, then 50 at the top of the second column
+    // and 100 after it, across the second and third (sorted by y, then x).
+    assert_eq!(
+        place("a"),
+        [
+            (20.0, 20.0, 50.0),
+            (60.0, 20.0, 50.0),
+            (100.0, 20.0, 50.0),
+            (60.0, 70.0, 50.0)
+        ]
+    );
+    // Line 2, 20px to the right: 80, then 40 moved whole to the second column.
+    assert_eq!(place("b"), [(40.0, 20.0, 80.0), (80.0, 20.0, 40.0)]);
+}
+
+#[test]
+fn an_avoided_break_before_a_first_child_keeps_the_box_before_with_it() {
+    // The break-before: avoid of the flex container's first item's first child applies
+    // between the container and the block before it.
+    let (s, tree, layout) = run(
+        "<div style='columns: 2; column-fill: auto; gap: 0; width: 100px; height: 100px'>
+         <div style='height: 50px'></div><div class=x style='height: 50px'></div>
+         <div style='display: flex'><div><div style='height: 25px; break-before: avoid'>
+         </div></div></div></div>",
+    );
+    assert_eq!(
+        xywh(&rects(&layout, &s, &tree, "x")[0]),
+        (70.0, 20.0, 50.0, 50.0)
+    );
+}
+
+#[test]
+fn the_overflow_of_an_item_that_fits_continues_in_the_next_column() {
+    let (s, tree, layout) = run(
+        "<div style='columns: 2; column-fill: auto; gap: 0; width: 100px; height: 100px'>
+         <div style='display: flex; flex-direction: column; width: 50px'>
+           <div style='height: 10px'><div class=o style='height: 150px'></div></div>
+           <div class=n style='height: 10px'></div></div></div>",
+    );
+    let o: Vec<_> = rects(&layout, &s, &tree, "o").iter().map(xywh).collect();
+    assert_eq!(o, [(20.0, 20.0, 50.0, 100.0), (70.0, 20.0, 50.0, 50.0)]);
+    // The next item follows the 10px item, not its overflow.
+    assert_eq!(
+        xywh(&rects(&layout, &s, &tree, "n")[0]),
+        (20.0, 30.0, 50.0, 10.0)
+    );
+}
+
+#[test]
+fn the_last_item_does_not_break_away_from_the_bottom_border() {
+    let (s, tree, layout) = run(
+        "<div style='columns: 2; column-fill: auto; gap: 0; width: 100px; height: 100px'>
+         <div style='height: 20px'></div>
+         <div style='display: flex; flex-direction: column; border-bottom: 20px solid'>
+           <div style='height: 40px; break-inside: avoid'></div>
+           <div class=b style='height: 40px; break-inside: avoid'></div></div></div>",
+    );
+    assert_eq!(
+        xywh(&rects(&layout, &s, &tree, "b")[0]),
+        (70.0, 20.0, 50.0, 40.0)
+    );
+}
+
+#[test]
+fn percentages_in_a_flexed_item_refer_to_its_size() {
+    let (s, tree, layout) = run(
+        "<div style='display: flex; flex-direction: column; height: 200px'>
+         <div style='flex: 1'><div class=p style='height: 50%'></div></div></div>",
+    );
+    assert_eq!(rects(&layout, &s, &tree, "p")[0].height, 100.0);
+}
+
+#[test]
+fn grid_lanes_stack_items_in_the_shortest_lane() {
+    // Three 50px column lanes with 10px gaps: auto items go where they start the
+    // earliest (the first such lane), explicit ones in their lanes, spanning ones
+    // below the lanes they span.
+    let (s, tree, layout) = run(
+        "<div class=c style='display: grid-lanes; grid-template-columns: repeat(3, 50px);
+         gap: 10px; width: 170px'>
+         <div class=a style='height: 40px'></div>
+         <div class=b style='height: 20px'></div>
+         <div class=d style='height: 30px; grid-column: 3'></div>
+         <div class=e style='height: 10px'></div>
+         <div class=f style='height: 10px; grid-column: span 2'></div>
+         </div>",
+    );
+    let at = |class| xywh(&rects(&layout, &s, &tree, class)[0]);
+    assert_eq!(at("a"), (20.0, 20.0, 50.0, 40.0));
+    assert_eq!(at("b"), (80.0, 20.0, 50.0, 20.0));
+    assert_eq!(at("d"), (140.0, 20.0, 50.0, 30.0));
+    // Lane 2 ends first (at 40 + 10 gap).
+    assert_eq!(at("e"), (80.0, 50.0, 50.0, 10.0));
+    // Spanning two lanes: lanes 2 and 3 are free from 70, lanes 1 and 2 from 70 too;
+    // the first wins.
+    assert_eq!(at("f"), (20.0, 70.0, 110.0, 10.0));
+    // The container is as tall as its tallest lane.
+    assert_eq!(at("c"), (20.0, 20.0, 170.0, 60.0));
+}
+
+#[test]
+fn grid_lanes_in_rows_place_items_side_by_side() {
+    let (s, tree, layout) = run(
+        "<div class=c style='display: grid-lanes; grid-template-rows: 30px 20px;
+         column-gap: 5px; row-gap: 0; width: 200px'>
+         <div class=a style='width: 40px'></div>
+         <div class=b style='width: 10px'></div>
+         <div class=d style='width: 20px'></div>
+         </div>",
+    );
+    let at = |class| xywh(&rects(&layout, &s, &tree, class)[0]);
+    // Items stretch to their lane's height.
+    assert_eq!(at("a"), (20.0, 20.0, 40.0, 30.0));
+    assert_eq!(at("b"), (20.0, 50.0, 10.0, 20.0));
+    assert_eq!(at("d"), (35.0, 50.0, 20.0, 20.0));
+    assert_eq!(at("c"), (20.0, 20.0, 200.0, 50.0));
+}

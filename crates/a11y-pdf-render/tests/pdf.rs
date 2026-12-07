@@ -81,3 +81,43 @@ fn text_of_zero_size_is_not_drawn() {
         .collect();
     assert_eq!(text.trim(), "Visible");
 }
+
+#[test]
+fn background_images_and_gradients_are_artifacts() {
+    let html = format!(
+        "<!doctype html><html lang=en><title>Backgrounds</title><style>
+         @page {{ background: url({PNG_1X1}) repeat-x; @top-center {{ content: 'Top';
+           background: linear-gradient(to right, white, #eee) }} }}
+         body {{ background: url({PNG_1X1}) no-repeat }}
+         .box {{ height: 400px; background: linear-gradient(45deg, #fff, #ddd 30%, #fff)
+           center / 50% auto no-repeat, red; }}
+         p::before {{ content: linear-gradient(#fff, #eee); display: block; width: 20px;
+           height: 20px }}
+         </style><div class=box>Box</div><p>Text</p>{}",
+        "<p>More text.</p>".repeat(60)
+    );
+    let out = render(&html);
+    assert!(out.unloaded_images.is_empty(), "{:?}", out.unloaded_images);
+    assert!(out.pages > 1);
+    let doc = a11y_pdf_model::Document::load(out.pdf).expect("our model reads it");
+    let report = a11y_pdf_check::check(&doc);
+    assert!(out.pdf_ua, "{:?}", out.accessibility);
+    assert!(report.passed(), "{}", report.to_text());
+}
+
+#[test]
+fn sliced_content_is_tagged_once() {
+    let html = format!(
+        "<!doctype html><html lang=en><title>Slices</title><style>@page {{ size: 300px 200px;
+         margin: 20px }}</style><p>Before</p><img src='{PNG_1X1}' alt='A tall dot'
+         style='display: block; width: 50px; height: 500px'>
+         <p style='line-height: 400px'>Tall line</p><p>After</p>"
+    );
+    let out = render(&html);
+    assert!(out.pages >= 5, "{}", out.pages);
+    let doc = a11y_pdf_model::Document::load(out.pdf).expect("our model reads it");
+    let report = a11y_pdf_check::check(&doc);
+    assert!(out.pdf_ua, "{:?}", out.accessibility);
+    assert!(out.accessibility.is_empty(), "{:?}", out.accessibility);
+    assert!(report.passed(), "{}", report.to_text());
+}

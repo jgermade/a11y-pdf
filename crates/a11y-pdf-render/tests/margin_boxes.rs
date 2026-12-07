@@ -201,3 +201,53 @@ fn no_margin_boxes_without_content() {
     );
     assert!(margin_boxes(&tree, &layout, 0).is_empty());
 }
+
+#[test]
+fn sized_margin_boxes_center_with_auto_margins_and_hug_the_page_area() {
+    let (tree, layout) = run(
+        "@page {
+            @top-left-corner { content: ''; width: 10px; height: 10px; margin: auto }
+            @top-left { content: ''; width: 20px; height: 10px; margin: auto }
+            @bottom-right-corner { content: ''; width: 10px; height: 10px; margin: 3px }
+            @left-top { content: ''; width: 10px; height: 20px; margin: 3px }
+        }",
+        1,
+    );
+    let boxes = margin_boxes(&tree, &layout, 0);
+    // Centered in the 40×40 corner, and in the 40px tall margin.
+    let corner = find(&boxes, "top-left-corner").rect;
+    assert_eq!((corner.x, corner.y, corner.width), (15.0, 15.0, 10.0));
+    assert_eq!(find(&boxes, "top-left").rect.y, 15.0);
+    // Over-constrained: the margins facing away from the page area give way.
+    let corner = find(&boxes, "bottom-right-corner").rect;
+    assert_eq!((corner.x, corner.y), (363.0, 263.0));
+    let side = find(&boxes, "left-top").rect;
+    assert_eq!((side.x, side.y), (27.0, 43.0));
+}
+
+#[test]
+fn margin_boxes_show_images_and_page_rules_take_custom_properties() {
+    let html = "<!doctype html><style>:root { --m: 50px }
+        @page { size: 400px 300px; margin: var(--m); @top-left { content: 'Logo ' url(logo.png) } }
+        </style><p>x</p>";
+    let s = style_document(Document::parse(html), &StyleOptions::default());
+    let mut tree = build_box_tree(&s);
+    let mut cx = TextContext::new(FontDb::new());
+    let size = |src: &str| (src == "logo.png").then_some((30.0, 12.0));
+    let options = LayoutOptions {
+        image_size: Some(&size),
+    };
+    let mut layout = layout_document(&s, &tree, &mut cx, &options);
+    layout_margin_boxes(&s, &mut tree, &mut layout, &mut cx, &options);
+    assert_eq!(layout.pages[0].geometry.margin_top, 50.0);
+    let boxes = margin_boxes(&tree, &layout, 0);
+    let top_left = find(&boxes, "top-left");
+    fn image(f: &Fragment) -> Option<Rect> {
+        if matches!(f.kind, FragmentKind::Box) && f.children.is_empty() && f.rect.width == 30.0 {
+            return Some(f.rect);
+        }
+        f.children.iter().find_map(image)
+    }
+    let img = image(top_left).expect("the image is laid out");
+    assert_eq!(img.height, 12.0);
+}

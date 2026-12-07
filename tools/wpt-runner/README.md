@@ -16,8 +16,11 @@ cargo run --release -p wpt-runner        # run, compare with expectations.json
   margins. Other reftests get a page the size of the WPT viewport (800px × 600px, no
   margins). The test's own `@page` rules win over both.
 - Resources load from the checkout only (`/` is its root); network URLs do not load.
-- Suites: `css/css-page`, `css/css-break` and `css/css-content` (`--suite` to choose).
-  `css/css-gcpm` has no reftests.
+  The Ahem test font (`fonts/Ahem.ttf`) is installed, as WPT expects of a system font.
+- Suites: `css/css-page`, `css/css-break`, `css/css-content` and `css/css-multicol`
+  (`--suite` to choose). `css/css-gcpm` has no reftests. Many multicol and fragmentation
+  tests are written for screen media: rendered as print (paged media), some results
+  differ by design (for example, extra columns from forced breaks go to the next page).
 
 ## Expectations
 

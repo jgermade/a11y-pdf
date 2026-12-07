@@ -78,6 +78,29 @@ pub struct Line {
     pub text_range: Range<usize>,
     /// Glyph runs and atomic inlines, in visual order.
     pub items: Vec<LineItem>,
+    /// The fragments of inline boxes with a border, padding or background on this line,
+    /// outer boxes first.
+    pub inline_boxes: Vec<InlineFragment>,
+}
+
+/// The part of an inline box on one line: its border box, from the paragraph's left
+/// edge and top.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct InlineFragment {
+    /// The inline box.
+    pub id: BoxId,
+    /// Left edge of the border box.
+    pub x: f32,
+    /// Top edge of the border box.
+    pub y: f32,
+    /// Width of the border box.
+    pub width: f32,
+    /// Height of the border box.
+    pub height: f32,
+    /// Whether the box starts on this line (it has its start border and padding).
+    pub first: bool,
+    /// Whether the box ends on this line (it has its end border and padding).
+    pub last: bool,
 }
 
 /// Something placed on a line.
@@ -117,6 +140,10 @@ pub struct GlyphRun {
     pub synthetic_skew: Option<f32>,
     /// Baseline, from the top of the paragraph.
     pub baseline: f32,
+    /// The font's ascent and descent at this size (the content area of the text).
+    pub ascent: f32,
+    /// See [`Self::ascent`].
+    pub descent: f32,
     /// The glyphs, positioned from the paragraph's left edge and the baseline.
     pub glyphs: Vec<Glyph>,
     /// Range of [`Paragraph::text`] the run covers.
@@ -192,28 +219,122 @@ struct Collected {
     out_of_flow: Vec<(usize, BoxId)>,
     /// Leaders (they are also atomics, of no width).
     leaders: Vec<BoxId>,
+    /// The space before and after inline boxes (margin, border and padding): byte
+    /// offset, box, width, and whether it is the end.
+    edges: Vec<(usize, BoxId, f32, bool)>,
+    /// Inline boxes that have a border box to paint or edges, with their text range.
+    inlines: Vec<(BoxId, Range<usize>)>,
+}
+
+/// The ids of the parley inline boxes that stand for the edges of inline boxes.
+const EDGE: u64 = 1 << 40;
+
+/// Margin, border and padding at the start and end of inline box `s` (left to right).
+fn inline_edges(s: &ComputedStyle, cb_width: f32) -> (f32, f32) {
+    let b = crate::layout::border_widths(s);
+    let p = crate::layout::paddings(s, cb_width);
+    let m = |v: &crate::style::values::LengthPercentageAuto| match v {
+        crate::style::values::LengthPercentageAuto::Auto => 0.0,
+        crate::style::values::LengthPercentageAuto::Value(l) => l.resolve(cb_width),
+    };
+    (
+        m(&s.margin_left) + b.left + p.left,
+        m(&s.margin_right) + b.right + p.right,
+    )
 }
 
 /// Collects the inline content of a block container.
-fn collect(tree: &BoxTree, block: BoxId) -> Collected {
+fn collect(tree: &BoxTree, block: BoxId, cb_width: f32) -> Collected {
     let mut out = Collected {
         text: String::new(),
         spans: Vec::new(),
         atomics: Vec::new(),
         out_of_flow: Vec::new(),
         leaders: Vec::new(),
+        edges: Vec::new(),
+        inlines: Vec::new(),
     };
     let decoration = properties::TextDecorationLine::default();
     for &child in &tree.get(block).children {
-        collect_box(tree, child, decoration, &mut out);
+        collect_box(tree, child, decoration, cb_width, &mut out);
     }
+    // A forced break that ends the block opens no line after it (as browsers do with a
+    // preserved newline or a `<br>` at the end); alone, it makes one empty line.
+    if !out.text.is_empty() && out.text.ends_with('\n') {
+        let end = out.text.len() - 1;
+        out.text.truncate(end);
+        for span in &mut out.spans {
+            span.range.start = span.range.start.min(end);
+            span.range.end = span.range.end.min(end);
+        }
+        for e in &mut out.edges {
+            e.0 = e.0.min(end);
+        }
+        for (_, r) in &mut out.inlines {
+            r.start = r.start.min(end);
+            r.end = r.end.min(end);
+        }
+    }
+    insert_edges(&mut out);
     out
+}
+
+/// Puts the object replacement characters that parley needs for the edges of inline
+/// boxes into the text, glued to the content of the box with word joiners so that they
+/// add no break opportunity, and moves the offsets after them.
+fn insert_edges(out: &mut Collected) {
+    if out.edges.is_empty() {
+        return;
+    }
+    const JOINER: char = '\u{2060}';
+    let old = std::mem::take(&mut out.text);
+    let mut text = String::with_capacity(old.len() + out.edges.len() * 9);
+    // (old offset, bytes inserted there)
+    let mut inserted: Vec<(usize, usize)> = Vec::new();
+    let mut last = 0;
+    for e in &mut out.edges {
+        let at = e.0.min(old.len());
+        text.push_str(&old[last..at]);
+        last = at;
+        let start = text.len();
+        let glue_before = text.chars().next_back().is_some_and(|c| !c.is_whitespace());
+        let glue_after = old[at..].chars().next().is_some_and(|c| !c.is_whitespace());
+        if glue_before {
+            text.push(JOINER);
+        }
+        e.0 = text.len();
+        text.push(OBJECT);
+        if glue_after {
+            text.push(JOINER);
+        }
+        inserted.push((at, text.len() - start));
+    }
+    text.push_str(&old[last..]);
+    // An offset moves by what was inserted before it (`at_too`: also at it).
+    let map = |p: usize, at_too: bool| {
+        p + inserted
+            .iter()
+            .filter(|&&(at, _)| at < p || at_too && at == p)
+            .map(|&(_, n)| n)
+            .sum::<usize>()
+    };
+    for span in &mut out.spans {
+        span.range = map(span.range.start, true)..map(span.range.end, false);
+    }
+    for (p, _) in out.atomics.iter_mut().chain(out.out_of_flow.iter_mut()) {
+        *p = map(*p, true);
+    }
+    for (_, r) in &mut out.inlines {
+        *r = map(r.start, false)..map(r.end, true);
+    }
+    out.text = text;
 }
 
 fn collect_box(
     tree: &BoxTree,
     id: BoxId,
     inherited: properties::TextDecorationLine,
+    cb_width: f32,
     out: &mut Collected,
 ) {
     let b = tree.get(id);
@@ -250,8 +371,26 @@ fn collect_box(
                 overline: inherited.overline || own.overline,
                 line_through: inherited.line_through || own.line_through,
             };
+            let (start_edge, end_edge) = if b.kind == BoxKind::Inline {
+                inline_edges(&b.style, cb_width)
+            } else {
+                (0.0, 0.0)
+            };
+            if start_edge != 0.0 {
+                out.edges.push((start, id, start_edge, false));
+            }
             for &child in &b.children {
-                collect_box(tree, child, decoration, out);
+                collect_box(tree, child, decoration, cb_width, out);
+            }
+            if end_edge != 0.0 {
+                out.edges.push((out.text.len(), id, end_edge, true));
+            }
+            let s = &b.style;
+            let border = crate::layout::border_widths(s);
+            let painted = s.background_color.a > 0.0
+                || border.top + border.right + border.bottom + border.left > 0.0;
+            if b.kind == BoxKind::Inline && (painted || start_edge != 0.0 || end_edge != 0.0) {
+                out.inlines.push((id, start..out.text.len()));
             }
         }
         _ => {
@@ -392,7 +531,7 @@ pub fn layout_paragraph_in(
     measure: &mut dyn FnMut(BoxId) -> AtomicSize,
     space: Option<&mut LineSpaceFn>,
 ) -> Paragraph {
-    let collected = collect(tree, block);
+    let collected = collect(tree, block, if width.is_finite() { width } else { 0.0 });
     let block_style = &tree.get(block).style;
     let mut layout = build(cx, doc, tree, block, &collected, measure);
 
@@ -446,7 +585,9 @@ pub fn layout_paragraph_in(
             width: m.advance - m.hanging_advance,
             text_range: line.text_range(),
             items: Vec::new(),
+            inline_boxes: Vec::new(),
         };
+        let mut edges: Vec<(BoxId, bool, f32, f32)> = Vec::new();
         let mut groups: std::collections::HashMap<usize, usize> = Default::default();
         for item in line.items() {
             match item {
@@ -458,6 +599,10 @@ pub fn layout_paragraph_in(
                     *group += 1;
                     out.items.push(LineItem::Glyphs(glyph_run));
                 }
+                PositionedLayoutItem::InlineBox(b) if b.id & EDGE != 0 => {
+                    let id = BoxId(((b.id & !EDGE) >> 1) as usize);
+                    edges.push((id, b.id & 1 == 1, b.x, b.width));
+                }
                 PositionedLayoutItem::InlineBox(b) => out.items.push(LineItem::Atomic {
                     id: BoxId(b.id as usize),
                     x: b.x,
@@ -467,7 +612,41 @@ pub fn layout_paragraph_in(
                 }),
             }
         }
+        out.inline_boxes = inline_fragments(tree, &collected, &out, &edges, width);
         paragraph.lines.push(out);
+    }
+    // Only the first and last fragments of a box have its start and end edges.
+    let mut seen = std::collections::HashSet::new();
+    for line in &mut paragraph.lines {
+        for f in &mut line.inline_boxes {
+            f.first = seen.insert(f.id);
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    for line in paragraph.lines.iter_mut().rev() {
+        for f in &mut line.inline_boxes {
+            f.last = seen.insert(f.id);
+        }
+    }
+    // The border box starts after the start margin and ends before the end margin.
+    let cb_width = if width.is_finite() { width } else { 0.0 };
+    for line in &mut paragraph.lines {
+        for f in &mut line.inline_boxes {
+            let s = &tree.get(f.id).style;
+            let m = |v: &crate::style::values::LengthPercentageAuto| match v {
+                crate::style::values::LengthPercentageAuto::Auto => 0.0,
+                crate::style::values::LengthPercentageAuto::Value(l) => l.resolve(cb_width),
+            };
+            if f.first {
+                let margin = m(&s.margin_left);
+                f.x += margin;
+                f.width -= margin;
+            }
+            if f.last {
+                f.width -= m(&s.margin_right);
+            }
+            f.width = f.width.max(0.0);
+        }
     }
     paragraph.text = collected.text;
     paragraph.out_of_flow = collected.out_of_flow;
@@ -475,6 +654,96 @@ pub fn layout_paragraph_in(
         fill_leaders(cx, tree, &mut paragraph, width);
     }
     paragraph
+}
+
+/// The fragments on `line` of the inline boxes that have edges or a border box to paint;
+/// `edges` are the start and end spacers on the line: box, whether it is the end, x and
+/// width. `first` and `last` are set later.
+fn inline_fragments(
+    tree: &BoxTree,
+    collected: &Collected,
+    line: &Line,
+    edges: &[(BoxId, bool, f32, f32)],
+    width: f32,
+) -> Vec<InlineFragment> {
+    let cb_width = if width.is_finite() { width } else { 0.0 };
+    let inside = |b: BoxId, ancestor: BoxId| {
+        let mut cur = Some(b);
+        while let Some(c) = cur {
+            if c == ancestor {
+                return true;
+            }
+            cur = tree.get(c).parent;
+        }
+        false
+    };
+    let range = &line.text_range;
+    let mut out = Vec::new();
+    for (id, r) in &collected.inlines {
+        let (mut left, mut right) = (f32::INFINITY, f32::NEG_INFINITY);
+        let (mut asc, mut desc, mut baseline) = (0.0f32, 0.0f32, None);
+        for item in &line.items {
+            match item {
+                LineItem::Glyphs(run) => {
+                    let own = tree.get(run.id).parent == Some(*id);
+                    if !inside(run.id, *id) {
+                        continue;
+                    }
+                    for g in &run.glyphs {
+                        let at = run.text_range.start + g.cluster.start;
+                        if at >= r.start && at < r.end {
+                            left = left.min(g.x);
+                            right = right.max(g.x + g.advance);
+                        }
+                    }
+                    if own || baseline.is_none() {
+                        asc = asc.max(run.ascent);
+                        desc = desc.max(run.descent);
+                        baseline = Some(run.baseline);
+                    }
+                }
+                LineItem::Atomic {
+                    id: a, x, width, ..
+                } => {
+                    if inside(*a, *id) {
+                        left = left.min(*x);
+                        right = right.max(x + width);
+                    }
+                }
+            }
+        }
+        for &(b, _, x, w) in edges {
+            if inside(b, *id) {
+                left = left.min(x);
+                right = right.max(x + w);
+            }
+        }
+        let on_line = r.start < range.end && r.end > range.start
+            || r.start == r.end && r.start >= range.start && r.start <= range.end;
+        if !left.is_finite() || !on_line && !edges.iter().any(|e| e.0 == *id) {
+            continue;
+        }
+        // (Not the white space that hangs at the end of the line.)
+        right = right.min(line.offset + line.width).max(left);
+        let s = &tree.get(*id).style;
+        let baseline = baseline.unwrap_or(line.baseline);
+        if asc == 0.0 && desc == 0.0 {
+            asc = s.font_size * 0.8;
+            desc = s.font_size * 0.2;
+        }
+        let b = crate::layout::border_widths(s);
+        let p = crate::layout::paddings(s, cb_width);
+        out.push(InlineFragment {
+            id: *id,
+            x: left,
+            y: baseline - asc - p.top - b.top,
+            width: right - left,
+            height: asc + desc + p.top + p.bottom + b.top + b.bottom,
+            first: false,
+            last: false,
+        });
+    }
+    out
 }
 
 /// Makes the leaders of each line fill its free space (CSS GCPM 3, section 6.2): the
@@ -707,6 +976,16 @@ fn build(
             vertical_align: vertical_align(&tree.get(id).style),
         });
     }
+    for &(index, id, width, end) in &collected.edges {
+        builder.push_inline_box(InlineBox {
+            id: EDGE | (id.0 as u64) << 1 | u64::from(end),
+            index,
+            width,
+            height: 0.0,
+            baseline: Some(0.0),
+            vertical_align: VerticalAlign::BASELINE,
+        });
+    }
     builder.build(&collected.text)
 }
 
@@ -804,6 +1083,8 @@ fn glyph_run(
     let glyphs: Vec<Glyph> = positioned
         .into_iter()
         .zip(ranges)
+        // The word joiners around the edges of inline boxes are no text.
+        .filter(|(_, cluster)| text.get(cluster.clone()) != Some("\u{2060}"))
         .map(|(g, cluster)| Glyph {
             id: g.id,
             x: g.x,
@@ -829,6 +1110,8 @@ fn glyph_run(
         synthetic_bold: synthesis.embolden(),
         synthetic_skew: synthesis.skew(),
         baseline: run.baseline(),
+        ascent: metrics.ascent,
+        descent: metrics.descent,
         glyphs,
         text: text.get(text_range.clone()).unwrap_or_default().to_owned(),
         text_range,

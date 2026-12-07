@@ -268,3 +268,82 @@ fn benchmark_style_pages_lay_out() {
     }
     let _ = (s, tree);
 }
+
+#[test]
+fn cloned_boxes_repeat_their_edges_on_every_page() {
+    // 200px pages. Each fragment has the 5px border and 10px padding at both ends, so
+    // 170px of the 20 lines (400px) fit on a page: 8 lines, 8 and 4.
+    let lines: String = (0..20).map(|i| format!("<p>line {i}</p>")).collect();
+    let html = format!(
+        "{PAGE}<div style='box-decoration-break: clone; border: 5px solid; padding: 10px'>{lines}</div>"
+    );
+    let (s, tree, layout) = run(&html);
+    let divs = find(&layout, &s, &tree, "div");
+    let boxes: Vec<(usize, f32, f32)> = divs
+        .iter()
+        .map(|(p, f)| (*p, f.rect.y, f.rect.height))
+        .collect();
+    assert_eq!(
+        boxes,
+        [(0, 50.0, 200.0), (1, 50.0, 200.0), (2, 50.0, 110.0)],
+        "{}",
+        layout.dump(&s, &tree)
+    );
+    // The content of each page starts below the repeated top edge.
+    let p = find(&layout, &s, &tree, "p");
+    let firsts: Vec<f32> = (0..3)
+        .map(|i| p.iter().find(|(page, _)| *page == i).unwrap().1.rect.y)
+        .collect();
+    assert_eq!(firsts, [65.0, 65.0, 65.0]);
+}
+
+#[test]
+fn avoided_breaks_between_siblings_look_ahead() {
+    // The second box fits after the spacer, but the third does not and must stay with
+    // it: both move to the next page.
+    let html = format!(
+        "{PAGE}<p style='margin:0; height: 150px'></p><div style='height: 30px'></div>\
+         <div style='break-before: avoid; break-inside: avoid; height: 40px'></div>"
+    );
+    let (s, tree, layout) = run(&html);
+    let divs = find(&layout, &s, &tree, "div");
+    let pages: Vec<usize> = divs.iter().map(|(p, _)| *p).collect();
+    assert_eq!(pages, [1, 1], "{}", layout.dump(&s, &tree));
+}
+
+#[test]
+fn trailing_margins_are_truncated_at_the_break() {
+    let html = format!(
+        "{PAGE}<section style='border: 1px solid'><p style='margin: 0 0 100px; height: 150px'></p>\
+         <p style='margin:0; height: 20px'></p></section>"
+    );
+    let (s, tree, layout) = run(&html);
+    let ps = find(&layout, &s, &tree, "p");
+    assert_eq!(ps[1].0, 1, "{}", layout.dump(&s, &tree));
+    let sections = find(&layout, &s, &tree, "section");
+    // The first fragment ends at the page end, not past it.
+    assert!(
+        sections[0].1.rect.height <= 200.0,
+        "{}",
+        layout.dump(&s, &tree)
+    );
+}
+
+#[test]
+fn floats_are_fragmented_across_pages() {
+    let html = format!(
+        "{PAGE}<div style='float: left; width: 40px'>{}</div><p>after</p>",
+        (0..30)
+            .map(|i| format!("w{i}"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    );
+    let (s, tree, layout) = run(&html);
+    let divs = find(&layout, &s, &tree, "div");
+    let pages: Vec<usize> = divs.iter().map(|(p, _)| *p).collect();
+    assert_eq!(pages, [0, 1, 2], "{}", layout.dump(&s, &tree));
+    assert!(divs[0].1.continues_after && divs[1].1.continues_before);
+    // The rest starts at the top of the next page; the paragraph stays on the first.
+    assert_eq!(divs[1].1.rect.y, 50.0);
+    assert_eq!(find(&layout, &s, &tree, "p")[0].0, 0);
+}
