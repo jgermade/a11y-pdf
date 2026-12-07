@@ -876,7 +876,6 @@ impl Flow<'_> {
         if self.fragmentable
             && let Some(open) = self.stack.last_mut()
             && let Some(start) = open.start
-            && open.top_edge > 0.0
             && open.children.is_empty()
             && !open.continues_before
             && open.clone.is_none()
@@ -2329,8 +2328,16 @@ impl Engine<'_> {
         // A box that avoids breaks inside but is taller than a fragmentainer breaks all
         // the same: balancing counts that against shorter columns.
         // So does a box kept with the next one when both are taller than one.
+        // (In a column of a nested multicol cut short by the outer fragmentainer, the
+        // content can move on to the next, taller, row.)
+        let fragmentainer = flow.geometry.content_height().max(
+            flow.columns
+                .as_ref()
+                .filter(|c| c.inset && flow.pages.len() < c.count)
+                .map_or(0.0, |c| c.rest),
+        );
         if flow.fragmentable && flow.columns.is_some() && slice.is_none() {
-            let page = flow.geometry.content_height() + 0.01;
+            let page = fragmentainer + 0.01;
             let avoid_inside = !matches!(s.break_inside, BreakInside::Auto);
             let after = next.filter(|&n| self.avoids_break_between(id, n));
             if avoid_inside || after.is_some() {
@@ -2352,7 +2359,17 @@ impl Engine<'_> {
                 }
             }
         }
-        if flow.fragmentable && flow.placed && slice.is_none() {
+        // (Also at the top of a short column: the content can move on to a taller one.)
+        let short_column = |flow: &Flow| {
+            flow.columns
+                .as_ref()
+                .is_some_and(|c| c.inset && flow.pages.len() < c.count)
+                && flow.geometry.content_height() < fragmentainer - 0.01
+                // (Not from the first column: whether the container moves on is
+                // decided at its start.)
+                && !flow.pages.is_empty()
+        };
+        if flow.fragmentable && (flow.placed || short_column(flow)) && slice.is_none() {
             let avoid_inside = !matches!(s.break_inside, BreakInside::Auto);
             let avoid_after = next.is_some_and(|n| self.avoids_break_between(id, n));
             if avoid_inside || avoid_after {
@@ -2360,7 +2377,7 @@ impl Engine<'_> {
                 if avoid_after && let Some(n) = next {
                     needed += self.next_start(n, cb_width);
                 }
-                let page = flow.geometry.content_height();
+                let page = fragmentainer;
                 // (There is no break between a last child and its parent's end edge.)
                 let trailing = if avoid_inside {
                     self.trailing_edges(id, cb_width)
@@ -2374,6 +2391,15 @@ impl Engine<'_> {
                 };
                 if needed + flow.margin.collapsed() > flow.remaining() && needed <= page {
                     flow.page_break(self.page_rules);
+                    // (Past the short columns, to one it fits.)
+                    let mut guard = 0;
+                    while short_column(flow)
+                        && needed + flow.margin.collapsed() > flow.remaining()
+                        && guard < 1000
+                    {
+                        guard += 1;
+                        flow.page_break(self.page_rules);
+                    }
                 }
             }
         }

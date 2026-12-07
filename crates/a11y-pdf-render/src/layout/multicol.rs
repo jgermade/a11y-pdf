@@ -10,7 +10,7 @@ use super::{BoxId, Engine, Flow, Fragment, FragmentKind, Page, PageGeometry, Rec
 use crate::boxes::BoxKind;
 use crate::style::ComputedStyle;
 use crate::style::properties::{
-    BorderStyle, BoxSizing, ColumnFill, ColumnSpan, ColumnWrap, Display,
+    BorderStyle, BoxSizing, BreakBetween, ColumnFill, ColumnSpan, ColumnWrap, Display,
 };
 use crate::style::values::Rgba;
 
@@ -523,6 +523,7 @@ impl Engine<'_> {
             violations,
             mut regions,
         } = self.column_pages(id, content, columns);
+
         // Not even the content of the first column fits in the room left here (it
         // cannot break): the columns start in the next fragmentainer.
         if flow.fragmentable
@@ -530,11 +531,34 @@ impl Engine<'_> {
             && column_height.is_none()
             && first < page - 0.01
             && flow.y > flow.geometry.area_top() + 0.01
-            && pages
+            && (pages
                 .first()
                 .is_some_and(|p| content_bottom(std::slice::from_ref(p)) > first + 0.01)
+                // Nothing at all in the first row: its content was all pushed on.
+                || pages.len() > count
+                    && pages[..count].iter().all(|p| content_bottom(std::slice::from_ref(p)) <= 0.01)
+                // Breaking inside here goes against `orphans`, `widows` or
+                // `break-inside: avoid` more than in a whole fragmentainer: the break
+                // before the container is the better one.
+                || violations > 0
+                    && !matches!(
+                        self.tree.get(id).style.break_before,
+                        BreakBetween::Avoid | BreakBetween::AvoidColumn | BreakBetween::AvoidPage
+                    )
+                    && self
+                        .column_pages(
+                            id,
+                            content,
+                            Columns {
+                                first: page,
+                                inset: false,
+                                ..columns
+                            },
+                        )
+                        .violations
+                        < violations)
         {
-            flow.y = flow.limit;
+            // (The container, with nothing placed yet, starts there too.)
             flow.page_break(self.page_rules);
             return self.column_set(flow, set, content, balance, start);
         }
@@ -587,6 +611,9 @@ impl Engine<'_> {
                 if k == 0 {
                     Columns {
                         first: h,
+                        // (Balanced columns shorter than the room left are not cut
+                        // short by the outer fragmentainer.)
+                        inset: columns.inset && h >= columns.first - 0.01,
                         ..columns
                     }
                 } else {
