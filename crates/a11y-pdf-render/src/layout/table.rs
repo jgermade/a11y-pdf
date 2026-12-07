@@ -976,7 +976,6 @@ impl Engine<'_> {
                 foot: 0.0,
                 grow: true,
                 keep_after: 0.0,
-                forced_inside: false,
             },
         );
         // A definite height with no rows to grow: the empty grid takes it, across

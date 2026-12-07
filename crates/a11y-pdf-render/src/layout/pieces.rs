@@ -36,9 +36,6 @@ pub(super) struct Container {
     /// Room kept below the last piece on its page: the start of the next box, when
     /// the break after the container is avoided.
     pub keep_after: f32,
-    /// Whether forced breaks between boxes inside the pieces' items move the content
-    /// after them down (flex items; table rows and grid items handle them themselves).
-    pub forced_inside: bool,
 }
 
 /// The border box of a fragment list: its height from 0.
@@ -484,7 +481,6 @@ impl Engine<'_> {
             foot,
             grow,
             keep_after,
-            forced_inside,
         } = container;
         let header_h: f32 = header.iter().map(|p| p.height).sum();
         let footer_h: f32 = footer.iter().map(|p| p.height).sum();
@@ -508,7 +504,8 @@ impl Engine<'_> {
         for (index, piece) in all.iter().cloned().enumerate() {
             let mut piece = piece;
             let mut gap = piece.gap_before;
-            if forced_inside && flow.columns.is_some() && flow.limit.is_finite() {
+            // (In columns only: named page changes inside items are handled apart.)
+            if flow.columns.is_some() && flow.limit.is_finite() {
                 self.push_forced_breaks(flow, &mut piece, flow.y + gap);
             }
             // Pieces kept together by avoided breaks between them go to the next page

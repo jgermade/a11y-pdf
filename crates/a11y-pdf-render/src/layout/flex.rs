@@ -1175,7 +1175,6 @@ impl Engine<'_> {
                 foot,
                 grow,
                 keep_after,
-                forced_inside: b_kind == BoxKind::Flex,
             },
         );
 
