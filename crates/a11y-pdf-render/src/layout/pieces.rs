@@ -553,8 +553,7 @@ impl Engine<'_> {
             } else {
                 lead = 0.0;
             }
-            // (In columns only: named page changes inside items are handled apart.)
-            if flow.columns.is_some() && flow.limit.is_finite() {
+            if flow.limit.is_finite() {
                 self.push_forced_breaks(flow, &mut piece, flow.y + gap);
             }
             // Pieces kept together by avoided breaks between them go to the next page
@@ -983,8 +982,12 @@ impl Engine<'_> {
             }
             let prev = f.children[boxes[k - 1]].id;
             let cur = f.children[i].id;
+            // (On pages, a change of page name between them is one too.)
             let forced = flow.forces(self.tree.get(prev).style.break_after)
-                || flow.forces(self.tree.get(cur).style.break_before);
+                || flow.forces(self.tree.get(cur).style.break_before)
+                || (flow.columns.is_none()
+                    && super::used_page_name(self.tree, prev)
+                        != super::used_page_name(self.tree, cur));
             if !forced {
                 continue;
             }
