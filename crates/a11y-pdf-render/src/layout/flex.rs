@@ -1985,14 +1985,16 @@ impl Engine<'_> {
             for &c in &items {
                 let cs = self.tree.get(c).style.clone();
                 let (first, span) = lane_span(&cs.grid_row_start, &cs.grid_row_end, n);
-                // `stretch` in the stacking axis fills the container.
+                // `stretch` in the stacking axis: placed at its shrink-to-fit width, the
+                // item then grows to the next item after it in its lanes (or the end of
+                // the container).
                 let justify = match cs.justify_self {
                     ItemAlign::Normal => s.justify_items,
                     j => j,
                 };
                 let stretch =
                     justify == ItemAlign::Stretch && matches!(cs.width, LengthPercentageAuto::Auto);
-                let h = self.horizontal(c, content_w, !stretch);
+                let h = self.horizontal(c, content_w, true);
                 let f = self.layout_cell(c, h.border_box());
                 let margins = lpa(&cs.margin_top, content_w).unwrap_or(0.0)
                     + lpa(&cs.margin_bottom, content_w).unwrap_or(0.0);
@@ -2001,7 +2003,7 @@ impl Engine<'_> {
                 {
                     natural[l] = natural[l].max(f.rect.height + margins);
                 }
-                laid.push((c, first, span, h, f));
+                laid.push((c, first, span, h, f, stretch));
             }
             // Automatically placed items size the lanes they could go in alike.
             let auto_max = laid
@@ -2025,7 +2027,10 @@ impl Engine<'_> {
             let mut running = vec![0.0f32; n];
             // What each lane holds (with the gap after), for dense packing.
             let mut occupied: Vec<Vec<(f32, f32)>> = vec![Vec::new(); n];
-            for (c, first, span, h, mut f) in laid {
+            // Every item: its index in `out`, lanes, left and right ends (with
+            // margins) and whether it stretches.
+            let mut placed: Vec<(usize, usize, usize, f32, f32, bool)> = Vec::new();
+            for (c, first, span, h, mut f, stretch) in laid {
                 let cs = self.tree.get(c).style.clone();
                 let own = h.margin_left + f.rect.width + h.margin_right;
                 let left_of = |l: usize| {
@@ -2057,6 +2062,7 @@ impl Engine<'_> {
                     content_y + starts[first] + margin_top - f.rect.y,
                 );
                 let right = left + own;
+                placed.push((out.len(), first, span, left, right, stretch));
                 for l in first..first + span {
                     occupied[l].push((left, right + column_gap));
                     if !dense || right + column_gap >= running[l] - 0.01 {
@@ -2064,6 +2070,23 @@ impl Engine<'_> {
                     }
                 }
                 out.push(f);
+            }
+            for &(i, first, span, _, right, stretch) in &placed {
+                if !stretch {
+                    continue;
+                }
+                let next = placed
+                    .iter()
+                    .filter(|p| p.0 != i && p.1 < first + span && first < p.1 + p.2)
+                    .map(|p| p.3)
+                    .filter(|&l| l >= right - 0.01)
+                    .fold(f32::INFINITY, f32::min);
+                let end = if next.is_finite() {
+                    next - column_gap
+                } else {
+                    content_w
+                };
+                out[i].rect.width += (end - right).max(0.0);
             }
             extent = starts.last().copied().unwrap_or(0.0) + lanes.last().copied().unwrap_or(0.0);
         }
