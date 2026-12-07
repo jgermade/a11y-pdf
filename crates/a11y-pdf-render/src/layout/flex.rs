@@ -1834,6 +1834,9 @@ impl Engine<'_> {
             let mut running = vec![0.0f32; n];
             // What each lane holds: the items' extents, with the gap after them.
             let mut occupied: Vec<Vec<(f32, f32)>> = vec![Vec::new(); n];
+            // Every item: its index in `out`, lanes, top, bottom (with margins) and
+            // whether it stretches in the stacking axis.
+            let mut placed: Vec<(usize, usize, usize, f32, f32, bool)> = Vec::new();
             // The fragmentainer break after `y` (from the content box's top).
             let break_after = |y: f32| -> Option<f32> {
                 let (first, step) = breaks?;
@@ -1945,7 +1948,32 @@ impl Engine<'_> {
                     }
                 }
                 extent = extent.max(bottom);
+                let align = match cs.align_self {
+                    ItemAlign::Normal => s.align_items,
+                    a => a,
+                };
+                let stretch =
+                    align == ItemAlign::Stretch && matches!(cs.height, LengthPercentageAuto::Auto);
+                placed.push((out.len(), first, span, top, bottom, stretch));
                 out.push(f);
+            }
+            // `stretch` in the stacking axis: an item of auto height grows to the next
+            // item below it in its lanes (the alignment space it has).
+            for &(i, first, span, _, bottom, stretch) in &placed {
+                if !stretch {
+                    continue;
+                }
+                let below = placed
+                    .iter()
+                    .filter(|p| p.0 != i && p.1 < first + span && first < p.1 + p.2)
+                    .map(|p| p.3)
+                    .filter(|&t| t >= bottom - 0.01)
+                    .fold(f32::INFINITY, f32::min);
+                if below.is_finite() {
+                    let grow = (below - row_gap - bottom).max(0.0);
+                    out[i].rect.height += grow;
+                    extent = extent.max(bottom + grow);
+                }
             }
         } else {
             // Row lanes: lay the items out first, at their shrink-to-fit widths, to
