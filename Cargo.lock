@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "a11y-pdf-check"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "a11y-pdf-model",
  "a11y-pdf-testkit",
@@ -15,7 +15,7 @@ dependencies = [
 
 [[package]]
 name = "a11y-pdf-cli"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "a11y-pdf-check",
  "a11y-pdf-model",
@@ -26,11 +26,11 @@ dependencies = [
 
 [[package]]
 name = "a11y-pdf-fonts"
-version = "0.1.2"
+version = "0.2.0"
 
 [[package]]
 name = "a11y-pdf-model"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "a11y-pdf-testkit",
  "hayro-interpret",
@@ -41,7 +41,7 @@ dependencies = [
 
 [[package]]
 name = "a11y-pdf-render"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "a11y-pdf-check",
  "a11y-pdf-fonts",
@@ -60,7 +60,7 @@ dependencies = [
 
 [[package]]
 name = "a11y-pdf-testkit"
-version = "0.1.2"
+version = "0.2.0"
 
 [[package]]
 name = "ab_glyph_rasterizer"
@@ -1077,7 +1077,7 @@ checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 
 [[package]]
 name = "pac-runner"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "a11y-pdf-check",
  "a11y-pdf-model",
@@ -2109,7 +2109,7 @@ dependencies = [
 
 [[package]]
 name = "wpt-runner"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "a11y-pdf-render",
  "clap",
