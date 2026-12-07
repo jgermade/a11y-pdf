@@ -1497,6 +1497,11 @@ impl Engine<'_> {
 
         let open = flow.pop_open();
         let start = open.start.unwrap_or(flow.y);
+        // (The rest of the container takes room on this page: content after it is not
+        // at the top.)
+        if flow.y > start + 0.01 {
+            flow.placed = true;
+        }
         flow.push_fragment(Fragment {
             id,
             rect: Rect {
