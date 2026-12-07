@@ -2681,15 +2681,51 @@ impl Engine<'_> {
         out
     }
 
+    /// Whether the float `c` among the inline content of `id` comes right after a
+    /// forced line break, with nothing but white space and other out-of-flow boxes
+    /// after it.
+    fn ends_after_line_break(&self, id: BoxId, c: BoxId) -> bool {
+        let mut leaves = Vec::new();
+        let mut stack: Vec<BoxId> = self.tree.get(id).children.iter().rev().copied().collect();
+        while let Some(b) = stack.pop() {
+            let bx = self.tree.get(b);
+            if matches!(bx.kind, BoxKind::Inline) && !bx.is_out_of_flow() {
+                stack.extend(bx.children.iter().rev().copied());
+            } else {
+                leaves.push(b);
+            }
+        }
+        let blank = |b: BoxId| {
+            let bx = self.tree.get(b);
+            bx.is_out_of_flow() || matches!(&bx.kind, BoxKind::Text(t) if t.trim().is_empty())
+        };
+        let Some(at) = leaves.iter().position(|&b| b == c) else {
+            return false;
+        };
+        leaves[at + 1..].iter().all(|&b| blank(b))
+            && leaves[..at]
+                .iter()
+                .rev()
+                .find(|&&b| !blank(b))
+                .is_some_and(|&b| matches!(self.tree.get(b).kind, BoxKind::LineBreak))
+    }
+
     /// Lays out the inline content of a block container as line boxes.
     fn layout_lines(&mut self, flow: &mut Flow, id: BoxId, x: f32, width: f32) {
         flow.apply_pending_break(self.page_rules);
         // Floats among the inline content are placed before the lines (at the top of
         // the paragraph rather than of the line they occur in).
         let out_of_flow = self.inline_out_of_flow(id);
+        // (Except one that ends the content right after a forced line break: it goes
+        // below that line, after the lines.)
+        let mut late = Vec::new();
         for &c in &out_of_flow {
             if !matches!(self.tree.get(c).style.float, Float::None | Float::Footnote) {
-                self.layout_float(flow, c, x, width);
+                if self.ends_after_line_break(id, c) {
+                    late.push(c);
+                } else {
+                    self.layout_float(flow, c, x, width);
+                }
             }
         }
         let mut atomics = self.measure_atomics(id, width);
@@ -3041,6 +3077,9 @@ impl Engine<'_> {
         }
         for c in in_place {
             self.layout_out_of_flow(flow, c, x, width);
+        }
+        for c in late {
+            self.layout_float(flow, c, x, width);
         }
         if n == 0
             && let Some(mut m) = marker
