@@ -1016,8 +1016,12 @@ impl Engine<'_> {
                 if delta > 0.0 {
                     items[i].translate(0.0, delta);
                     shift += delta;
-                } else if k > 0 && at_boundary(r.y) && r.y > first - 0.01 {
-                    // A break avoided between two items: the one before moves with it.
+                }
+                // Where the item starts now, at a fragmentainer start.
+                let now = items[i].rect.y;
+                if k > 0 && !forced && at_boundary(now) && now > first - 0.01 {
+                    // A break avoided between two items: the one before moves with it,
+                    // keeping the space between them.
                     let p = line[k - 1];
                     let pr = items[p].rect;
                     let avoid_column = flow.columns.is_some()
@@ -1031,10 +1035,11 @@ impl Engine<'_> {
                         // (One with content breaks inside it instead: not done.)
                         && (items[p].children.is_empty() || splitter.whole(&items[p]))
                     {
-                        let d = r.y - pr.y;
-                        items[p].translate(0.0, d);
-                        items[i].translate(0.0, d);
-                        shift += d;
+                        items[p].translate(0.0, now - pr.y);
+                        // (Its distance from the one before, as laid out.)
+                        let keep = r.y - pr.y;
+                        items[i].translate(0.0, keep);
+                        shift += keep;
                     }
                 }
             }
