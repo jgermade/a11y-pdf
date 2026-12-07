@@ -3,8 +3,8 @@
 //! and footers.
 
 use super::{Engine, Flow, Fragment, FragmentKind, Rect, border_widths};
-use crate::boxes::{BoxKind, BoxTree};
-use crate::style::properties::{BreakBetween, BreakInside};
+use crate::boxes::{BoxId, BoxKind, BoxTree};
+use crate::style::properties::{BreakBetween, BreakInside, ItemAlign};
 use crate::style::values::LengthPercentageAuto;
 
 /// Content laid out together, positioned from its top: rows joined by row-spanning
@@ -36,6 +36,18 @@ pub(super) struct Container {
     /// Room kept below the last piece on its page: the start of the next box, when
     /// the break after the container is avoided.
     pub keep_after: f32,
+    /// Whether the pieces of one line are side by side items (a row flex container):
+    /// pushing one to the next fragmentainer does not move the others.
+    pub side_by_side: bool,
+}
+
+/// How an item sits in the cross size of its flex line (or grid row) when the line
+/// grows.
+enum LineAlign {
+    Stretch,
+    Start,
+    End,
+    Center,
 }
 
 /// Whether a box below `fragments` (not the outermost ones) ends in them, with some
@@ -492,6 +504,7 @@ impl Engine<'_> {
             foot,
             grow,
             keep_after,
+            side_by_side,
         } = container;
         let header_h: f32 = header.iter().map(|p| p.height).sum();
         let footer_h: f32 = footer.iter().map(|p| p.height).sum();
@@ -512,9 +525,21 @@ impl Engine<'_> {
         // Whether the pieces broke across pages.
         let mut broke = false;
         let all = body;
+        // How far below where the next piece of the same flex line would start, as laid
+        // out, the flow is: pieces of a line keep their offsets in it when another one
+        // was pushed to the next fragmentainer (as Blink does).
+        let mut lead = 0.0f32;
         for (index, piece) in all.iter().cloned().enumerate() {
             let mut piece = piece;
             let mut gap = piece.gap_before;
+            let mut pushed = false;
+            if piece.keep_gap && side_by_side {
+                // (Not above the fragmentainer's start.)
+                let start = flow.limit - flow.geometry.content_height();
+                gap = (gap - lead).max(start - flow.y).min(gap);
+            } else {
+                lead = 0.0;
+            }
             // (In columns only: named page changes inside items are handled apart.)
             if flow.columns.is_some() && flow.limit.is_finite() {
                 self.push_forced_breaks(flow, &mut piece, flow.y + gap);
@@ -592,6 +617,7 @@ impl Engine<'_> {
                 let foot = if index + 1 == all.len() { foot } else { 0.0 };
                 let fits = flow.y + gap + piece.height + footer_h + foot <= flow.limit + 0.01;
                 if !flow.fragmentable || fits {
+                    let before = flow.y;
                     flow.y += gap;
                     if flow.fragmentable
                         && flow.limit.is_finite()
@@ -610,9 +636,17 @@ impl Engine<'_> {
                     } else {
                         place(flow, &piece, false);
                     }
+                    // A piece placed above the flow (a negative gap) leaves it where
+                    // it was.
+                    let end = flow.y;
+                    flow.y = flow.y.max(before);
+                    if !pushed {
+                        lead = flow.y - end;
+                    }
                     body_on_page = true;
                     break;
                 }
+                gap = gap.max(0.0);
                 let page = flow.geometry.content_height();
                 let fresh =
                     !body_on_page && flow.y <= flow.geometry.area_top() + head + header_h + 0.01;
@@ -689,6 +723,8 @@ impl Engine<'_> {
                         body_on_page = true;
                         break;
                     }
+                    lead += (flow.limit - footer_h - flow.y).max(0.0);
+                    pushed = true;
                     next_page(self, flow);
                     body_on_page = false;
                     continue;
@@ -728,10 +764,17 @@ impl Engine<'_> {
                         f.rect.height = (e - f.rect.y).max(0.0);
                     }
                 } else if grown > end + 0.01 {
-                    // (As they ended before their own content was pushed down.)
+                    // (As they ended before their own content was pushed down.) Items
+                    // aligned to the end of their line move down with it instead, and
+                    // centered ones half as far.
                     for (f, e) in rest.iter_mut().zip(ends) {
                         if (f.rect.y + f.rect.height - end).abs() < 0.01 || (e - end).abs() < 0.01 {
-                            f.rect.height = grown - f.rect.y;
+                            match self.line_align(f.id) {
+                                LineAlign::Stretch => f.rect.height = grown - f.rect.y,
+                                LineAlign::End => f.translate(0.0, grown - end),
+                                LineAlign::Center => f.translate(0.0, (grown - end) / 2.0),
+                                LineAlign::Start => {}
+                            }
                         }
                     }
                 }
@@ -854,6 +897,30 @@ impl Engine<'_> {
             delta
         } else {
             0.0
+        }
+    }
+
+    /// How item `id` follows its flex line growing: stretched items (of auto height)
+    /// grow, others keep their place from the start, the end or the center.
+    fn line_align(&self, id: BoxId) -> LineAlign {
+        let b = self.tree.get(id);
+        let s = &b.style;
+        let parent = b.parent.map(|p| self.tree.get(p));
+        // (Grid items keep growing with their row: Blink does so for end-aligned
+        // ones of auto height.)
+        if !parent.is_some_and(|p| p.kind == BoxKind::Flex) {
+            return LineAlign::Stretch;
+        }
+        let align = match s.align_self {
+            ItemAlign::Normal => parent.map_or(ItemAlign::Normal, |p| p.style.align_items),
+            a => a,
+        };
+        let auto = matches!(s.height, LengthPercentageAuto::Auto);
+        match align {
+            ItemAlign::End => LineAlign::End,
+            ItemAlign::Center => LineAlign::Center,
+            ItemAlign::Normal | ItemAlign::Stretch if auto => LineAlign::Stretch,
+            _ => LineAlign::Start,
         }
     }
 }

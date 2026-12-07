@@ -856,6 +856,7 @@ impl Flow {
             self.y
         };
         let mut y = y;
+        let old_y = self.y;
         let mut closed: Option<Fragment> = None;
         for open in self.stack.iter_mut().rev() {
             // A box with nothing placed yet starts on the next page.
@@ -940,6 +941,15 @@ impl Flow {
         self.floats.clear();
         self.take_deferred();
         for open in &mut self.stack {
+            if open.start.is_none() {
+                // What a box with nothing placed yet holds (placeholders of absolutely
+                // positioned boxes) moves with it to the new page.
+                for c in &mut open.children {
+                    if matches!(c.kind, FragmentKind::Placeholder) {
+                        c.translate(0.0, self.y - old_y);
+                    }
+                }
+            }
             if open.start.is_some() {
                 open.start = Some(self.y);
                 open.continues_before = true;
@@ -2464,7 +2474,13 @@ impl Engine<'_> {
             } else {
                 start + top_edge
             };
-            let content_so_far = consumed + (flow.y - content_top);
+            // (What earlier fragments consumed counts from the box's top, with its top
+            // border and padding.)
+            let content_so_far = if continued {
+                (consumed - top_edge).max(0.0)
+            } else {
+                consumed
+            } + (flow.y - content_top);
             if slice.is_some() && !last {
                 self.slice_used.insert(id, content_so_far);
             }
