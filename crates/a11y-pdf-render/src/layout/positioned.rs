@@ -78,67 +78,103 @@ fn find_fragment(layout: &PagedLayout, id: BoxId) -> Option<(usize, Rect)> {
             .map(|r| (i, r))
     })
 }
-
 /// The containing block formed by an inline box (CSS 2.1 section 10.1, for
 /// left-to-right text): from the start of the padding box of its first fragment to the
-/// end of that of its last one, as tall as its fragments in each fragmentainer
-/// together. Horizontal positions of the last fragment are taken in its own
-/// fragmentainer, from the block it is in.
+/// end of that of its last one. A box split around blocks inside it counts all its
+/// parts, and a part on no line (a phantom line) is where its anonymous block is.
+/// Horizontal positions are taken from the block each fragment is in, so that the last
+/// one may be in another column; the height is the distance between them through the
+/// fragments of the block they are both in.
 fn inline_containing_block(
     layout: &PagedLayout,
     tree: &crate::boxes::BoxTree,
     id: BoxId,
 ) -> Option<(usize, Rect)> {
-    // (page, block x, fragment rect, group): each fragment with the block fragment it
-    // is in.
-    let mut found: Vec<(usize, f32, Rect, usize)> = Vec::new();
+    let b = tree.get(id);
+    // The parts of the box, in order: those of the same element in the tree.
+    let parts: Vec<BoxId> = if b.split.continues_before || b.split.continues_after {
+        let mut parts = Vec::new();
+        let mut stack: Vec<BoxId> = tree.root.into_iter().collect();
+        while let Some(c) = stack.pop() {
+            let x = tree.get(c);
+            if x.kind == BoxKind::Inline && x.node == b.node && x.pseudo == b.pseudo {
+                parts.push(c);
+            }
+            stack.extend(x.children.iter().rev().copied());
+        }
+        parts
+    } else {
+        vec![id]
+    };
+    // The block each part is in.
+    let block_of = |mut c: BoxId| {
+        while let Some(p) = tree.get(c).parent {
+            if tree.get(p).kind != BoxKind::Inline {
+                return p;
+            }
+            c = p;
+        }
+        c
+    };
+    // Every fragment of the parts: (page, rect, block fragment's x), in order.
     fn walk(
         f: &Fragment,
-        id: BoxId,
+        parts: &[BoxId],
+        blocks: &[BoxId],
         page: usize,
-        block: (f32, usize),
-        next: &mut usize,
-        found: &mut Vec<(usize, f32, Rect, usize)>,
+        out: &mut Vec<(usize, Rect, f32)>,
     ) {
         if let FragmentKind::Line { line, .. } = &f.kind {
-            for b in line.inline_boxes.iter().filter(|b| b.id == id) {
-                found.push((
+            for b in line.inline_boxes.iter().filter(|b| parts.contains(&b.id)) {
+                out.push((
                     page,
-                    block.0,
                     Rect {
                         x: f.rect.x + b.x,
                         y: f.rect.y + b.y,
                         width: b.width,
                         height: b.height,
                     },
-                    block.1,
+                    f.rect.x,
                 ));
             }
             return;
         }
-        let block = if matches!(f.kind, FragmentKind::Box)
-            && f.children
+        if matches!(f.kind, FragmentKind::Box)
+            && blocks.contains(&f.id)
+            && !f
+                .children
                 .iter()
                 .any(|c| matches!(c.kind, FragmentKind::Line { .. }))
         {
-            *next += 1;
-            (f.rect.x, *next)
-        } else {
-            block
-        };
+            // A phantom line: the part is where the block is.
+            out.push((
+                page,
+                Rect {
+                    height: 0.0,
+                    width: 0.0,
+                    ..f.rect
+                },
+                f.rect.x,
+            ));
+        }
         for c in &f.children {
-            walk(c, id, page, block, next, found);
+            walk(c, parts, blocks, page, out);
         }
     }
-    let mut next = 0;
+    let blocks: Vec<BoxId> = parts
+        .iter()
+        .map(|&p| block_of(p))
+        .filter(|&k| tree.get(k).anonymous)
+        .collect();
+    let mut found = Vec::new();
     for (i, page) in layout.pages.iter().enumerate() {
         for f in &page.fragments {
-            walk(f, id, i, (0.0, 0), &mut next, &mut found);
+            walk(f, &parts, &blocks, i, &mut found);
         }
     }
-    let &(page, first_block, first, _) = found.first()?;
-    let &(_, last_block, last, _) = found.last()?;
-    let s = &tree.get(id).style;
+    let &(page, first, first_block) = found.first()?;
+    let &(last_page, last, last_block) = found.last()?;
+    let s = &b.style;
     let border = border_widths(s);
     let start = first.x + border.left - first_block;
     let end = last.x + last.width - border.right - last_block;
@@ -147,20 +183,51 @@ fn inline_containing_block(
     } else {
         (end, start)
     };
-    // The height: in each fragmentainer, from the top of its first fragment there to
-    // the bottom of its last one.
-    let mut height = 0.0;
-    let mut i = 0;
-    while i < found.len() {
-        let group = found[i].3;
-        let (mut top, mut bottom) = (f32::INFINITY, f32::NEG_INFINITY);
-        while i < found.len() && found[i].3 == group {
-            top = top.min(found[i].2.y);
-            bottom = bottom.max(found[i].2.y + found[i].2.height);
-            i += 1;
-        }
-        height += bottom - top;
+    // The distance from the first fragment's top to the last one's bottom, through
+    // the fragments of the block around all the parts.
+    let mut container = block_of(parts[0]);
+    if tree.get(container).anonymous
+        && let Some(p) = tree.get(container).parent
+    {
+        container = p;
     }
+    let mut frames: Vec<(usize, Rect)> = Vec::new();
+    fn frames_of(f: &Fragment, id: BoxId, page: usize, out: &mut Vec<(usize, Rect)>) {
+        if f.id == id && matches!(f.kind, FragmentKind::Box) {
+            out.push((page, f.rect));
+            return;
+        }
+        for c in &f.children {
+            frames_of(c, id, page, out);
+        }
+    }
+    for (i, p) in layout.pages.iter().enumerate() {
+        for f in &p.fragments {
+            frames_of(f, container, i, &mut frames);
+        }
+    }
+    let offset = |page: usize, x: f32, y: f32| -> Option<f32> {
+        let mut before = 0.0;
+        for &(p, r) in &frames {
+            if p == page
+                && x >= r.x - 0.01
+                && x <= r.x + r.width + 0.01
+                && y >= r.y - 0.01
+                && y <= r.y + r.height + 0.01
+            {
+                return Some(before + y - r.y);
+            }
+            before += r.height;
+        }
+        None
+    };
+    let height = match (
+        offset(page, first.x, first.y),
+        offset(last_page, last.x, last.y + last.height),
+    ) {
+        (Some(a), Some(b)) => b - a,
+        _ => last.y + last.height - first.y,
+    };
     Some((
         page,
         Rect {
