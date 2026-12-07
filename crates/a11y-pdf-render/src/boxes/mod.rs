@@ -249,6 +249,9 @@ pub struct BoxTree {
     margin_boxes: HashMap<BoxId, &'static str>,
     /// Copies of running elements shown in page-margin boxes: the box each copies.
     originals: HashMap<BoxId, BoxId>,
+    /// In-flow blocks inside inline boxes, which split around them: the inline boxes
+    /// (as generated, innermost first).
+    inline_wrappers: HashMap<BoxId, Vec<BoxId>>,
     /// `string-set` assignments, in document order.
     pub strings: Vec<StringAssignment>,
     /// The counters at each element with an `id`, for `target-counter()`.
@@ -340,6 +343,12 @@ impl BoxTree {
     /// Whether a box (a running element) was copied into a page-margin box.
     pub fn is_copied(&self, id: BoxId) -> bool {
         self.originals.values().any(|&o| o == id)
+    }
+
+    /// The inline boxes a block was inside before they were split around it, innermost
+    /// first.
+    pub fn inline_wrappers(&self, id: BoxId) -> &[BoxId] {
+        self.inline_wrappers.get(&id).map_or(&[], Vec::as_slice)
     }
 
     /// The box a running element copy copies; the box itself otherwise.
@@ -1263,6 +1272,7 @@ impl Builder<'_> {
         for c in children {
             if self.get(c).is_in_flow_block_level() {
                 flush(self, &mut run, &mut out, &mut parts);
+                self.tree.inline_wrappers.entry(c).or_default().push(id);
                 out.push(c);
             } else {
                 run.push(c);

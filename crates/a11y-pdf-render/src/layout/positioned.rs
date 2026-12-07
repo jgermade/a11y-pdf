@@ -89,6 +89,7 @@ fn inline_containing_block(
     layout: &PagedLayout,
     tree: &crate::boxes::BoxTree,
     id: BoxId,
+    offset_of: &dyn Fn(BoxId, BoxId) -> (f32, f32),
 ) -> Option<(usize, Rect)> {
     let b = tree.get(id);
     // The parts of the box, in order: those of the same element in the tree.
@@ -120,7 +121,7 @@ fn inline_containing_block(
     fn walk(
         f: &Fragment,
         parts: &[BoxId],
-        blocks: &[BoxId],
+        blocks: &[(BoxId, (f32, f32))],
         page: usize,
         out: &mut Vec<(usize, Rect, f32)>,
     ) {
@@ -140,19 +141,21 @@ fn inline_containing_block(
             return;
         }
         if matches!(f.kind, FragmentKind::Box)
-            && blocks.contains(&f.id)
+            && let Some(&(_, (dx, dy))) = blocks.iter().find(|b| b.0 == f.id)
             && !f
                 .children
                 .iter()
                 .any(|c| matches!(c.kind, FragmentKind::Line { .. }))
         {
-            // A phantom line: the part is where the block is.
+            // A phantom line: the part is where the block is, moved by the relative
+            // offsets of the inline boxes.
             out.push((
                 page,
                 Rect {
+                    x: f.rect.x + dx,
+                    y: f.rect.y + dy,
                     height: 0.0,
                     width: 0.0,
-                    ..f.rect
                 },
                 f.rect.x,
             ));
@@ -161,10 +164,11 @@ fn inline_containing_block(
             walk(c, parts, blocks, page, out);
         }
     }
-    let blocks: Vec<BoxId> = parts
+    let blocks: Vec<(BoxId, (f32, f32))> = parts
         .iter()
-        .map(|&p| block_of(p))
-        .filter(|&k| tree.get(k).anonymous)
+        .map(|&p| (block_of(p), p))
+        .filter(|&(k, _)| tree.get(k).anonymous)
+        .map(|(k, p)| (k, offset_of(p, k)))
         .collect();
     let mut found = Vec::new();
     for (i, page) in layout.pages.iter().enumerate() {
@@ -368,6 +372,22 @@ impl Engine<'_> {
     /// `cb_height` are the size of the containing block of `f`.
     fn offset_relative(&self, f: &mut Fragment, cb_width: f32, cb_height: f32) {
         if matches!(f.kind, FragmentKind::Box) {
+            // A block inside relatively positioned inline boxes moves with them.
+            let (mut dx, mut dy) = (0.0, 0.0);
+            for &w in self.tree.inline_wrappers(f.id) {
+                let s = &self.tree.get(w).style;
+                if matches!(s.position, Position::Relative | Position::Sticky) {
+                    dx += lpa(&s.left, cb_width)
+                        .or_else(|| lpa(&s.right, cb_width).map(|r| -r))
+                        .unwrap_or(0.0);
+                    dy += lpa(&s.top, cb_height)
+                        .or_else(|| lpa(&s.bottom, cb_height).map(|b| -b))
+                        .unwrap_or(0.0);
+                }
+            }
+            if dx != 0.0 || dy != 0.0 {
+                f.translate(dx, dy);
+            }
             let s = &self.tree.get(f.id).style;
             if matches!(s.position, Position::Relative | Position::Sticky) {
                 let dx = lpa(&s.left, cb_width)
@@ -385,6 +405,21 @@ impl Engine<'_> {
                 let (dx, dy) = (tx.resolve(f.rect.width), ty.resolve(f.rect.height));
                 if dx != 0.0 || dy != 0.0 {
                     f.translate(dx, dy);
+                }
+            }
+        }
+        // Placeholders on phantom lines (directly in the block) move with the relative
+        // offsets of the inline boxes they are in.
+        if matches!(f.kind, FragmentKind::Box) {
+            let block = f.id;
+            for c in &mut f.children {
+                if matches!(c.kind, FragmentKind::Placeholder)
+                    && let Some(p) = self.tree.get(c.id).parent
+                {
+                    let (dx, dy) = self.inline_offset(p, block, cb_width, cb_height);
+                    if dx != 0.0 || dy != 0.0 {
+                        c.translate(dx, dy);
+                    }
                 }
             }
         }
@@ -476,14 +511,17 @@ impl Engine<'_> {
             if regions.iter().any(|g| g.container == a) {
                 break;
             }
-            let s = &self.tree.get(a).style;
-            if matches!(s.position, Position::Relative | Position::Sticky) {
-                dx += lpa(&s.left, cb.width)
-                    .or_else(|| lpa(&s.right, cb.width).map(|r| -r))
-                    .unwrap_or(0.0);
-                dy += lpa(&s.top, cb.height)
-                    .or_else(|| lpa(&s.bottom, cb.height).map(|b| -b))
-                    .unwrap_or(0.0);
+            // (With the inline boxes it was inside, for a block split out of them.)
+            for &w in std::iter::once(&a).chain(self.tree.inline_wrappers(a)) {
+                let s = &self.tree.get(w).style;
+                if matches!(s.position, Position::Relative | Position::Sticky) {
+                    dx += lpa(&s.left, cb.width)
+                        .or_else(|| lpa(&s.right, cb.width).map(|r| -r))
+                        .unwrap_or(0.0);
+                    dy += lpa(&s.top, cb.height)
+                        .or_else(|| lpa(&s.bottom, cb.height).map(|b| -b))
+                        .unwrap_or(0.0);
+                }
             }
             cur = self.tree.get(a).parent;
         }
@@ -910,7 +948,9 @@ impl Engine<'_> {
             // An inline ancestor: from its fragments on the lines.
             if positioned
                 && b.kind == BoxKind::Inline
-                && let Some(cb) = inline_containing_block(layout, self.tree, a)
+                && let Some(cb) = inline_containing_block(layout, self.tree, a, &|p, k| {
+                    self.inline_offset(p, k, 0.0, 0.0)
+                })
             {
                 return cb;
             }
