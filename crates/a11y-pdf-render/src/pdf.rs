@@ -167,6 +167,8 @@ fn write(
         page_index: 0,
         slices: background_slices(tree, &layout.pages),
         transformed: HashMap::new(),
+        paged_transforms: paged_transforms(tree, &layout.pages),
+        page_tops: layout.pages.iter().map(|p| p.geometry.margin_top).collect(),
         applied: Vec::new(),
         clippers: HashMap::new(),
         applied_clips: Vec::new(),
@@ -418,6 +420,36 @@ fn canvas_background(
 
 /// For each box with a background image that is sliced across fragments (not cloned),
 /// its fragments in order: page index, x, y and height.
+/// The fragments on every page of each box with a transform to paint.
+fn paged_transforms(
+    tree: &BoxTree,
+    pages: &[crate::layout::Page],
+) -> HashMap<BoxId, Vec<(usize, crate::layout::Rect)>> {
+    fn walk(
+        tree: &BoxTree,
+        f: &Fragment,
+        page: usize,
+        out: &mut HashMap<BoxId, Vec<(usize, crate::layout::Rect)>>,
+    ) {
+        if matches!(f.kind, FragmentKind::Box)
+            && !f.repeated
+            && paint_transform(&tree.get(f.id).style, f.rect).is_some()
+        {
+            out.entry(f.id).or_default().push((page, f.rect));
+        }
+        for c in &f.children {
+            walk(tree, c, page, out);
+        }
+    }
+    let mut out = HashMap::new();
+    for (i, p) in pages.iter().enumerate() {
+        for f in &p.fragments {
+            walk(tree, f, i, &mut out);
+        }
+    }
+    out
+}
+
 fn background_slices(
     tree: &BoxTree,
     pages: &[crate::layout::Page],
@@ -725,6 +757,11 @@ struct Painter<'a, 't> {
     slices: HashMap<BoxId, Vec<(usize, f32, f32, f32)>>,
     /// The fragments on this page of each box with a transform to paint.
     transformed: HashMap<BoxId, Vec<crate::layout::Rect>>,
+    /// The fragments on every page (page index, rect) of each box with a transform
+    /// to paint.
+    paged_transforms: HashMap<BoxId, Vec<(usize, crate::layout::Rect)>>,
+    /// The top of the page area of each page.
+    page_tops: Vec<f32>,
     /// The boxes whose transform is applied to what is being painted.
     applied: Vec<BoxId>,
     /// The fragments (without children) on this page of each box that clips.
@@ -1055,8 +1092,47 @@ impl Painter<'_, '_> {
                 };
                 dx * 1000.0 + dy
             };
+            // (Where the layer starts before its own translation.)
+            let start_y = at.y
+                - self
+                    .tree
+                    .get(l.fragment.id)
+                    .style
+                    .transform
+                    .translation()
+                    .map_or(0.0, |(_, ty)| ty.resolve(at.height));
             let mut cur = self.tree.get(l.fragment.id).parent;
             while let Some(a) = cur {
+                // On a page where the box has no fragment, it has an empty one: at the
+                // top of the page area after the box, where the layer starts before it.
+                let elsewhere = || {
+                    let v = self.paged_transforms.get(&a)?;
+                    let page = self.page_index;
+                    let (p, r) = if v.iter().all(|(p, _)| *p < page) {
+                        let (p, r) = *v.last()?;
+                        (
+                            p,
+                            crate::layout::Rect {
+                                y: self.page_tops.get(page).copied().unwrap_or(r.y),
+                                height: 0.0,
+                                ..r
+                            },
+                        )
+                    } else if v.iter().all(|(p, _)| *p > page) {
+                        let (p, r) = *v.first()?;
+                        (
+                            p,
+                            crate::layout::Rect {
+                                y: start_y,
+                                height: 0.0,
+                                ..r
+                            },
+                        )
+                    } else {
+                        return None;
+                    };
+                    (p != page).then_some(r)
+                };
                 let rect = self.transformed.get(&a).and_then(|v| {
                     let r = v
                         .iter()
@@ -1088,13 +1164,14 @@ impl Painter<'_, '_> {
                         let n = ((r.x - at.x) / step).round().max(1.0);
                         return Some(crate::layout::Rect {
                             x: r.x - n * step,
-                            y: at.y,
+                            y: start_y,
                             width: r.width,
                             height: 0.0,
                         });
                     }
                     Some(r)
                 });
+                let rect = rect.or_else(elsewhere);
                 if !self.applied.contains(&a)
                     && let Some(r) = rect
                     && let Some(t) = paint_transform(&self.tree.get(a).style, r)

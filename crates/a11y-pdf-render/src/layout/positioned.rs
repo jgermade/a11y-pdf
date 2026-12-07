@@ -837,6 +837,23 @@ impl Engine<'_> {
             cur = self.tree.get(a).parent;
         }
         let mut out = Vec::new();
+        let mut f = f;
+        let mut page = page;
+        // A box that starts above the page area starts on an earlier page.
+        while page > 0 {
+            let (Some(g), Some(prev)) = (
+                layout.pages.get(page).map(|p| p.geometry.clone()),
+                layout.pages.get(page - 1).map(|p| p.geometry.clone()),
+            ) else {
+                break;
+            };
+            if f.rect.y >= g.area_top() - 0.01 || prev.content_height() <= 0.0 {
+                break;
+            }
+            let dy = prev.area_top() + prev.content_height() - g.area_top();
+            f.translate(0.0, dy);
+            page -= 1;
+        }
         let mut rest = vec![f];
         let mut index = page;
         // A guard against content that never fits (a box that keeps growing).

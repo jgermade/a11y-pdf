@@ -1191,7 +1191,7 @@
     "css/css-break/transform-021.html": "PASS",
     "css/css-break/transform-022-print.html": "PASS",
     "css/css-break/transform-023-print.html": "PASS",
-    "css/css-break/transform-024-print.html": "FAIL",
+    "css/css-break/transform-024-print.html": "PASS",
     "css/css-break/transform-025.html": "FAIL",
     "css/css-break/truncated-margin-at-fragmentainer-end-001.html": "FAIL",
     "css/css-break/truncated-margin-at-fragmentainer-end-002.html": "FAIL",
