@@ -38,6 +38,17 @@ pub(super) struct Container {
     pub keep_after: f32,
 }
 
+/// Whether a box below `fragments` (not the outermost ones) ends in them, with some
+/// height: content that fits before a cut.
+fn has_whole_box(fragments: &[Fragment]) -> bool {
+    fragments.iter().any(|f| {
+        f.children.iter().any(|c| {
+            (matches!(c.kind, FragmentKind::Box) && !c.continues_after && c.rect.height > 0.01)
+                || has_whole_box(std::slice::from_ref(c))
+        })
+    })
+}
+
 /// The border box of a fragment list: its height from 0.
 pub(super) fn bottom_of(fragments: &[Fragment]) -> f32 {
     fragments
@@ -661,13 +672,17 @@ impl Engine<'_> {
                 // Without lines, the boxes split anywhere, as empty blocks do.
                 let boxes_only = !splitter.has_leaf(&piece.fragments);
                 let (mut first, mut rest) = splitter.split(piece.fragments.clone(), cut);
-                if fresh && !splitter.has_leaf(&first) && !boxes_only {
+                if fresh && !splitter.has_leaf(&first) && !boxes_only && !has_whole_box(&first) {
                     // Nothing fits on an empty page: break where rules forbid.
                     splitter.strict = false;
                     (first, rest) = splitter.split(piece.fragments.clone(), cut);
                 }
                 let has_leaf = |f: &[Fragment]| splitter.has_leaf(f);
-                if !has_leaf(&first) && !(boxes_only && cut > 0.01) {
+                // (Empty boxes that end before the cut fit too.)
+                if !has_leaf(&first)
+                    && !(boxes_only && cut > 0.01)
+                    && !(fresh && has_whole_box(&first))
+                {
                     if fresh {
                         // Not even a line fits on an empty page: place it whole.
                         place(flow, &piece, false);
