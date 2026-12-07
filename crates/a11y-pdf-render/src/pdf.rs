@@ -1245,6 +1245,19 @@ impl Painter<'_, '_> {
         (height > top + 0.01).then(|| (height - top) / 2.0)
     }
 
+    /// The horizontal extent (x, width) of the rendered legend of fieldset fragment
+    /// `f`, whose border box is at `r`, on its first fragment with a top border.
+    fn legend_gap(&self, f: &Fragment, r: crate::layout::Rect) -> Option<(f32, f32)> {
+        if f.continues_before || border_widths(&self.tree.get(f.id).style).top <= 0.0 {
+            return None;
+        }
+        let legend = self.tree.rendered_legend(f.id)?;
+        let l = f.children.iter().find(|c| c.id == legend)?;
+        let x = l.rect.x.max(r.x);
+        let end = (l.rect.x + l.rect.width).min(r.x + r.width);
+        (end > x).then_some((x, end - x))
+    }
+
     fn paint(&mut self, surface: &mut Surface, f: &Fragment, cb_width: f32) {
         if matches!(f.kind, FragmentKind::Slice) {
             self.paint_slice(surface, f, cb_width);
@@ -1361,7 +1374,27 @@ impl Painter<'_, '_> {
                         self.paint_table_parts(surface, f, false);
                         self.paint_table_parts(surface, f, true);
                     }
+                    // The top border leaves a gap for the rendered legend.
+                    let gap = self.legend_gap(f, r).and_then(|(x, w)| {
+                        let top = border_widths(s).top;
+                        let far = 1.0e5;
+                        let mut pb = PathBuilder::new();
+                        pb.push_rect(KRect::from_xywh(
+                            r.x - far,
+                            r.y - far,
+                            2.0 * far,
+                            2.0 * far,
+                        )?);
+                        pb.push_rect(KRect::from_xywh(x, r.y, w.max(0.001), top.max(0.001))?);
+                        pb.finish()
+                    });
+                    if let Some(path) = &gap {
+                        surface.push_clip_path(path, &FillRule::EvenOdd);
+                    }
                     self.paint_borders(surface, deco);
+                    if gap.is_some() {
+                        surface.pop();
+                    }
                     surface.end_tagged();
                 }
                 if b.kind == BoxKind::Table {

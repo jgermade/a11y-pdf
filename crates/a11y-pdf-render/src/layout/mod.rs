@@ -2047,6 +2047,39 @@ impl Engine<'_> {
             .unwrap_or(0.0)
     }
 
+    /// The bottom borders and padding of the ancestors box `id` is the last in-flow
+    /// child of (each in the next one), up to one of fixed height or a multi-column
+    /// container: they follow it with no break allowed between.
+    fn trailing_edges(&self, id: BoxId, cb_width: f32) -> f32 {
+        let mut total = 0.0;
+        let mut cur = id;
+        while let Some(p) = self.tree.get(cur).parent {
+            let pb = self.tree.get(p);
+            let last = pb
+                .children
+                .iter()
+                .rev()
+                .find(|&&c| !self.tree.get(c).is_out_of_flow())
+                .copied();
+            let s = &pb.style;
+            if last != Some(cur)
+                || !matches!(pb.kind, BoxKind::Block)
+                || multicol::is_multicol(s)
+                || !matches!(s.height, LengthPercentageAuto::Auto)
+                || self.tree.root == Some(p)
+            {
+                break;
+            }
+            let edge = border_widths(s).bottom + s.padding_bottom.resolve(cb_width);
+            if edge <= 0.0 {
+                break;
+            }
+            total += edge;
+            cur = p;
+        }
+        total
+    }
+
     /// A box of fixed height that fits in the current fragmentainer, but whose content
     /// overflows it past the fragmentainer's end: laid out in one piece, its overflow
     /// continuing in the next fragmentainers, and the content after it starting where
@@ -2312,6 +2345,17 @@ impl Engine<'_> {
                     needed += self.next_start(n, cb_width);
                 }
                 let page = flow.geometry.content_height();
+                // (There is no break between a last child and its parent's end edge.)
+                let trailing = if avoid_inside {
+                    self.trailing_edges(id, cb_width)
+                } else {
+                    0.0
+                };
+                let needed = if needed + trailing <= page {
+                    needed + trailing
+                } else {
+                    needed
+                };
                 if needed + flow.margin.collapsed() > flow.remaining() && needed <= page {
                     flow.page_break(self.page_rules);
                 }
@@ -2466,18 +2510,30 @@ impl Engine<'_> {
             // as the legend, centered on it (HTML, section 15.3.13).
             match self.tree.rendered_legend(id).filter(|_| first) {
                 Some(legend) => {
+                    // (The legend is monolithic: it moves whole to the next
+                    // fragmentainer when it does not fit.)
+                    let mut trial = Flow::unfragmented();
+                    self.layout_block(&mut trial, legend, 0.0, h.content, true, None);
+                    trial.resolve_margin();
+                    let height = trial.y;
+                    let page = flow.geometry.content_height();
+                    if flow.fragmentable
+                        && flow.placed
+                        && flow.y + height > flow.limit + 0.01
+                        && height <= page + 0.01
+                    {
+                        flow.page_break(self.page_rules);
+                    }
                     let y0 = flow.y;
-                    let at = flow.stack[depth].children.len();
-                    self.layout_block(flow, legend, content_x, h.content, true, None);
-                    flow.resolve_margin();
-                    let height = flow.y - y0;
                     let edge = height.max(h.border.top);
                     let shift = (edge - height) / 2.0;
-                    if shift > 0.0 {
-                        for c in &mut flow.stack[depth].children[at..] {
-                            c.translate(0.0, shift);
+                    for page in trial.finish() {
+                        for mut f in page.fragments {
+                            f.translate(content_x, y0 + shift);
+                            flow.stack[depth].children.push(f);
                         }
                     }
+                    flow.placed = true;
                     flow.y = y0 + edge + h.padding.top;
                     flow.stack[depth].top_edge = edge + h.padding.top;
                 }
@@ -2659,6 +2715,17 @@ impl Engine<'_> {
         }
         if bfc_root || bottom_edge > 0.0 {
             flow.resolve_margin();
+            // An end edge that does not fit after the content goes on in the next
+            // fragmentainer, whole.
+            // (Only after the content box of a box of fixed height.)
+            if flow.fragmentable
+                && flow.stack.last().is_some_and(|o| o.cap.is_some())
+                && bottom_edge > 0.0
+                && flow.y > flow.geometry.area_top() + 0.01
+                && flow.y + bottom_edge > flow.limit + 0.01
+            {
+                flow.page_break(self.page_rules);
+            }
             flow.y += bottom_edge;
             flow.placed = true;
         }
