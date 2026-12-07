@@ -2711,6 +2711,19 @@ impl Engine<'_> {
             MaxSize::Value(l) if !l.has_percentage() => l.px,
             _ => f32::INFINITY,
         };
+        // (A multi-column table cell's height is a minimum, and `max-height` does not
+        // apply to it: its columns are as tall as their content. Other cells keep their
+        // height here: content with percentage heights overflows them.)
+        let (height, min_height, max_height) =
+            if b.kind == BoxKind::TableCell && multicol::is_multicol(&s) {
+                (
+                    None,
+                    height.map_or(min_height, |h| h.max(min_height)),
+                    f32::INFINITY,
+                )
+            } else {
+                (height, min_height, max_height)
+            };
         let open = flow
             .stack
             .last()

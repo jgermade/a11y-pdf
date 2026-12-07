@@ -224,6 +224,13 @@ impl Engine<'_> {
         let limit = fixed
             .map_or(max, |f| Some(max.map_or(f, |m| f.min(m))))
             .map(|l| min.map_or(l, |m| l.max(m)));
+        // (A table cell's height is a minimum, and `max-height` does not apply to it:
+        // its columns take the height of their content.)
+        let (fixed, limit) = if s.display == Display::TableCell {
+            (None, None)
+        } else {
+            (fixed, limit)
+        };
         let rule = (s.column_rule_style != BorderStyle::None
             && s.column_rule_style != BorderStyle::Hidden
             && s.column_rule_width > 0.0)
