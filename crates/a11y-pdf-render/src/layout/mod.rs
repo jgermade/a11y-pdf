@@ -2433,7 +2433,7 @@ impl Engine<'_> {
             }
         }
 
-        let top_edge = if first {
+        let mut top_edge = if first {
             h.border.top + h.padding.top
         } else {
             0.0
@@ -2498,6 +2498,7 @@ impl Engine<'_> {
         let depth = flow.stack.len() - 1;
         let outer_bfc = bfc_root.then(|| flow.enter_bfc());
         let has_legend = first && self.tree.rendered_legend(id).is_some();
+        let mut legend_excess = 0.0;
         if bfc_root || top_edge > 0.0 || has_legend {
             if flow.fragmentable
                 && flow.placed
@@ -2535,6 +2536,13 @@ impl Engine<'_> {
                     }
                     flow.placed = true;
                     flow.y = y0 + edge + h.padding.top;
+                    // (A fixed height counts the part of the legend below the border.)
+                    let excess = edge - h.border.top;
+                    top_edge = edge + h.padding.top;
+                    legend_excess = excess;
+                    let open = &mut flow.stack[depth];
+                    open.cap = open.cap.map(|c| (c - excess).max(0.0));
+                    open.clone_cap = open.clone_cap.map(|c| (c - excess).max(0.0));
                     flow.stack[depth].top_edge = edge + h.padding.top;
                 }
                 None => flow.y += top_edge,
@@ -2687,7 +2695,7 @@ impl Engine<'_> {
                 self.slice_used.insert(id, content_so_far);
             }
             let target = match height {
-                Some(h) => (h - breaks as f32 * per_break)
+                Some(h) => (h - legend_excess - breaks as f32 * per_break)
                     .max(min_height)
                     .min(max_height.max(min_height)),
                 None => content_so_far
@@ -2701,7 +2709,8 @@ impl Engine<'_> {
                 extra = 0.0;
             }
             while flow.fragmentable && extra > 0.0 && flow.y + extra > flow.limit + 0.01 {
-                extra -= flow.remaining();
+                // (Nothing is left where monolithic content overflowed past the end.)
+                extra -= flow.remaining().max(0.0);
                 flow.y = flow.limit;
                 flow.page_break(self.page_rules);
                 if height.is_some() {

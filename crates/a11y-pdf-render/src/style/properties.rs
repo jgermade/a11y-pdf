@@ -1498,7 +1498,8 @@ fn border_width<'i>(input: &mut Parser<'i>, ctx: &ComputeContext) -> PResult<f32
 }
 
 keywords! {
-    /// `background-origin`: the box the background image is positioned in.
+    /// `background-origin` and `background-clip`: the box the background image is
+    /// positioned in, or the background is painted in.
     BackgroundOrigin {
         /// `padding-box`.
         PaddingBox = "padding-box",
@@ -2116,6 +2117,15 @@ longhands! {
     "background-origin" => background_origin: BackgroundOrigin = BackgroundOrigin::PaddingBox, false, |i: &mut Parser, c| {
         let v = BackgroundOrigin::parse(i, c)?;
         if !i.is_exhausted() { i.expect_comma()?; rest_of_layers(i); }
+        Ok(v)
+    };
+    // (The color is clipped by the final layer's box.)
+    "background-clip" => background_clip: BackgroundOrigin = BackgroundOrigin::BorderBox, false, |i: &mut Parser, c| {
+        let mut v = BackgroundOrigin::parse(i, c)?;
+        while !i.is_exhausted() {
+            i.expect_comma()?;
+            v = BackgroundOrigin::parse(i, c)?;
+        }
         Ok(v)
     };
     "background-size" => background_size: BackgroundSize = BackgroundSize::Explicit(None, None), false, background_size;

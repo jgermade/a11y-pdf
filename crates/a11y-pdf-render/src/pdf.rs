@@ -1242,7 +1242,8 @@ impl Painter<'_, '_> {
         let top = border_widths(&self.tree.get(f.id).style).top;
         // (The legend's top edge is at the fragment's top when it is the taller.)
         let height = l.rect.y + l.rect.height - f.rect.y;
-        (height > top + 0.01).then(|| (height - top) / 2.0)
+        // (Snapped to whole pixels, as browsers draw it.)
+        (height > top + 0.01).then(|| ((height - top) / 2.0).round())
     }
 
     /// The horizontal extent (x, width) of the rendered legend of fieldset fragment
@@ -1366,7 +1367,8 @@ impl Painter<'_, '_> {
                 if visible && !(self.collapsed && table_part) {
                     self.start_artifact(surface);
                     if !is_root && self.canvas_box != Some(f.id) {
-                        fill_rect(surface, r.x, r.y, r.width, r.height, s.background_color);
+                        let c = background_clip_rect(s, deco, cb_width);
+                        fill_rect(surface, c.x, c.y, c.width, c.height, s.background_color);
                         self.paint_box_image(surface, deco, cb_width);
                     }
                     if b.kind == BoxKind::Table && s.border_collapse == BorderCollapse::Collapse {
@@ -2079,6 +2081,42 @@ fn percent_decode(s: &str) -> Vec<u8> {
 
 /// Whether a fragment repeats its box's edges (`box-decoration-break: clone`); an
 /// empty continuation (overflow alone) has none.
+/// The area of box fragment `f` its background color is painted in
+/// (`background-clip`); `cb_width` resolves percentage padding.
+fn background_clip_rect(s: &ComputedStyle, f: &Fragment, cb_width: f32) -> crate::layout::Rect {
+    let r = f.rect;
+    if s.background_clip == BackgroundOrigin::BorderBox {
+        return r;
+    }
+    let b = border_widths(s);
+    let mut inset = [b.top, b.right, b.bottom, b.left];
+    if s.background_clip == BackgroundOrigin::ContentBox {
+        let p = [
+            s.padding_top.resolve(cb_width),
+            s.padding_right.resolve(cb_width),
+            s.padding_bottom.resolve(cb_width),
+            s.padding_left.resolve(cb_width),
+        ];
+        for (i, v) in p.into_iter().enumerate() {
+            inset[i] += v;
+        }
+    }
+    // (Not at the edges a fragment is broken at, unless they are cloned.)
+    let clone = cloned(s, f);
+    if f.continues_before && !clone {
+        inset[0] = 0.0;
+    }
+    if f.continues_after && !clone {
+        inset[2] = 0.0;
+    }
+    crate::layout::Rect {
+        x: r.x + inset[3],
+        y: r.y + inset[0],
+        width: (r.width - inset[1] - inset[3]).max(0.0),
+        height: (r.height - inset[0] - inset[2]).max(0.0),
+    }
+}
+
 fn cloned(s: &ComputedStyle, f: &Fragment) -> bool {
     s.box_decoration_break == BoxDecorationBreak::Clone && f.rect.height > 0.0
 }
