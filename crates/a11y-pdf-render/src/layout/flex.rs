@@ -1811,7 +1811,10 @@ impl Engine<'_> {
             s.grid_template_columns.items.is_empty() && !s.grid_template_rows.items.is_empty();
         let column_gap = s.column_gap.map_or(0.0, |g| g.resolve(content_w));
         let row_gap = s.row_gap.resolve(0.0);
-        let tolerance = s.font_size;
+        let tolerance = s.fit_tolerance.unwrap_or(s.font_size);
+        // `grid-lanes-pack: dense`: items go to the highest place they fit, in gaps
+        // left above the end of their lanes too.
+        let dense = s.grid_lanes_dense;
         let mut items: Vec<BoxId> = self.tree.get(id).children.clone();
         items.retain(|&c| !self.is_absolute(c));
         items.sort_by_key(|&c| self.tree.get(c).style.order);
@@ -1829,6 +1832,8 @@ impl Engine<'_> {
                 })
                 .collect();
             let mut running = vec![0.0f32; n];
+            // What each lane holds: the items' extents, with the gap after them.
+            let mut occupied: Vec<Vec<(f32, f32)>> = vec![Vec::new(); n];
             // The fragmentainer break after `y` (from the content box's top).
             let break_after = |y: f32| -> Option<f32> {
                 let (first, step) = breaks?;
@@ -1846,7 +1851,33 @@ impl Engine<'_> {
             for c in items {
                 let cs = self.tree.get(c).style.clone();
                 let (first, span) = lane_span(&cs.grid_column_start, &cs.grid_column_end, n);
-                let top_of = |f: usize| running[f..f + span].iter().copied().fold(0.0, f32::max);
+                // (Measured first: dense packing looks for a gap as tall as the item.)
+                let lane_w_of = |f: usize| starts[f + span - 1] + lanes[f + span - 1] - starts[f];
+                let dense_own = if dense {
+                    let w = lane_w_of(first.unwrap_or(0));
+                    let h = self.horizontal(c, w, false);
+                    let f = self.layout_cell(c, h.border_box());
+                    lpa(&cs.margin_top, w).unwrap_or(0.0)
+                        + f.rect.height
+                        + lpa(&cs.margin_bottom, w).unwrap_or(0.0)
+                } else {
+                    0.0
+                };
+                let top_of = |f: usize| {
+                    let end = running[f..f + span].iter().copied().fold(0.0, f32::max);
+                    if !dense {
+                        return end;
+                    }
+                    // The highest top, at 0 or below an item in these lanes, that
+                    // meets no item in them.
+                    let held = || occupied[f..f + span].iter().flatten();
+                    std::iter::once(0.0)
+                        .chain(held().map(|&(_, b)| b))
+                        .filter(|&y| {
+                            held().all(|&(t, b)| y + dense_own <= t + 0.01 || y >= b - 0.01)
+                        })
+                        .fold(end, f32::min)
+                };
                 let first = first.unwrap_or_else(|| {
                     let best = (0..=n - span).map(top_of).fold(f32::INFINITY, f32::min);
                     (0..=n - span)
@@ -1906,11 +1937,12 @@ impl Engine<'_> {
                     content_y + top + margin_top - f.rect.y,
                 );
                 let bottom = top + margin_top + f.rect.height + margin_bottom;
-                for r in &mut running[first..first + span] {
-                    *r = bottom + row_gap;
-                }
-                for l in &mut last[first..first + span] {
-                    *l = Some((out.len(), top, bottom, c, first, span));
+                for l in first..first + span {
+                    occupied[l].push((top, bottom + row_gap));
+                    if !dense || bottom + row_gap >= running[l] - 0.01 {
+                        running[l] = bottom + row_gap;
+                        last[l] = Some((out.len(), top, bottom, c, first, span));
+                    }
                 }
                 extent = extent.max(bottom);
                 out.push(f);

@@ -1993,6 +1993,17 @@ fn column_width<'i>(input: &mut Parser<'i>, ctx: &ComputeContext) -> PResult<Opt
     }
 }
 
+/// `fit-tolerance` (CSS Grid Layout 3): `normal` (1em, resolved at layout) or a length.
+fn fit_tolerance<'i>(input: &mut Parser<'i>, ctx: &ComputeContext) -> PResult<Option<f32>> {
+    if input
+        .try_parse(|i| i.expect_ident_matching("normal"))
+        .is_ok()
+    {
+        return Ok(None);
+    }
+    column_width(input, ctx)
+}
+
 /// `justify-items`: `legacy` behaves as `normal` (it only matters for `text-align`
 /// values this engine does not have).
 fn justify_items<'i>(input: &mut Parser<'i>, ctx: &ComputeContext) -> PResult<ItemAlign> {
@@ -2247,6 +2258,15 @@ longhands! {
     "grid-auto-columns" => grid_auto_columns: Vec<TrackSize> = Vec::new(), false, grid::auto_tracks;
     "grid-auto-rows" => grid_auto_rows: Vec<TrackSize> = Vec::new(), false, grid::auto_tracks;
     "grid-auto-flow" => grid_auto_flow: GridAutoFlow = GridAutoFlow::default(), false, grid::auto_flow;
+    "grid-lanes-pack" => grid_lanes_dense: bool = false, false, |i: &mut Parser, _c: &ComputeContext| {
+        if i.try_parse(|i| i.expect_ident_matching("dense")).is_ok() {
+            Ok(true)
+        } else {
+            i.expect_ident_matching("normal")?;
+            Ok(false)
+        }
+    };
+    "fit-tolerance" => fit_tolerance: Option<f32> = None, false, fit_tolerance;
     "grid-row-start" => grid_row_start: GridLine = GridLine::Auto, false, grid::grid_line;
     "grid-row-end" => grid_row_end: GridLine = GridLine::Auto, false, grid::grid_line;
     "grid-column-start" => grid_column_start: GridLine = GridLine::Auto, false, grid::grid_line;

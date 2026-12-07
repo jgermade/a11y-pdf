@@ -1368,7 +1368,19 @@ impl Painter<'_, '_> {
                     self.start_artifact(surface);
                     if !is_root && self.canvas_box != Some(f.id) {
                         let c = background_clip_rect(s, deco, cb_width);
-                        fill_rect(surface, c.x, c.y, c.width, c.height, s.background_color);
+                        // (Edges snapped to whole pixels, as browsers paint them: boxes
+                        // that meet at a fraction of a pixel leave no seam.)
+                        // (Not under a transform: its pixels are not these.)
+                        let snap = |v: f32| {
+                            if self.applied.is_empty() {
+                                v.round()
+                            } else {
+                                v
+                            }
+                        };
+                        let (x0, y0) = (snap(c.x), snap(c.y));
+                        let (x1, y1) = (snap(c.x + c.width), snap(c.y + c.height));
+                        fill_rect(surface, x0, y0, x1 - x0, y1 - y0, s.background_color);
                         self.paint_box_image(surface, deco, cb_width);
                     }
                     if b.kind == BoxKind::Table && s.border_collapse == BorderCollapse::Collapse {
