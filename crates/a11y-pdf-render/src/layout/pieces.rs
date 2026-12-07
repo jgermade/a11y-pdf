@@ -23,6 +23,9 @@ pub(super) struct Piece {
     /// free space inside a single flex line, which the line's items keep their
     /// offsets across.
     pub keep_gap: bool,
+    /// The space kept before the piece after a forced break of its own (its items'
+    /// margins), instead of `gap_before`.
+    pub break_gap: Option<f32>,
 }
 
 /// The box pieces are placed in: the space above the header at its top (border and
@@ -601,6 +604,39 @@ impl Engine<'_> {
                     gap = 0.0;
                 }
             }
+            // A piece that does not fit in a column of a nested multicol cut short by
+            // the outer fragmentainer, and would fill the next column of that row up to
+            // an avoided break after it, goes on to the next, taller, row of columns.
+            if flow.fragmentable
+                && piece.break_before.is_none()
+                && flow.y + gap + piece.height > flow.limit + 0.01
+                && let Some(next) = all.get(index + 1)
+                && next.avoid_before
+                && flow
+                    .columns
+                    .as_ref()
+                    .is_some_and(|c| c.inset && flow.pages.len() + 1 < c.count)
+            {
+                let column = flow.geometry.content_height() - head - header_h - footer_h;
+                let row = flow.next_page_height(self.page_rules) - head - header_h - footer_h;
+                if piece.height + next.gap_before >= column - 0.01
+                    && piece.height < row - 0.01
+                    && row > column + 0.01
+                {
+                    for _ in 0..2 {
+                        for p in footer {
+                            place(flow, p, true);
+                        }
+                        flow.page_break(self.page_rules);
+                        for p in header {
+                            place(flow, p, true);
+                        }
+                    }
+                    body_on_page = false;
+                    broke = true;
+                    gap = 0.0;
+                }
+            }
             // Whether the gap goes on after the piece's own forced break.
             let mut forced_gap = false;
             if let Some(b) = piece.break_before
@@ -615,10 +651,15 @@ impl Engine<'_> {
                 for p in header {
                     place(flow, p, true);
                 }
-                if !piece.keep_gap {
-                    gap = 0.0;
+                if let Some(g) = piece.break_gap {
+                    gap = g;
+                    forced_gap = true;
+                } else {
+                    if !piece.keep_gap {
+                        gap = 0.0;
+                    }
+                    forced_gap = piece.keep_gap;
                 }
-                forced_gap = piece.keep_gap;
             }
             // Space before the first piece that crossed a break (free space aligning
             // the lines, in a container taller than them): what is left of it goes on.
@@ -809,6 +850,7 @@ impl Engine<'_> {
                         break_before: None,
                         avoid_before: false,
                         keep_gap: false,
+                        break_gap: None,
                     },
                     false,
                 );
@@ -884,6 +926,7 @@ impl Engine<'_> {
                     break_before: None,
                     avoid_before: false,
                     keep_gap: piece.keep_gap,
+                    break_gap: piece.break_gap,
                 };
                 continued = true;
                 next_page(self, flow);

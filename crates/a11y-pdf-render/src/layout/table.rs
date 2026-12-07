@@ -862,6 +862,7 @@ impl Engine<'_> {
                     break_before: None,
                     avoid_before,
                     keep_gap: false,
+                    break_gap: None,
                 },
             ));
             r = end + 1;

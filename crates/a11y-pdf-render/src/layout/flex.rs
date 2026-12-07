@@ -841,6 +841,7 @@ fn lined_pieces(
             break_before: None,
             avoid_before: false,
             keep_gap: false,
+            break_gap: None,
         });
         previous = previous.max(bottom);
     }
@@ -913,6 +914,7 @@ fn grid_pieces(mut items: Vec<Fragment>, rows: &[(f32, f32)], head: f32) -> (Vec
             break_before: None,
             avoid_before: false,
             keep_gap: false,
+            break_gap: None,
         });
         previous = previous.max(rows[b].1);
     }
@@ -1258,6 +1260,7 @@ impl Engine<'_> {
                         break_before: None,
                         avoid_before: false,
                         keep_gap: true,
+                        break_gap: None,
                     }
                 })
                 .collect();
@@ -1419,12 +1422,27 @@ impl Engine<'_> {
         }
         let mut after = None;
         let mut previous: Vec<BoxId> = Vec::new();
+        let mut first = true;
         for piece in &mut pieces {
-            piece.break_before = piece
+            let own = piece
                 .fragments
                 .iter()
-                .find_map(|f| self.item_break(flow, f, false))
-                .or(after);
+                .find_map(|f| self.item_break(flow, f, false));
+            // The items' margins before a forced break of their own are kept after it;
+            // the row gap and free space are not.
+            if own.is_some() && !first && matches!(b_kind, BoxKind::Flex) && !line_of.is_empty() {
+                let margin = piece
+                    .fragments
+                    .iter()
+                    .filter(|f| matches!(f.kind, FragmentKind::Box))
+                    .map(|f| lpa(&self.tree.get(f.id).style.margin_top, width).unwrap_or(0.0))
+                    .fold(f32::INFINITY, f32::min);
+                if margin.is_finite() && margin > 0.0 {
+                    piece.break_gap = Some(margin.min(piece.gap_before));
+                }
+            }
+            first = false;
+            piece.break_before = own.or(after);
             // A break avoided between an item of the previous line (row) and one of
             // this one.
             piece.avoid_before = piece
