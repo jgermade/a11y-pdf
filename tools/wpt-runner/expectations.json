@@ -475,7 +475,7 @@
     "css/css-break/flexbox/single-line-row-flex-fragmentation-041.html": "PASS",
     "css/css-break/flexbox/single-line-row-flex-fragmentation-042-print.html": "PASS",
     "css/css-break/flexbox/single-line-row-flex-fragmentation-043.html": "PASS",
-    "css/css-break/flexbox/single-line-row-flex-fragmentation-044.html": "FAIL",
+    "css/css-break/flexbox/single-line-row-flex-fragmentation-044.html": "PASS",
     "css/css-break/flexbox/single-line-row-flex-fragmentation-045-print.html": "FAIL",
     "css/css-break/flexbox/single-line-row-flex-fragmentation-046-print.html": "PASS",
     "css/css-break/flexbox/single-line-row-flex-fragmentation-047.html": "PASS",

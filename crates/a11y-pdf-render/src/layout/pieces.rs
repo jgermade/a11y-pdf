@@ -148,6 +148,20 @@ impl Splitter<'_> {
         fragments: Vec<Fragment>,
         cut: f32,
     ) -> (Vec<Fragment>, Vec<Fragment>) {
+        if self.at_top && cut <= 0.01 {
+            // Content that moves whole stays at the top of a fragmentainer with no
+            // room: moving it would gain nothing.
+            let top = fragments
+                .iter()
+                .map(|f| f.rect.y)
+                .fold(f32::INFINITY, f32::min);
+            let (stay, other): (Vec<Fragment>, Vec<Fragment>) = fragments
+                .into_iter()
+                .partition(|f| f.rect.y <= top + 0.01 && self.whole(f));
+            let (mut first, rest) = self.split_in(other, cut, true);
+            first.splice(0..0, stay);
+            return (first, rest);
+        }
         self.split_in(fragments, cut, self.at_top)
     }
 
@@ -731,7 +745,9 @@ impl Engine<'_> {
                         place(flow, p, true);
                     }
                 };
-                if fresh && index == 0 && flow.y + gap >= flow.limit - footer_h - 0.01 {
+                // (A fragmentainer with no room takes no gap: moving on gains nothing.)
+                let roomy = page - head - header_h - footer_h > 0.01;
+                if fresh && index == 0 && roomy && flow.y + gap >= flow.limit - footer_h - 0.01 {
                     gap -= (flow.limit - footer_h - flow.y).max(0.0);
                     flow.y = flow.limit - footer_h;
                     next_page(self, flow);
@@ -742,6 +758,7 @@ impl Engine<'_> {
                 // (At the top of a fragmentainer, only a gap as tall as it goes on.)
                 if piece.keep_gap
                     && gap > 0.0
+                    && roomy
                     && (!fresh || gap >= flow.limit - flow.y - footer_h - 0.01)
                     && flow.y + gap >= flow.limit - footer_h - 0.01
                 {
@@ -765,6 +782,9 @@ impl Engine<'_> {
                 gap = 0.0;
                 // (The last piece keeps the space below it on its page.)
                 let mut cut = (flow.limit - flow.y - footer_h - foot).max(0.0);
+                // (A fragmentainer with no room where the container starts holds only
+                // its start: the content moves on to the next one, where it stays.)
+                let zero_first = cut <= 0.01 && !pushed && !continued;
                 let mut splitter = Splitter {
                     tree: self.tree,
                     // (Content that avoids breaks inside moves on from an inset
@@ -779,7 +799,7 @@ impl Engine<'_> {
                     slice_tall: flow.columns.is_none(),
                     // (The first piece of a container that fits here as a whole stays
                     // as if at the top: moving it would move the container.)
-                    at_top: fresh || (index == 0 && fits_whole && !continued),
+                    at_top: (fresh || (index == 0 && fits_whole && !continued)) && !zero_first,
                 };
                 // (An item that avoids breaks inside moves its line down only when it
                 // fits a fragmentainer.)
@@ -827,7 +847,7 @@ impl Engine<'_> {
                     && !item_splits
                     && !(fresh && has_whole_box(&first))
                 {
-                    if fresh {
+                    if fresh && !zero_first {
                         // Not even a line fits on an empty page: place it whole.
                         place(flow, &piece, false);
                         body_on_page = true;
@@ -856,8 +876,11 @@ impl Engine<'_> {
                 );
                 if done {
                     // Monolithic content stayed, overflowing: nothing continues on the
-                    // next page.
-                    next_page(self, flow);
+                    // next page. (In a fragmentainer with no room, what follows breaks
+                    // on its own.)
+                    if cut > 0.01 {
+                        next_page(self, flow);
+                    }
                     body_on_page = false;
                     break;
                 }
@@ -914,10 +937,23 @@ impl Engine<'_> {
                         }
                     }
                 }
+                // (In a fragmentainer with no room, what moved on starts at the top of
+                // the next one: the space above it is truncated at the break.)
+                let no_room = cut <= 0.01 && splitter.at_top;
+                if no_room {
+                    let top = rest.iter().map(|f| f.rect.y).fold(f32::INFINITY, f32::min);
+                    if top.is_finite() && top > 0.0 {
+                        for f in &mut rest {
+                            f.translate(0.0, -top);
+                        }
+                    }
+                }
                 piece = Piece {
                     gap_before: 0.0,
                     // The rest of the piece, or more when content was pushed down.
-                    height: if grow {
+                    height: if no_room {
+                        bottom_of(&rest)
+                    } else if grow {
                         bottom_of(&rest).max(piece.height - cut)
                     } else {
                         piece.height - cut
