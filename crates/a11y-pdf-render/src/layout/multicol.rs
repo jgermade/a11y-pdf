@@ -543,6 +543,8 @@ impl Engine<'_> {
                 regions = laid.regions;
             }
         }
+        // How far down the balanced columns the absolutely positioned boxes in them go.
+        let mut oof = 0.0f32;
         if balance && (pages.len() <= count || !one_row) {
             // Balancing the last row (the only one, or the one on the last page): the
             // lowest height at which its content still fits in its columns. The rows
@@ -562,7 +564,8 @@ impl Engine<'_> {
                     first: f32::INFINITY,
                     ..columns
                 };
-                content_bottom(&self.column_pages(id, content, one).pages)
+                let laid = self.column_pages(id, content, one);
+                content_bottom(&laid.pages).max(self.oof_end(id, &laid.pages, f32::INFINITY))
             };
             let with = |h: f32| {
                 if k == 0 {
@@ -587,7 +590,10 @@ impl Engine<'_> {
                 // Shorter columns must not break more lines against `orphans`
                 // and `widows` than the tallest.
                 let trial = self.column_pages(id, content, with(mid));
-                if trial.pages.len() <= k + count && trial.violations <= violations {
+                if trial.pages.len() <= k + count
+                    && trial.violations <= violations
+                    && (k > 0 || self.oof_end(id, &trial.pages, mid) <= count as f32 * mid + 0.01)
+                {
                     hi = mid;
                 } else {
                     lo = mid;
@@ -598,12 +604,19 @@ impl Engine<'_> {
             let round = hi.round();
             if (hi - round).abs() < 0.01 {
                 let trial = self.column_pages(id, content, with(round));
-                if trial.pages.len() <= k + count && trial.violations <= violations {
+                if trial.pages.len() <= k + count
+                    && trial.violations <= violations
+                    && (k > 0
+                        || self.oof_end(id, &trial.pages, round) <= count as f32 * round + 0.01)
+                {
                     hi = round;
                 }
             }
             columns = with(hi);
             let laid = self.column_pages(id, content, columns);
+            if k == 0 {
+                oof = self.oof_end(id, &laid.pages, hi).min(hi);
+            }
             pages = laid.pages;
             regions = laid.regions;
         }
@@ -644,7 +657,7 @@ impl Engine<'_> {
             let height = if let Some(h) = column_height {
                 h
             } else if r == last {
-                content_bottom(&row)
+                content_bottom(&row).max(if r == 0 { oof } else { 0.0 })
             } else {
                 columns.geometry(r * count).height
             };
@@ -714,6 +727,93 @@ impl Engine<'_> {
 
     /// The columns of `content` of `id`: laid out in a flow whose pages are columns of
     /// `columns`, with the number of breaks that violated `orphans` or `widows`.
+    /// The end, in the content of multi-column container `id` laid out in `pages`
+    /// (columns of height `h`), of the absolutely positioned boxes whose containing
+    /// block is inside it: they flow through its columns too, and balancing makes room
+    /// for them (CSS Positioned Layout 3, section 4.3).
+    fn oof_end(&mut self, id: BoxId, pages: &[Page], h: f32) -> f32 {
+        let mut found = Vec::new();
+        for (i, p) in pages.iter().enumerate() {
+            for f in &p.fragments {
+                placeholders(f, i, &mut found);
+            }
+        }
+        let offset = |i: usize| if i == 0 { 0.0 } else { i as f32 * h };
+        let mut end = 0.0f32;
+        for (i, b, x, y) in found {
+            let Some(c) = self.containing_box(b) else {
+                continue;
+            };
+            if c == id || !self.descends_from(c, id) {
+                continue;
+            }
+            let Some((j, cb)) = pages.iter().enumerate().find_map(|(j, p)| {
+                p.fragments
+                    .iter()
+                    .find_map(|f| find_box(f, c))
+                    .map(|r| (j, r))
+            }) else {
+                continue;
+            };
+            let tall: f32 = pages
+                .iter()
+                .flat_map(|p| &p.fragments)
+                .map(|f| box_heights(f, c))
+                .sum();
+            let border = super::border_widths(&self.tree.get(c).style);
+            let cb = Rect {
+                x: cb.x + border.left,
+                y: cb.y + border.top,
+                width: (cb.width - border.left - border.right).max(0.0),
+                height: (tall.max(cb.height) - border.top - border.bottom).max(0.0),
+            };
+            let f = self.place_absolute(b, cb, (x, y));
+            let s = &self.tree.get(b).style;
+            let vertical_static = matches!(s.top, crate::style::values::LengthPercentageAuto::Auto)
+                && matches!(s.bottom, crate::style::values::LengthPercentageAuto::Auto);
+            let top = if vertical_static {
+                offset(i) + f.rect.y
+            } else {
+                offset(j) + f.rect.y
+            };
+            end = end.max(top + (self.nested_extent(&f) - f.rect.y));
+        }
+        end
+    }
+
+    /// The bottom of a placed absolutely positioned box with the absolutely positioned
+    /// boxes inside it whose containing block it is (or is in it).
+    fn nested_extent(&mut self, f: &Fragment) -> f32 {
+        let mut found = Vec::new();
+        for c in &f.children {
+            placeholders(c, 0, &mut found);
+        }
+        let mut end = f.rect.y + f.rect.height;
+        for (_, b, x, y) in found {
+            let Some(c) = self.containing_box(b) else {
+                continue;
+            };
+            let Some(cb) = find_box(f, c) else {
+                continue;
+            };
+            let g = self.place_absolute(b, cb, (x, y));
+            end = end.max(self.nested_extent(&g));
+        }
+        end
+    }
+
+    /// Whether box `b` is `ancestor` or inside it.
+    fn descends_from(&self, b: BoxId, ancestor: BoxId) -> bool {
+        let mut cur = Some(b);
+        while let Some(c) = cur {
+            if c == ancestor {
+                return true;
+            }
+            cur = self.tree.get(c).parent;
+        }
+        false
+    }
+
     fn column_pages(&mut self, id: BoxId, content: Content, columns: Columns) -> ColumnFlow {
         let mut flow = Flow::new(columns.geometry(0), true);
         flow.columns = Some(columns);
@@ -756,6 +856,32 @@ impl Engine<'_> {
 }
 
 /// The bottom of the content of the columns: the lowest fragment edge.
+/// The placeholders of absolutely positioned boxes in `f`, with the column `i`.
+fn placeholders(f: &Fragment, i: usize, out: &mut Vec<(usize, BoxId, f32, f32)>) {
+    if matches!(f.kind, FragmentKind::Placeholder) {
+        out.push((i, f.id, f.rect.x, f.rect.y));
+    }
+    for c in &f.children {
+        placeholders(c, i, out);
+    }
+}
+
+/// The first box fragment of `id` in `f`.
+fn find_box(f: &Fragment, id: BoxId) -> Option<Rect> {
+    if f.id == id && matches!(f.kind, FragmentKind::Box) {
+        return Some(f.rect);
+    }
+    f.children.iter().find_map(|c| find_box(c, id))
+}
+
+/// The total height of the box fragments of `id` in `f`.
+fn box_heights(f: &Fragment, id: BoxId) -> f32 {
+    if f.id == id && matches!(f.kind, FragmentKind::Box) {
+        return f.rect.height;
+    }
+    f.children.iter().map(|c| box_heights(c, id)).sum()
+}
+
 fn content_bottom(pages: &[Page]) -> f32 {
     fn bottom(f: &Fragment) -> f32 {
         f.children

@@ -437,3 +437,34 @@ fn an_absolute_box_after_a_trailing_line_break_is_below_the_last_line() {
     // (The page margin is 50px: two lines of 25px above it.)
     assert_eq!(boxes(html, "a")[0].3, 100.0);
 }
+
+#[test]
+fn balancing_makes_room_for_absolute_boxes() {
+    // The empty relative box holds an absolute box 200px tall: the two balanced
+    // columns are 100px tall, and the box continues in the second.
+    let html = r#"<div id="m" style="columns: 2; column-gap: 0; width: 200px">
+        <div style="position: relative">
+          <div id="abs" style="position: absolute; width: 50px; height: 200px"></div>
+        </div></div>"#;
+    let m = boxes(html, "m");
+    assert_eq!(m[0].5, 100.0, "{m:?}");
+    let a: Vec<(f32, f32, f32)> = boxes(html, "abs").iter().map(|b| (b.2, b.3, b.5)).collect();
+    assert_eq!(a, [(50.0, 50.0, 100.0), (150.0, 50.0, 100.0)]);
+}
+
+#[test]
+fn an_absolute_box_in_an_overflow_column_has_its_containing_block_there() {
+    // The outer absolute box overflows into a third column; the inner one, at the top
+    // of it, starts in that column too.
+    let html = r#"<div style="columns: 2; column-gap: 0; column-fill: auto; height: 50px; width: 100px">
+        <div style="height: 100px"></div>
+        <div style="position: relative">
+          <div id="outer" style="position: absolute; width: 50px; height: 100px">
+            <div style="height: 100px"></div>
+            <div id="inner" style="position: absolute; top: 0; width: 50px; height: 10px"></div>
+          </div>
+        </div></div>"#;
+    let o = boxes(html, "outer");
+    let i = boxes(html, "inner");
+    assert_eq!((i[0].2, i[0].3), (o[0].2, o[0].3), "{o:?} {i:?}");
+}

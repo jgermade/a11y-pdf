@@ -360,6 +360,38 @@ impl Engine<'_> {
                 && y >= g.rect.y - 0.01
                 && y < g.rect.y + g.rect.height
         };
+        // Content past the last column overflows into more columns beside it, as tall
+        // as the last one (CSS Multi-column Layout 1, section 8.2).
+        let n = columns.len();
+        let last = columns[n - 1];
+        let pitch = match n {
+            2.. if columns[n - 2].page == last.page && columns[n - 2].rect.y == last.rect.y => {
+                last.rect.x - columns[n - 2].rect.x
+            }
+            _ => last.rect.width,
+        };
+        let extra = |i: usize| Region {
+            rect: Rect {
+                x: last.rect.x + i as f32 * pitch,
+                ..last.rect
+            },
+            start: last.start + i as f32 * last.rect.height,
+            ..last
+        };
+        // A containing block or static position in those overflow columns.
+        if last.overflows && last.rect.height > 0.0 && pitch > 0.0 {
+            let right = cb.x.max(if static_pos.0 == page {
+                static_pos.1
+            } else {
+                cb.x
+            });
+            while columns.len() < n + 1000
+                && columns[columns.len() - 1].page == page
+                && columns[columns.len() - 1].rect.x + pitch <= right + 0.01
+            {
+                columns.push(extra(columns.len() - n + 1));
+            }
+        }
         // A static position in another column than the containing block's is an
         // offset in that column: the box is positioned against the column of each
         // coordinate, then flows from the column of its block position.
@@ -396,31 +428,11 @@ impl Engine<'_> {
         let xc = static_column.filter(|_| horizontal_static).unwrap_or(k);
         let k = static_column.filter(|_| vertical_static).unwrap_or(k);
         f.translate(columns[k].rect.x - columns[xc].rect.x, 0.0);
-        // Content past the last column overflows into more columns beside it, as tall
-        // as the last one (CSS Multi-column Layout 1, section 8.2).
-        let n = columns.len();
-        let last = columns[n - 1];
-        let pitch = match n {
-            2.. if columns[n - 2].page == last.page && columns[n - 2].rect.y == last.rect.y => {
-                last.rect.x - columns[n - 2].rect.x
-            }
-            _ => last.rect.width,
-        };
-        let extra = |i: usize| Region {
-            rect: Rect {
-                x: last.rect.x + i as f32 * pitch,
-                ..last.rect
-            },
-            start: last.start + i as f32 * last.rect.height,
-            ..last
-        };
         // The top of the box in the content of the container, and its column.
         let top = columns[k].start + (f.rect.y - columns[k].rect.y);
         if last.overflows && last.rect.height > 0.0 {
-            let mut i = 1;
-            while extra(i).start <= top + 0.01 && i < 1000 {
-                columns.push(extra(i));
-                i += 1;
+            while extra(columns.len() - n + 1).start <= top + 0.01 && columns.len() < n + 1000 {
+                columns.push(extra(columns.len() - n + 1));
             }
         }
         let Some(mut j) = columns
@@ -655,7 +667,7 @@ impl Engine<'_> {
 
     /// The containing block box of absolutely positioned box `id`: its nearest
     /// positioned ancestor that is not inline.
-    fn containing_box(&self, id: BoxId) -> Option<BoxId> {
+    pub(super) fn containing_box(&self, id: BoxId) -> Option<BoxId> {
         let mut cur = self.tree.get(id).parent;
         let mut positioned = false;
         while let Some(a) = cur {
@@ -737,7 +749,12 @@ impl Engine<'_> {
 
     /// Lays out an absolutely positioned box in the containing block `cb` (a padding
     /// box) with the static position `static_pos`; returns its fragment in place.
-    fn place_absolute(&mut self, id: BoxId, cb: Rect, static_pos: (f32, f32)) -> Fragment {
+    pub(super) fn place_absolute(
+        &mut self,
+        id: BoxId,
+        cb: Rect,
+        static_pos: (f32, f32),
+    ) -> Fragment {
         let b = self.tree.get(id);
         let s = b.style.clone();
         let replaced = matches!(b.kind, BoxKind::Replaced(_));
