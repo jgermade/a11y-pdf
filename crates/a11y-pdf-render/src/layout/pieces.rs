@@ -808,7 +808,18 @@ impl Engine<'_> {
                 // Content pushed down makes the piece taller: the items that were as
                 // tall as it (stretched) grow with it.
                 let end = piece.height - cut;
-                let grown = bottom_of(&rest);
+                // (The bottom margins of row flex items are part of their line.)
+                let margin = |f: &Fragment| {
+                    if side_by_side && matches!(f.kind, FragmentKind::Box) {
+                        super::lpa(&self.tree.get(f.id).style.margin_bottom, 0.0).unwrap_or(0.0)
+                    } else {
+                        0.0
+                    }
+                };
+                let grown = rest
+                    .iter()
+                    .map(|f| f.rect.y + f.rect.height + margin(f))
+                    .fold(0.0, f32::max);
                 if !grow {
                     for (f, e) in rest.iter_mut().zip(ends) {
                         f.rect.height = (e - f.rect.y).max(0.0);
@@ -819,12 +830,15 @@ impl Engine<'_> {
                     // centered ones half as far.
                     for (f, e) in rest.iter_mut().zip(ends) {
                         // (The items whose own content grew the line are already there.)
-                        if f.rect.y + f.rect.height >= grown - 0.01 {
+                        let m = margin(f);
+                        if f.rect.y + f.rect.height + m >= grown - 0.01 {
                             continue;
                         }
-                        if (f.rect.y + f.rect.height - end).abs() < 0.01 || (e - end).abs() < 0.01 {
+                        if (f.rect.y + f.rect.height + m - end).abs() < 0.01
+                            || (e + m - end).abs() < 0.01
+                        {
                             match self.line_align(f.id) {
-                                LineAlign::Stretch => f.rect.height = grown - f.rect.y,
+                                LineAlign::Stretch => f.rect.height = grown - m - f.rect.y,
                                 LineAlign::End => f.translate(0.0, grown - end),
                                 LineAlign::Center => f.translate(0.0, (grown - end) / 2.0),
                                 LineAlign::Start => {}

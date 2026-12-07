@@ -1242,8 +1242,15 @@ impl Engine<'_> {
                 .iter()
                 .find_map(|f| self.item_break(flow, f, true));
         }
+        // (Pieces of placeholders alone, of absolutely positioned children, come
+        // before the first line without being one.)
         let before = pieces
-            .first_mut()
+            .iter_mut()
+            .find(|p| {
+                p.fragments
+                    .iter()
+                    .any(|f| !matches!(f.kind, FragmentKind::Placeholder))
+            })
             .and_then(|p| p.break_before.take())
             .filter(|_| !flow.forces(s.break_before))
             .unwrap_or(s.break_before);
