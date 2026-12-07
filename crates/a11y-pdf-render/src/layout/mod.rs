@@ -894,6 +894,22 @@ impl Flow<'_> {
             };
             let mut children = std::mem::take(&mut open.children);
             children.extend(closed.take());
+            // Monolithic content at the start of the box's fragment that overflows the
+            // fragmentainer (it could not move on) extends the fragment to its end.
+            let head = start
+                + if open.continues_before {
+                    open.clone.map_or(0.0, |c| c.0)
+                } else {
+                    open.top_edge
+                }
+                + 0.01;
+            y = children
+                .iter()
+                .filter(|c| {
+                    matches!(c.kind, FragmentKind::Box) && !c.continues_after && c.rect.y <= head
+                })
+                .map(|c| c.rect.y + c.rect.height)
+                .fold(y, f32::max);
             // A cloned box ends with its bottom edge, below its content.
             let (clone_top, clone_bottom) = open.clone.unwrap_or_default();
             let end = y + clone_bottom;
