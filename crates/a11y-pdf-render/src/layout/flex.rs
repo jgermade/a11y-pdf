@@ -1282,7 +1282,11 @@ impl Engine<'_> {
         } else {
             (pieces, bottom)
         };
-        let foot = if clone.is_some() {
+        // (Free space at the end of a container of fixed height is between the last
+        // piece and the bottom edge: the edge does not go along with the piece.)
+        let foot = if clone.is_some()
+            || (!matches!(s.height, LengthPercentageAuto::Auto) && height - bottom > 0.01)
+        {
             0.0
         } else {
             h.border.bottom + h.padding.bottom

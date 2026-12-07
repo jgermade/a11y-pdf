@@ -61,6 +61,13 @@ fn has_whole_box(fragments: &[Fragment]) -> bool {
     })
 }
 
+/// Whether a line of text is among the fragments.
+fn has_line(fragments: &[Fragment]) -> bool {
+    fragments
+        .iter()
+        .any(|f| matches!(f.kind, FragmentKind::Line { .. }) || has_line(&f.children))
+}
+
 /// The border box of a fragment list: its height from 0.
 pub(super) fn bottom_of(fragments: &[Fragment]) -> f32 {
     fragments
@@ -712,9 +719,19 @@ impl Engine<'_> {
                     (first, rest) = splitter.split(piece.fragments.clone(), cut);
                 }
                 let has_leaf = |f: &[Fragment]| splitter.has_leaf(f);
-                // (Empty boxes that end before the cut fit too.)
+                // (Empty boxes that end before the cut fit too. A line of side by side
+                // items without text starts here unless one of them avoids breaks
+                // inside: the items that do not fit move down alone, as Blink does.)
+                let item_splits = side_by_side
+                    && cut > 0.01
+                    && !has_line(&piece.fragments)
+                    && piece.fragments.iter().all(|f| {
+                        matches!(f.kind, FragmentKind::Box)
+                            && matches!(self.tree.get(f.id).style.break_inside, BreakInside::Auto)
+                    });
                 if !has_leaf(&first)
                     && !(boxes_only && cut > 0.01)
+                    && !item_splits
                     && !(fresh && has_whole_box(&first))
                 {
                     if fresh {
