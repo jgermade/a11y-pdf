@@ -856,6 +856,17 @@ impl Flow<'_> {
         self.limit - self.y
     }
 
+    /// The height of the next, taller, row of columns when this column (not the first)
+    /// of a nested multicol is cut short by the outer fragmentainer: content that does
+    /// not fit here can move on to it.
+    fn taller_row(&self) -> Option<f32> {
+        self.columns
+            .as_ref()
+            .filter(|c| c.inset && !self.pages.is_empty() && self.pages.len() < c.count)
+            .map(|c| c.rest)
+            .filter(|&rest| self.geometry.content_height() < rest - 0.01)
+    }
+
     /// Ends the page: closes every open box (continuing after) and reopens them on a
     /// new page.
     fn page_break(&mut self, page_rules: &[PageRule]) {
@@ -2359,16 +2370,10 @@ impl Engine<'_> {
                 }
             }
         }
-        // (Also at the top of a short column: the content can move on to a taller one.)
-        let short_column = |flow: &Flow| {
-            flow.columns
-                .as_ref()
-                .is_some_and(|c| c.inset && flow.pages.len() < c.count)
-                && flow.geometry.content_height() < fragmentainer - 0.01
-                // (Not from the first column: whether the container moves on is
-                // decided at its start.)
-                && !flow.pages.is_empty()
-        };
+        // (Also at the top of a short column: the content can move on to a taller one.
+        // Not from the first column: whether the container moves on is decided at its
+        // start.)
+        let short_column = |flow: &Flow| flow.taller_row().is_some();
         if flow.fragmentable && (flow.placed || short_column(flow)) && slice.is_none() {
             let avoid_inside = !matches!(s.break_inside, BreakInside::Auto);
             let avoid_after = next.is_some_and(|n| self.avoids_break_between(id, n));
@@ -3210,7 +3215,23 @@ impl Engine<'_> {
                             0
                         };
                     }
-                    if take == 0 && !flow.placed {
+                    // (At the top of a short column, lines that keep `orphans` in the
+                    // next, taller, row move on to it.)
+                    let wanted = orphans.min(n - i);
+                    // (Not when a worse break is already made in this container:
+                    // giving way on `orphans` too costs nothing more.)
+                    let taller = take == 0
+                        && !flow.placed
+                        && flow.violations == 0
+                        && !flow
+                            .pages
+                            .iter()
+                            .flat_map(|p| &p.fragments)
+                            .any(|f| multicol::avoided(self.tree, f) > 0)
+                        && flow
+                            .taller_row()
+                            .is_some_and(|row| heights[..wanted].iter().sum::<f32>() <= row + 0.01);
+                    if take == 0 && !flow.placed && !taller {
                         // Nothing else can be done on an empty page.
                         take = fit.max(1);
                         if take < n - i {

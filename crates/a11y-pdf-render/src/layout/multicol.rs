@@ -699,8 +699,15 @@ impl Engine<'_> {
             // With a `column-height`, every row has it.
             let height = if let Some(h) = column_height {
                 h
-            } else if r == last {
+            } else if r == last
+                && (balance || row.len() < 2 || !columns.geometry(r * count).height.is_finite())
+            {
                 content_bottom(&row).max(if r == 0 { oof } else { 0.0 })
+            } else if r == last {
+                // (Filled in turn, content that went on past the first column filled
+                // it: the row is as tall as its columns.)
+                let h = columns.geometry(r * count).height;
+                content_bottom(&row).max(h)
             } else {
                 columns.geometry(r * count).height
             };
@@ -900,17 +907,6 @@ impl Engine<'_> {
         let regions = std::mem::take(&mut flow.regions);
         let mut pages = flow.finish();
         // Breaks inside boxes that avoid them count against the balanced height too.
-        fn avoided(tree: &crate::boxes::BoxTree, f: &Fragment) -> u32 {
-            let own = u32::from(
-                matches!(f.kind, FragmentKind::Box)
-                    && f.continues_after
-                    && !matches!(
-                        tree.get(f.id).style.break_inside,
-                        crate::style::properties::BreakInside::Auto
-                    ),
-            );
-            own + f.children.iter().map(|c| avoided(tree, c)).sum::<u32>()
-        }
         violations += pages
             .iter()
             .flat_map(|p| &p.fragments)
@@ -930,6 +926,19 @@ impl Engine<'_> {
             regions,
         }
     }
+}
+
+/// The breaks inside boxes that avoid them, in `f` and its descendants.
+pub(super) fn avoided(tree: &crate::boxes::BoxTree, f: &Fragment) -> u32 {
+    let own = u32::from(
+        matches!(f.kind, FragmentKind::Box)
+            && f.continues_after
+            && !matches!(
+                tree.get(f.id).style.break_inside,
+                crate::style::properties::BreakInside::Auto
+            ),
+    );
+    own + f.children.iter().map(|c| avoided(tree, c)).sum::<u32>()
 }
 
 /// Removes the fragments of boxes that clip their overflow in the block direction
