@@ -1060,6 +1060,37 @@ impl Engine<'_> {
         // Forced breaks before and after items apply between the pieces (flex lines,
         // grid rows) they start and end; those of the first piece apply before the
         // container (CSS Flexbox 1, section 12).
+        // The flex line of each item of a multi-line row container: a new line starts
+        // where an item is not after the previous one on the main axis.
+        let row = matches!(
+            s.flex_direction,
+            FlexDirection::Row | FlexDirection::RowReverse
+        );
+        let line_of: HashMap<BoxId, usize> =
+            if b_kind == BoxKind::Flex && row && !matches!(s.flex_wrap, FlexWrap::Nowrap) {
+                let reverse = s.flex_direction == FlexDirection::RowReverse;
+                let mut line = 0;
+                let mut last: Option<f32> = None;
+                items
+                    .iter()
+                    .filter(|f| matches!(f.kind, FragmentKind::Box))
+                    .map(|f| {
+                        if let Some(x) = last
+                            && (if reverse {
+                                f.rect.x >= x - 0.01
+                            } else {
+                                f.rect.x <= x + 0.01
+                            })
+                        {
+                            line += 1;
+                        }
+                        last = Some(f.rect.x);
+                        (f.id, line)
+                    })
+                    .collect()
+            } else {
+                HashMap::new()
+            };
         let (mut pieces, bottom) = match rows {
             Some(rows) if !rows.is_empty() => grid_pieces(items, &rows, head),
             _ => pieces(items, head),
@@ -1067,6 +1098,19 @@ impl Engine<'_> {
         if matches!(b_kind, BoxKind::Flex) && matches!(s.flex_wrap, FlexWrap::Nowrap) {
             for p in &mut pieces {
                 p.keep_gap = true;
+            }
+        } else if !line_of.is_empty() {
+            // The space before a piece of a line that started in an earlier piece is
+            // free space inside that line.
+            let mut seen = std::collections::HashSet::new();
+            for p in &mut pieces {
+                let lines: Vec<usize> = p
+                    .fragments
+                    .iter()
+                    .filter_map(|f| line_of.get(&f.id).copied())
+                    .collect();
+                p.keep_gap = lines.iter().any(|l| seen.contains(l));
+                seen.extend(lines);
             }
         }
         let mut after = None;
@@ -1199,6 +1243,23 @@ impl Engine<'_> {
             let used = open.consumed + (flow.y - start);
             if used > height + 0.01 {
                 flow.y = (flow.y - (used - height)).max(start);
+            }
+        }
+        // Free space truncated at breaks does not make a container of fixed height
+        // shorter: it keeps its height, across fragmentainers.
+        if flow.fragmentable
+            && !matches!(s.height, LengthPercentageAuto::Auto)
+            && let Some(open) = flow.stack.last()
+            && let Some(start) = open.start
+        {
+            let mut missing = height - (open.consumed + (flow.y - start));
+            while missing > 0.01 && flow.y + missing > flow.limit + 0.01 {
+                missing -= flow.remaining();
+                flow.y = flow.limit;
+                flow.page_break(self.page_rules);
+            }
+            if missing > 0.01 {
+                flow.y += missing;
             }
         }
 
