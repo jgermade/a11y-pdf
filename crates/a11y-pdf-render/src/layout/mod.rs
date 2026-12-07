@@ -205,6 +205,7 @@ pub fn layout_document(
     .0;
     engine.icb_height = geometry.content_height();
     let mut flow = Flow::new(geometry.clone(), true);
+    flow.tree = Some(tree);
     flow.root_style = root_style;
     flow.name = name.clone();
     flow.next_name = name;
@@ -422,6 +423,8 @@ struct PlacedFloat {
 /// context, and the depth of the open box it belongs to.
 struct FloatRest {
     parts: std::collections::VecDeque<Vec<Fragment>>,
+    /// Whether a part taller than the room where it continues breaks there.
+    split: bool,
     /// Whether it is a float, which content wraps around; otherwise overflow, which
     /// takes no room.
     exclusion: bool,
@@ -486,7 +489,9 @@ struct Resize {
 const MAX_FRAGMENTAINERS: usize = 5000;
 
 /// The fragmentainer state: pages being filled.
-struct Flow {
+struct Flow<'t> {
+    /// The box tree, for splitting the floats that continue in a fragmentainer.
+    tree: Option<&'t BoxTree>,
     fragmentable: bool,
     pages: Vec<Page>,
     geometry: PageGeometry,
@@ -540,7 +545,7 @@ struct Flow {
     regions: Vec<multicol::Region>,
 }
 
-impl Flow {
+impl Flow<'_> {
     /// The page area height of the page after the current one.
     fn next_page_height(&self, page_rules: &[PageRule]) -> f32 {
         if let Some(c) = &self.columns {
@@ -598,6 +603,7 @@ impl Flow {
         let footnote_x = geometry.area_left();
         let resolved_width = geometry.content_width();
         Flow {
+            tree: None,
             fragmentable,
             pages: Vec::new(),
             geometry,
@@ -1014,6 +1020,33 @@ impl Flow {
             } else {
                 self.y
             };
+            // A part that does not fit breaks: its rest goes on in the next one.
+            let room = self.limit - top;
+            if rest.split
+                && let Some(tree) = self.tree
+                && self.fragmentable
+                && room > 0.0
+                && room.is_finite()
+                && pieces::bottom_of(&part) > room + 0.01
+            {
+                let sp = pieces::Splitter {
+                    tree,
+                    page: room,
+                    full: self.geometry.content_height(),
+                    strict: true,
+                    slice_tall: self.columns.is_none(),
+                    at_top: true,
+                };
+                let (a, b) = sp.split(part, room);
+                if !b.is_empty() {
+                    let mut b = b;
+                    for f in &mut b {
+                        f.translate(0.0, -room);
+                    }
+                    rest.parts.push_front(b);
+                }
+                part = a;
+            }
             for f in &mut part {
                 f.translate(0.0, top);
             }
@@ -1883,32 +1916,13 @@ impl Engine<'_> {
                 || first.iter().all(|f| !f.continues_after)
                 || (!sp.has_leaf(&first) && sp.has_leaf(&rest))
             {
-                let page = flow.next_page_height(self.page_rules);
+                // (It is split where it continues, in the room there: see
+                // `Flow::page_break`.)
                 fragment.translate(x, -fragment.rect.y);
-                let mut parts = std::collections::VecDeque::new();
-                let mut rest = vec![fragment];
-                let mut guard = 0;
-                while !whole && h > page + 0.01 && page > 0.0 && guard < MAX_FRAGMENTAINERS {
-                    guard += 1;
-                    let (a, mut b) = pieces::Splitter {
-                        page,
-                        full: page,
-                        at_top: true,
-                        ..sp
-                    }
-                    .split(rest, page);
-                    parts.push_back(a);
-                    sp.normalize_rest(&mut b, page);
-                    rest = b;
-                    if rest.is_empty() || pieces::bottom_of(&rest) <= page + 0.01 {
-                        break;
-                    }
-                }
-                if !rest.is_empty() {
-                    parts.push_back(rest);
-                }
+                let parts = std::collections::VecDeque::from([vec![fragment]]);
                 flow.float_rests.push(FloatRest {
                     parts,
+                    split: !whole,
                     exclusion: true,
                     pushed: true,
                     left,
@@ -1933,27 +1947,17 @@ impl Engine<'_> {
         if !whole && next_exists && !fits(flow, y) && flow.limit.is_finite() {
             // It breaks inside: the parts below the break continue in the next
             // fragmentainers (CSS Fragmentation 3, section 4.1), taken as tall as this one.
+            // (The rest is split where it continues, in the room there.)
             let sp = splitter(flow);
-            let height = flow.geometry.content_height();
-            let mut cut = flow.limit;
+            let cut = flow.limit;
             let (first, mut rest) = sp.split(current, cut);
             current = first;
             bottom = cut;
-            let mut guard = 0;
-            while !rest.is_empty() && guard < MAX_FRAGMENTAINERS {
-                guard += 1;
+            if !rest.is_empty() {
                 for f in &mut rest {
                     f.translate(0.0, -cut);
                 }
-                cut = height;
-                if pieces::bottom_of(&rest) <= cut + 0.01 || height <= 0.0 {
-                    parts.push_back(rest);
-                    break;
-                }
-                let sp = pieces::Splitter { at_top: true, ..sp };
-                let (a, b) = sp.split(rest, cut);
-                parts.push_back(a);
-                rest = b;
+                parts.push_back(rest);
             }
         }
         for f in current {
@@ -1970,6 +1974,7 @@ impl Engine<'_> {
         if !parts.is_empty() {
             flow.float_rests.push(FloatRest {
                 parts,
+                split: true,
                 exclusion: true,
                 pushed: false,
                 left,
@@ -2142,6 +2147,7 @@ impl Engine<'_> {
         if !parts.is_empty() {
             flow.float_rests.push(FloatRest {
                 parts,
+                split: false,
                 exclusion: false,
                 pushed: false,
                 left: true,
@@ -2192,6 +2198,7 @@ impl Engine<'_> {
         if !parts.is_empty() {
             flow.float_rests.push(FloatRest {
                 parts,
+                split: false,
                 exclusion: false,
                 pushed: false,
                 left: true,

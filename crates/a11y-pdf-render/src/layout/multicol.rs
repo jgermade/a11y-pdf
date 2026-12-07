@@ -839,6 +839,7 @@ impl Engine<'_> {
 
     fn column_pages(&mut self, id: BoxId, content: Content, columns: Columns) -> ColumnFlow {
         let mut flow = Flow::new(columns.geometry(0), true);
+        flow.tree = Some(self.tree);
         flow.columns = Some(columns);
         let width = columns.width;
         match content {
