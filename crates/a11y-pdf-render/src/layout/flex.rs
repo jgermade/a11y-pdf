@@ -777,13 +777,13 @@ fn lined_pieces(
     for (top, bottom, mut group) in out {
         // Items above the previous piece's end (negative margins) overflow the piece
         // upwards instead of moving the rest down.
-        let start = top.max(previous).min(bottom);
+        let start = top.max(previous);
         for f in &mut group {
             f.translate(0.0, -start);
         }
         result.push(Piece {
             gap_before: (start - previous).max(0.0),
-            height: bottom - start,
+            height: (bottom - start).max(0.0),
             fragments: group,
             break_before: None,
             avoid_before: false,
@@ -1197,6 +1197,26 @@ impl Engine<'_> {
                         (f.id, line)
                     })
                     .collect()
+            } else if b_kind == BoxKind::Flex && !row && matches!(s.flex_wrap, FlexWrap::Nowrap) {
+                // A single column line: a forced break between two items starts a
+                // piece, even where the item overlaps the ones before (negative
+                // margins).
+                let mut line = 0;
+                let mut prev: Option<BoxId> = None;
+                items
+                    .iter()
+                    .filter(|f| matches!(f.kind, FragmentKind::Box))
+                    .map(|f| {
+                        if let Some(p) = prev
+                            && (self.edge_break(flow, p, true).is_some()
+                                || self.edge_break(flow, f.id, false).is_some())
+                        {
+                            line += 1;
+                        }
+                        prev = Some(f.id);
+                        (f.id, line)
+                    })
+                    .collect()
             } else {
                 HashMap::new()
             };
@@ -1285,6 +1305,16 @@ impl Engine<'_> {
             }
         }
         let clone = cloned_edges(&s, &h);
+        // (Forced breaks in the content that overflows the container do not count.)
+        let forced_inside = {
+            let mut y = head;
+            pieces.iter().any(|p| {
+                y += p.gap_before;
+                let inside = p.break_before.is_some() && y < height - 0.01;
+                y += p.height;
+                inside
+            })
+        };
         flow.push_open(Open {
             id,
             x,
@@ -1296,7 +1326,14 @@ impl Engine<'_> {
             resize: None,
             clone,
             breaks: 0,
-            cap: None,
+            // A fixed height (`height` or `max-height`): content past it overflows, and
+            // the container's fragments end there.
+            // (A forced break inside makes a fragment that fills its fragmentainer.)
+            cap: (clone.is_none()
+                && !forced_inside
+                && (!matches!(s.height, LengthPercentageAuto::Auto)
+                    || !matches!(s.max_height, MaxSize::None)))
+            .then(|| (height - head - h.border.bottom - h.padding.bottom).max(0.0)),
             top_edge: 0.0,
         });
         flow.resolve_margin();
