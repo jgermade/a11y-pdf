@@ -861,15 +861,47 @@ impl Engine<'_> {
         }
         let violations = flow.violations;
         let regions = std::mem::take(&mut flow.regions);
+        let mut pages = flow.finish();
+        // Content that overflows a box that clips it, past the end of the box, takes no
+        // columns: the box ended in an earlier one.
+        for p in &mut pages {
+            drop_clipped(self.tree, &mut p.fragments);
+        }
+        while pages.len() > 1 && pages.last().is_some_and(|p| p.fragments.is_empty()) {
+            pages.pop();
+        }
         ColumnFlow {
-            pages: flow.finish(),
+            pages,
             violations,
             regions,
         }
     }
 }
 
-/// The bottom of the content of the columns: the lowest fragment edge.
+/// Removes the fragments of boxes that clip their overflow in the block direction
+/// after the box has ended (empty continuations holding only overflow).
+fn drop_clipped(tree: &crate::boxes::BoxTree, fragments: &mut Vec<Fragment>) {
+    fragments.retain(|f| {
+        let s = &tree.get(f.id).style;
+        // (An auto height grows with the overflow of its children: a continuation
+        // that holds only ended children is overflow too.)
+        let only_overflow = f.rect.height < 0.01
+            || !f.children.is_empty()
+                && f.children.iter().all(|c| {
+                    matches!(c.kind, FragmentKind::Box)
+                        && c.continues_before
+                        && c.rect.height < 0.01
+                });
+        !(matches!(f.kind, FragmentKind::Box)
+            && f.continues_before
+            && only_overflow
+            && (s.overflow_y.clips() || s.contain.paint))
+    });
+    for f in fragments.iter_mut() {
+        drop_clipped(tree, &mut f.children);
+    }
+}
+
 /// The placeholders of absolutely positioned boxes in `f`, with the column `i`.
 fn placeholders(f: &Fragment, i: usize, out: &mut Vec<(usize, BoxId, f32, f32)>) {
     if matches!(f.kind, FragmentKind::Placeholder) {
@@ -896,6 +928,7 @@ fn box_heights(f: &Fragment, id: BoxId) -> f32 {
     f.children.iter().map(|c| box_heights(c, id)).sum()
 }
 
+/// The bottom of the content of the columns: the lowest fragment edge.
 fn content_bottom(pages: &[Page]) -> f32 {
     fn bottom(f: &Fragment) -> f32 {
         f.children

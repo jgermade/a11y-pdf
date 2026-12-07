@@ -168,6 +168,8 @@ fn write(
         slices: background_slices(tree, &layout.pages),
         transformed: HashMap::new(),
         applied: Vec::new(),
+        clippers: HashMap::new(),
+        applied_clips: Vec::new(),
     };
     let (canvas, canvas_image, canvas_box) = canvas_background(doc, tree);
     painter.canvas_box = canvas_box;
@@ -725,6 +727,51 @@ struct Painter<'a, 't> {
     transformed: HashMap<BoxId, Vec<crate::layout::Rect>>,
     /// The boxes whose transform is applied to what is being painted.
     applied: Vec<BoxId>,
+    /// The fragments (without children) on this page of each box that clips.
+    clippers: HashMap<BoxId, Vec<Fragment>>,
+    /// The boxes whose clip is applied to what is being painted.
+    applied_clips: Vec<BoxId>,
+}
+
+/// The clip of a fragment of a box that clips its overflow (`overflow` other than
+/// `visible`, paint containment): its padding box, on the axes it clips.
+fn clip_path(s: &ComputedStyle, f: &Fragment) -> Option<krilla::geom::Path> {
+    let (clip_x, clip_y) = (
+        s.overflow_x.clips() || s.contain.paint,
+        s.overflow_y.clips() || s.contain.paint,
+    );
+    if !clip_x && !clip_y {
+        return None;
+    }
+    let border = border_widths(s);
+    let r = f.rect;
+    let far = 1.0e6;
+    let (x, w) = if clip_x {
+        (r.x + border.left, r.width - border.left - border.right)
+    } else {
+        (r.x - far, r.width + 2.0 * far)
+    };
+    let (y, h) = if clip_y {
+        let clone = cloned(s, f);
+        let top = if f.continues_before && !clone {
+            0.0
+        } else {
+            border.top
+        };
+        let bottom = if f.continues_after && !clone {
+            0.0
+        } else {
+            border.bottom
+        };
+        (r.y + top, r.height - top - bottom)
+    } else {
+        (r.y - far, r.height + 2.0 * far)
+    };
+    // An empty box still paints its content, clipped away: text hidden this way
+    // (visually hidden text for screen readers) stays in the tagged content.
+    let mut pb = PathBuilder::new();
+    pb.push_rect(KRect::from_xywh(x, y, w.max(0.001), h.max(0.001))?);
+    pb.finish()
 }
 
 /// The transform of box style `s` for its fragment at `r`, if it has one to paint
@@ -865,9 +912,30 @@ impl Painter<'_, '_> {
                 find(tree, c, out);
             }
         }
+        fn clippers(tree: &BoxTree, f: &Fragment, out: &mut HashMap<BoxId, Vec<Fragment>>) {
+            if matches!(f.kind, FragmentKind::Box)
+                && tree.root != Some(f.id)
+                && clip_path(&tree.get(f.id).style, f).is_some()
+            {
+                out.entry(f.id).or_default().push(Fragment {
+                    id: f.id,
+                    rect: f.rect,
+                    kind: FragmentKind::Box,
+                    children: Vec::new(),
+                    continues_before: f.continues_before,
+                    continues_after: f.continues_after,
+                    repeated: f.repeated,
+                });
+            }
+            for c in &f.children {
+                clippers(tree, c, out);
+            }
+        }
         self.transformed.clear();
+        self.clippers.clear();
         for f in fragments {
             find(self.tree, f, &mut self.transformed);
+            clippers(self.tree, f, &mut self.clippers);
         }
         let mut layers = Vec::new();
         for f in fragments {
@@ -890,6 +958,32 @@ impl Painter<'_, '_> {
         self.paint_layers(surface, &layers, false);
     }
 
+    /// The box whose padding box is the containing block of layer box `id` (its parent
+    /// for floats and relatively positioned boxes); `None` for the page.
+    fn containing_box(&self, id: BoxId) -> Option<BoxId> {
+        let s = &self.tree.get(id).style;
+        let parent = self.tree.get(id).parent;
+        match s.position {
+            Position::Absolute | Position::Fixed => {
+                let fixed = s.position == Position::Fixed;
+                let mut cur = parent;
+                while let Some(a) = cur {
+                    let st = &self.tree.get(a).style;
+                    if if fixed {
+                        st.contains_fixed()
+                    } else {
+                        st.contains_positioned()
+                    } {
+                        return Some(a);
+                    }
+                    cur = self.tree.get(a).parent;
+                }
+                None
+            }
+            _ => parent,
+        }
+    }
+
     /// Paints the layers below (`negative`) or above the normal flow.
     fn paint_layers(&mut self, surface: &mut Surface, layers: &[Layer], negative: bool) {
         let mut order: Vec<&Layer> = layers
@@ -904,27 +998,27 @@ impl Painter<'_, '_> {
             self.collapsed = false;
             // The transforms of its ancestors, when it is painted apart from them.
             let mut chain = Vec::new();
+            // (The fragments of its ancestors in the same column: the nearest ones.)
+            let at = l.fragment.rect;
+            let near = |r: &crate::layout::Rect| {
+                let dx = if at.x + at.width < r.x {
+                    r.x - at.x - at.width
+                } else if at.x > r.x + r.width {
+                    at.x - r.x - r.width
+                } else {
+                    0.0
+                };
+                let dy = if at.y > r.y + r.height {
+                    at.y - r.y - r.height
+                } else if at.y + at.height < r.y {
+                    r.y - at.y - at.height
+                } else {
+                    0.0
+                };
+                dx * 1000.0 + dy
+            };
             let mut cur = self.tree.get(l.fragment.id).parent;
             while let Some(a) = cur {
-                // (Its fragment in the same column: the nearest one.)
-                let at = l.fragment.rect;
-                let near = |r: &crate::layout::Rect| {
-                    let dx = if at.x + at.width < r.x {
-                        r.x - at.x - at.width
-                    } else if at.x > r.x + r.width {
-                        at.x - r.x - r.width
-                    } else {
-                        0.0
-                    };
-                    let dy = if at.y > r.y + r.height {
-                        at.y - r.y - r.height
-                    } else if at.y + at.height < r.y {
-                        r.y - at.y - at.height
-                    } else {
-                        0.0
-                    };
-                    dx * 1000.0 + dy
-                };
                 let rect = self
                     .transformed
                     .get(&a)
@@ -941,7 +1035,34 @@ impl Painter<'_, '_> {
                 surface.push_transform(t);
                 self.applied.push(*a);
             }
+            // The clips of the boxes around its containing block.
+            let mut clips = Vec::new();
+            let mut cur = self.containing_box(l.fragment.id);
+            while let Some(a) = cur {
+                if !self.applied_clips.contains(&a)
+                    && let Some(path) = self.clippers.get(&a).and_then(|v| {
+                        // (Only in a column where it has a fragment.)
+                        v.iter()
+                            .filter(|f| {
+                                f.rect.x < at.x + at.width && at.x < f.rect.x + f.rect.width
+                            })
+                            .min_by(|p, q| near(&p.rect).total_cmp(&near(&q.rect)))
+                            .and_then(|f| clip_path(&self.tree.get(a).style, f))
+                    })
+                {
+                    clips.push((a, path));
+                }
+                cur = self.tree.get(a).parent;
+            }
+            for (a, path) in clips.iter().rev() {
+                surface.push_clip_path(path, &krilla::paint::FillRule::NonZero);
+                self.applied_clips.push(*a);
+            }
             self.paint_layer(surface, l.fragment, l.cb_width);
+            for _ in &clips {
+                surface.pop();
+                self.applied_clips.pop();
+            }
             for _ in &chain {
                 surface.pop();
                 self.applied.pop();
@@ -1111,42 +1232,10 @@ impl Painter<'_, '_> {
             && b.parent
                 .is_some_and(|p| self.tree.root != Some(p) || b.kind != BoxKind::Block)
             && (clip_x || clip_y);
-        let clip = clip
-            .then(|| {
-                let border = border_widths(s);
-                let r = f.rect;
-                let far = 1.0e6;
-                let (x, w) = if clip_x {
-                    (r.x + border.left, r.width - border.left - border.right)
-                } else {
-                    (r.x - far, r.width + 2.0 * far)
-                };
-                let (y, h) = if clip_y {
-                    let clone = cloned(s, f);
-                    let top = if f.continues_before && !clone {
-                        0.0
-                    } else {
-                        border.top
-                    };
-                    let bottom = if f.continues_after && !clone {
-                        0.0
-                    } else {
-                        border.bottom
-                    };
-                    (r.y + top, r.height - top - bottom)
-                } else {
-                    (r.y - far, r.height + 2.0 * far)
-                };
-                // An empty box still paints its content, clipped away: text hidden this
-                // way (visually hidden text for screen readers) stays in the tagged
-                // content.
-                let mut pb = PathBuilder::new();
-                pb.push_rect(KRect::from_xywh(x, y, w.max(0.001), h.max(0.001))?);
-                pb.finish()
-            })
-            .flatten();
+        let clip = clip.then(|| clip_path(s, f)).flatten();
         if let Some(path) = &clip {
             surface.push_clip_path(path, &krilla::paint::FillRule::NonZero);
+            self.applied_clips.push(f.id);
         }
         for c in &f.children {
             if self.layer(c).is_none() {
@@ -1155,6 +1244,7 @@ impl Painter<'_, '_> {
         }
         if clip.is_some() {
             surface.pop();
+            self.applied_clips.pop();
         }
         if matches!(f.kind, FragmentKind::Box)
             && !self.artifact

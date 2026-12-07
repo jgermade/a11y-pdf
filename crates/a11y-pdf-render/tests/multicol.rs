@@ -508,3 +508,17 @@ fn column_rules_stop_at_the_end_of_the_outer_column() {
     }
     assert_eq!(heights, [100.0]);
 }
+
+#[test]
+fn overflow_past_a_clipping_box_takes_no_columns() {
+    // The box ends in the second column; what overflows it is clipped, so the columns
+    // after it stay empty and get no rules.
+    let html = r#"<div style="columns: 4; column-gap: 0; column-fill: auto; column-rule: 2px solid;
+        height: 50px; width: 200px">
+        <div id="c" style="overflow: clip"><div style="height: 100px"><div style="height: 300px"></div></div></div>
+        </div>"#;
+    let c = boxes(html, "c");
+    assert_eq!(c.len(), 2, "{c:?}");
+    let (_, _, layout) = run(html);
+    assert_eq!(column_rules(&layout), 1);
+}
