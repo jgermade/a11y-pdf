@@ -1606,6 +1606,40 @@ impl Engine<'_> {
     }
 
     /// Whether the box's children take part in an inline formatting context.
+    /// Whether the inline content of `id` makes only lines that are treated as
+    /// zero-height: collapsible white space, out-of-flow boxes and inline boxes with no
+    /// margin, border or padding on the inline axis.
+    fn phantom_lines(&self, id: BoxId) -> bool {
+        self.tree.get(id).children.iter().all(|&c| {
+            let b = self.tree.get(c);
+            if b.is_out_of_flow() {
+                return true;
+            }
+            match &b.kind {
+                BoxKind::Text(t) => {
+                    !b.style.white_space.preserves_spaces()
+                        && b.style.white_space != crate::style::properties::WhiteSpace::PreLine
+                        && t.chars()
+                            .all(|ch| matches!(ch, ' ' | '\t' | '\n' | '\r' | '\x0c'))
+                }
+                BoxKind::Inline => {
+                    let s = &b.style;
+                    let w = border_widths(s);
+                    let p = paddings(s, 0.0);
+                    let m = |v: &LengthPercentageAuto| lpa(v, 0.0).unwrap_or(0.0) != 0.0;
+                    w.left == 0.0
+                        && w.right == 0.0
+                        && p.left == 0.0
+                        && p.right == 0.0
+                        && !m(&s.margin_left)
+                        && !m(&s.margin_right)
+                        && self.phantom_lines(c)
+                }
+                _ => false,
+            }
+        })
+    }
+
     fn has_inline_content(&self, id: BoxId) -> bool {
         let b = self.tree.get(id);
         matches!(b.kind, BoxKind::Marker { .. })
@@ -2783,6 +2817,11 @@ impl Engine<'_> {
         anchors.reverse();
 
         let mut lines = paragraph.lines;
+        // Lines with nothing on them but collapsible white space and inline boxes
+        // without margins, borders or padding are as if absent (CSS 2.1 section 9.4.2).
+        if !matches!(self.tree.get(id).kind, BoxKind::Marker { .. }) && self.phantom_lines(id) {
+            lines.clear();
+        }
         // An outside marker alone (with white space at most), with blocks after it in
         // its list item, goes on the first line of the content that follows.
         let item = self.tree.get(id).parent;
