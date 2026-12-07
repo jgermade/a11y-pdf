@@ -1540,6 +1540,8 @@ impl Engine<'_> {
                     || !matches!(s.max_height, MaxSize::None)))
             .then(|| (height - head - h.border.bottom - h.padding.bottom).max(0.0)),
             top_edge: 0.0,
+            released: false,
+            clone_cap: None,
         });
         flow.resolve_margin();
         flow.y += head;

@@ -460,6 +460,11 @@ struct Open {
     cap: Option<f32>,
     /// Its top border and padding on its first fragment.
     top_edge: f32,
+    /// Whether the room kept for its cloned bottom edge was given back: a box of fixed
+    /// height that ends in this fragmentainer, which content overflowing it may fill.
+    released: bool,
+    /// With `box-decoration-break: clone` and a fixed height, its content-box height.
+    clone_cap: Option<f32>,
 }
 
 /// A footnote of a line: the text offset of its call, its fragments and its height.
@@ -902,11 +907,16 @@ impl Flow {
                     };
                     (y - content_top).min((cap - used).max(0.0))
                 }
-                None => y - start - clone_top,
+                // (A cloned box of fixed height ends with its content box.)
+                None => match open.clone_cap {
+                    Some(c) => (y - start - clone_top).min((c - open.consumed).max(0.0)),
+                    None => y - start - clone_top,
+                },
             };
-            let bottom = match open.cap {
-                Some(_) => content_top + placed.max(0.0),
-                None => end,
+            let bottom = match (open.cap, open.clone_cap) {
+                (Some(_), _) => content_top + placed.max(0.0),
+                (None, Some(_)) => start + clone_top + placed.max(0.0) + clone_bottom,
+                (None, None) => end,
             };
             closed = Some(Fragment {
                 id: open.id,
@@ -971,8 +981,12 @@ impl Flow {
             if open.start.is_some() {
                 open.start = Some(self.y);
                 open.continues_before = true;
-                // A cloned box starts with its top edge again.
-                if let Some((top, _)) = open.clone {
+                // A cloned box starts with its top edge again (unless its content box
+                // ended: only content overflowing it goes on).
+                let ended = open.clone_cap.is_some_and(|c| open.consumed >= c - 0.01);
+                if let Some((top, _)) = open.clone
+                    && !ended
+                {
                     self.y += top;
                 }
             }
@@ -984,6 +998,7 @@ impl Flow {
             self.y += edge;
             self.placed = true;
         }
+        self.release_fitting();
         // Floats split at the break continue at the top of the new fragmentainer.
         for mut rest in std::mem::take(&mut self.float_rests) {
             let Some(mut part) = rest.parts.pop_front() else {
@@ -1038,6 +1053,38 @@ impl Flow {
             self.reserved += bottom;
         }
         self.stack.push(open);
+        self.release_fitting();
+    }
+
+    /// Gives back the room kept for the cloned bottom edges of boxes of fixed height
+    /// that end in this fragmentainer: what overflows them may reach its end.
+    fn release_fitting(&mut self) {
+        if !self.fragmentable {
+            return;
+        }
+        let y = self.y;
+        let mut freed = 0.0;
+        for open in &mut self.stack {
+            let (Some((top, bottom)), Some(cap)) = (open.clone, open.clone_cap) else {
+                continue;
+            };
+            if open.released {
+                continue;
+            }
+            let (done, edge) = if open.start.is_some() && open.breaks > 0 {
+                (open.consumed, 0.0)
+            } else if open.start.is_none() && open.breaks == 0 {
+                (0.0, top)
+            } else {
+                continue;
+            };
+            if y + edge + (cap - done).max(0.0) + bottom <= self.limit + freed + bottom + 0.01 {
+                open.released = true;
+                freed += bottom;
+            }
+        }
+        self.limit += freed;
+        self.reserved -= freed;
     }
 
     /// Closes the innermost open box.
@@ -1045,6 +1092,7 @@ impl Flow {
         let open = self.stack.pop().expect("open box");
         if let Some((_, bottom)) = open.clone
             && self.fragmentable
+            && !open.released
         {
             self.limit += bottom;
             self.reserved -= bottom;
@@ -2342,7 +2390,7 @@ impl Engine<'_> {
         let content_x = x + h.border.left + h.padding.left;
         // The content-box height of a box whose height does not follow its content
         // (with `min-height`, `max-height` as for the used height below).
-        let cap = (last && s.box_decoration_break != BoxDecorationBreak::Clone)
+        let fixed = last
             .then(|| {
                 let edges = h.border.top + h.padding.top + h.border.bottom + h.padding.bottom;
                 let content = |v: f32| match s.box_sizing {
@@ -2361,6 +2409,10 @@ impl Engine<'_> {
                 }
             })
             .flatten();
+        let cloned = s.box_decoration_break == BoxDecorationBreak::Clone;
+        let cap = fixed.filter(|_| !cloned);
+        // (A cloned box of fixed content height, for the room its bottom edge keeps.)
+        let clone_cap = fixed.filter(|_| cloned && s.box_sizing == BoxSizing::ContentBox);
         if let Some(cap) = cap
             && flow.fragmentable
             && first
@@ -2389,6 +2441,8 @@ impl Engine<'_> {
             breaks: 0,
             cap,
             top_edge,
+            released: false,
+            clone_cap,
         });
         let depth = flow.stack.len() - 1;
         let outer_bfc = bfc_root.then(|| flow.enter_bfc());
@@ -2535,7 +2589,8 @@ impl Engine<'_> {
             };
             // (What earlier fragments consumed counts from the box's top, with its top
             // border and padding.)
-            let content_so_far = if continued {
+            // (A cloned box's consumed height leaves its top edges out already.)
+            let content_so_far = if continued && clone_top == 0.0 {
                 (consumed - top_edge).max(0.0)
             } else {
                 consumed

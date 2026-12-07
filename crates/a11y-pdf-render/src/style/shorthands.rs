@@ -83,6 +83,43 @@ pub fn expand(name: &str, value: &str) -> Option<Vec<(String, String)>> {
                 (format!("{prop}-{}", sides[1]), b),
             ]
         }
+        "border-block-start" | "border-block-end" | "border-inline-start" | "border-inline-end" => {
+            border_side(
+                &format!("border-{}", logical_side(name)?),
+                &parts,
+                global,
+                value,
+            )?
+        }
+        _ if name.starts_with("border-")
+            && (name.starts_with("border-block-") || name.starts_with("border-inline-"))
+            && (name.ends_with("-width")
+                || name.ends_with("-style")
+                || name.ends_with("-color")) =>
+        {
+            let (side, part) = name.rsplit_once('-').expect("hyphenated name");
+            match logical_side(side) {
+                Some(physical) => vec![(format!("border-{physical}-{part}"), value.into())],
+                // `border-block-width` and the like: both sides.
+                None => {
+                    let sides = if side == "border-block" {
+                        ["top", "bottom"]
+                    } else if side == "border-inline" {
+                        ["left", "right"]
+                    } else {
+                        return None;
+                    };
+                    let (a, b) = match parts.as_slice() {
+                        [a, b] => (a.clone(), b.clone()),
+                        _ => (value.to_owned(), value.to_owned()),
+                    };
+                    vec![
+                        (format!("border-{}-{part}", sides[0]), a),
+                        (format!("border-{}-{part}", sides[1]), b),
+                    ]
+                }
+            }
+        }
         "margin-block-start" => vec![("margin-top".into(), value.into())],
         "margin-block-end" => vec![("margin-bottom".into(), value.into())],
         "margin-inline-start" => vec![("margin-left".into(), value.into())],
@@ -727,4 +764,16 @@ fn grid_template(value: &str, global: bool) -> Vec<(String, String)> {
         (names[1].into(), columns.unwrap_or_else(|| "none".into())),
         (names[2].into(), strings.join(" ")),
     ]
+}
+
+/// The physical side of a logical border property name (`border-block-start` and the
+/// like) in a horizontal writing mode, left to right.
+fn logical_side(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "border-block-start" => "top",
+        "border-block-end" => "bottom",
+        "border-inline-start" => "left",
+        "border-inline-end" => "right",
+        _ => return None,
+    })
 }

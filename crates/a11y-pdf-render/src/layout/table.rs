@@ -956,6 +956,8 @@ impl Engine<'_> {
             breaks: 0,
             cap: None,
             top_edge: 0.0,
+            released: false,
+            clone_cap: None,
         });
         flow.resolve_margin();
         flow.y += head;

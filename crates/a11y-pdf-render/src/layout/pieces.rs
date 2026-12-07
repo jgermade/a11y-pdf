@@ -274,6 +274,11 @@ impl Splitter<'_> {
             let upper = Fragment { children: a, ..f };
             return (Some(upper), Some(lower));
         }
+        // A box with `box-decoration-break: clone` ends each fragment with its bottom
+        // edge and starts the next one with its top edge.
+        let (clone_top, clone_bottom) = self.cloned(&f);
+        let cut_box = cut;
+        let cut = cut - clone_bottom;
         let (mut a, mut b) = self.split_in(f.children.clone(), self.line_cut(&f, cut), at_top);
         // Nothing of a box with no top edge stays above the cut: it starts below it,
         // as a box with nothing placed starts on the next page.
@@ -310,12 +315,17 @@ impl Splitter<'_> {
             .filter(|c| !c.continues_after)
             .map(|c| c.rect.y + c.rect.height)
             .fold(cut, f32::max);
-        if b.is_empty() && bottom <= used + 0.01 {
+        if b.is_empty() && bottom - clone_bottom <= used + 0.01 {
             return (Some(Fragment { children: a, ..f }), None);
+        }
+        if clone_top + clone_bottom > 0.0 {
+            for c in &mut b {
+                c.translate(0.0, clone_top + clone_bottom);
+            }
         }
         let upper = Fragment {
             rect: Rect {
-                height: cut - f.rect.y,
+                height: cut_box - f.rect.y,
                 ..f.rect
             },
             children: a,
@@ -324,8 +334,8 @@ impl Splitter<'_> {
         };
         let lower = Fragment {
             rect: Rect {
-                y: cut,
-                height: (bottom - used).max(0.0),
+                y: cut_box,
+                height: (bottom - used + clone_top).max(0.0),
                 ..f.rect
             },
             children: b,
@@ -337,6 +347,23 @@ impl Splitter<'_> {
 }
 
 impl Splitter<'_> {
+    /// The top and bottom edges (border and padding) that box fragment `f` repeats on
+    /// every fragment with `box-decoration-break: clone`; zero otherwise.
+    fn cloned(self, f: &Fragment) -> (f32, f32) {
+        if !matches!(f.kind, FragmentKind::Box) {
+            return (0.0, 0.0);
+        }
+        let s = &self.tree.get(f.id).style;
+        if s.box_decoration_break != crate::style::properties::BoxDecorationBreak::Clone {
+            return (0.0, 0.0);
+        }
+        let b = border_widths(s);
+        (
+            b.top + s.padding_top.resolve(f.rect.width),
+            b.bottom + s.padding_bottom.resolve(f.rect.width),
+        )
+    }
+
     /// Where the lines of a block split, honoring `orphans` and `widows`: the top of
     /// the first line that moves below the cut.
     fn line_cut(self, f: &Fragment, cut: f32) -> f32 {
