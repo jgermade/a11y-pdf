@@ -19,6 +19,10 @@ pub(super) struct Piece {
     pub break_before: Option<BreakBetween>,
     /// Whether a break between the previous piece and this one is avoided.
     pub avoid_before: bool,
+    /// Whether `gap_before` goes on across a break instead of being truncated there:
+    /// free space inside a single flex line, which the line's items keep their
+    /// offsets across.
+    pub keep_gap: bool,
 }
 
 /// The box pieces are placed in: the space above the header at its top (border and
@@ -602,6 +606,15 @@ impl Engine<'_> {
                     carried = true;
                     continue;
                 }
+                if !fresh && piece.keep_gap && flow.y + gap >= flow.limit - footer_h - 0.01 {
+                    // Not even the gap fits: what is left of it goes on.
+                    gap -= (flow.limit - footer_h - flow.y).max(0.0);
+                    flow.y = flow.limit - footer_h;
+                    next_page(self, flow);
+                    body_on_page = false;
+                    carried = true;
+                    continue;
+                }
                 if !fresh && flow.y + gap >= flow.limit - footer_h - 0.01 {
                     // Not even the gap fits: it is truncated at the break.
                     next_page(self, flow);
@@ -652,6 +665,7 @@ impl Engine<'_> {
                         fragments: first,
                         break_before: None,
                         avoid_before: false,
+                        keep_gap: false,
                     },
                     false,
                 );
@@ -693,6 +707,7 @@ impl Engine<'_> {
                     fragments: rest,
                     break_before: None,
                     avoid_before: false,
+                    keep_gap: piece.keep_gap,
                 };
                 next_page(self, flow);
                 body_on_page = false;

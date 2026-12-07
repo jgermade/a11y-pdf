@@ -760,6 +760,7 @@ fn pieces(mut items: Vec<Fragment>, head: f32) -> (Vec<Piece>, f32) {
             fragments: group,
             break_before: None,
             avoid_before: false,
+            keep_gap: false,
         });
         previous = previous.max(bottom);
     }
@@ -831,6 +832,7 @@ fn grid_pieces(mut items: Vec<Fragment>, rows: &[(f32, f32)], head: f32) -> (Vec
             fragments: group,
             break_before: None,
             avoid_before: false,
+            keep_gap: false,
         });
         previous = previous.max(rows[b].1);
     }
@@ -1062,6 +1064,11 @@ impl Engine<'_> {
             Some(rows) if !rows.is_empty() => grid_pieces(items, &rows, head),
             _ => pieces(items, head),
         };
+        if matches!(b_kind, BoxKind::Flex) && matches!(s.flex_wrap, FlexWrap::Nowrap) {
+            for p in &mut pieces {
+                p.keep_gap = true;
+            }
+        }
         let mut after = None;
         let mut previous: Vec<BoxId> = Vec::new();
         for piece in &mut pieces {

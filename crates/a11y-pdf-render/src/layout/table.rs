@@ -861,6 +861,7 @@ impl Engine<'_> {
                     fragments,
                     break_before: None,
                     avoid_before,
+                    keep_gap: false,
                 },
             ));
             r = end + 1;
