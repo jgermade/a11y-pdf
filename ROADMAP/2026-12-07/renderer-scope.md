@@ -16,7 +16,7 @@ The M3 work record up to here is
 | r7 paged media, r8 WPT harness | done | main |
 | r9 renderer corpus for the PAC loop | corpus done; PAC runs need the owner's Windows machine | PR #19 |
 | r10–r30 fixes driven by WPT (fragmentation, multicol, grid-lanes, transforms, clipping, inline box model, backgrounds) | done | PR #19 (`claude/affectionate-cray-8rrh4u`) |
-| Renderer v0.2.0 | version bumped after #19 was merged; released by the owner | `main` |
+| Renderer v0.2.0 | released (`v0.2.0`, d59b699); the Release workflow now chooses the bump (#21) | `main` |
 
 PR #19 was merged to `main` (cec53b3). Version 0.2.0 ships it; the remaining work below
 targets the next version.
@@ -78,7 +78,7 @@ gantt
     section M3 Renderer
     WPT fixes r10-r30 (PR 19)                 :done, wpt1, 2026-12-06, 2d
     Merge PR 19                               :done, pr19, 2026-12-07, 1d
-    Renderer v0.2.0                           :milestone, v02, 2026-12-07, 0d
+    Renderer v0.2.0                           :done, milestone, v02, 2026-12-07, 0d
     Flex and table fragmentation (css-break)  :fx, after pr19, 3d
     Inline containing blocks, clone on inlines :inl, after fx, 2d
     Nested multicol, clipping on pages        :mc, after inl, 2d
