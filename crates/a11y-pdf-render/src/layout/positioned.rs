@@ -258,7 +258,15 @@ impl Engine<'_> {
                 }
             }
         }
-        let (w, h) = (f.rect.width, f.rect.height);
+        // (Percentages refer to the content box of the containing block.)
+        let (mut w, mut h) = (f.rect.width, f.rect.height);
+        if matches!(f.kind, FragmentKind::Box) {
+            let s = &self.tree.get(f.id).style;
+            let b = border_widths(s);
+            let p = paddings(s, w);
+            w = (w - b.left - b.right - p.left - p.right).max(0.0);
+            h = (h - b.top - b.bottom - p.top - p.bottom).max(0.0);
+        }
         for c in &mut f.children {
             self.offset_relative(c, w, h);
         }

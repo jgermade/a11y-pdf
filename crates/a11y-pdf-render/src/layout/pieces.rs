@@ -715,7 +715,7 @@ impl Engine<'_> {
                 flow.y += gap;
                 gap = 0.0;
                 // (The last piece keeps the space below it on its page.)
-                let cut = (flow.limit - flow.y - footer_h - foot).max(0.0);
+                let mut cut = (flow.limit - flow.y - footer_h - foot).max(0.0);
                 let mut splitter = Splitter {
                     tree: self.tree,
                     // (Content that avoids breaks inside moves on from an inset
@@ -743,6 +743,15 @@ impl Engine<'_> {
                 // Without lines, the boxes split anywhere, as empty blocks do.
                 let boxes_only = !splitter.has_leaf(&piece.fragments);
                 let (mut first, mut rest) = splitter.split(piece.fragments.clone(), cut);
+                // (The space below the last piece stays with it only when it ends here:
+                // when it goes on anyway, it splits at the end of the page.)
+                if foot > 0.0 && !rest.is_empty() {
+                    let full = (flow.limit - flow.y - footer_h).max(0.0);
+                    let (f2, r2) = splitter.split(piece.fragments.clone(), full);
+                    if !r2.is_empty() {
+                        (first, rest, cut) = (f2, r2, full);
+                    }
+                }
                 if fresh && !splitter.has_leaf(&first) && !boxes_only && !has_whole_box(&first) {
                     // Nothing fits on an empty page: break where rules forbid.
                     splitter.strict = false;
@@ -841,8 +850,15 @@ impl Engine<'_> {
                         {
                             match self.line_align(f.id) {
                                 LineAlign::Stretch => f.rect.height = grown - m - f.rect.y,
-                                LineAlign::End => f.translate(0.0, grown - end),
-                                LineAlign::Center => f.translate(0.0, (grown - end) / 2.0),
+                                // (Only items split by the break: those wholly below
+                                // it keep their offsets in the line.)
+                                LineAlign::End if f.continues_before => {
+                                    f.translate(0.0, grown - end);
+                                }
+                                LineAlign::Center if f.continues_before => {
+                                    f.translate(0.0, (grown - end) / 2.0);
+                                }
+                                LineAlign::End | LineAlign::Center => {}
                                 LineAlign::Start => {}
                             }
                         }
