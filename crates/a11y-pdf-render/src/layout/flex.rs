@@ -732,13 +732,40 @@ impl LayoutGridContainer for Tree<'_, '_> {
 
 /// Groups items into pieces: items whose vertical extents overlap share a piece.
 /// `head` is the container's top border and padding.
-fn pieces(mut items: Vec<Fragment>, head: f32) -> (Vec<Piece>, f32) {
-    items.sort_by(|a, b| a.rect.y.total_cmp(&b.rect.y));
+fn pieces(items: Vec<Fragment>, head: f32) -> (Vec<Piece>, f32) {
+    lined_pieces(items, head, &HashMap::new())
+}
+
+/// [`pieces`], for the flex lines `line_of` gives the items: a line starts a piece
+/// even where it overlaps the one before (items with negative margins).
+fn lined_pieces(
+    mut items: Vec<Fragment>,
+    head: f32,
+    line_of: &HashMap<BoxId, usize>,
+) -> (Vec<Piece>, f32) {
+    let line = |f: &Fragment| line_of.get(&f.id).copied().unwrap_or(0);
+    // Lines in the order they come down the container (`wrap-reverse` lays the first
+    // one at the bottom).
+    let mut tops: HashMap<usize, f32> = HashMap::new();
+    for f in &items {
+        let t = tops.entry(line(f)).or_insert(f32::INFINITY);
+        *t = t.min(f.rect.y);
+    }
+    let top = |f: &Fragment| tops[&line(f)];
+    items.sort_by(|a, b| {
+        top(a)
+            .total_cmp(&top(b))
+            .then(line(a).cmp(&line(b)))
+            .then(a.rect.y.total_cmp(&b.rect.y))
+    });
     let mut out: Vec<(f32, f32, Vec<Fragment>)> = Vec::new();
+    let mut current = 0;
     for f in items {
         let (top, bottom) = (f.rect.y, f.rect.y + f.rect.height);
+        let same_line = line(&f) == current;
+        current = line(&f);
         match out.last_mut() {
-            Some((_, b, group)) if top < *b - 0.01 => {
+            Some((_, b, group)) if same_line && top < *b - 0.01 => {
                 *b = b.max(bottom);
                 group.push(f);
             }
@@ -1120,7 +1147,7 @@ impl Engine<'_> {
         // grid rows) they start and end; those of the first piece apply before the
         // container (CSS Flexbox 1, section 12).
         // The flex line of each item of a multi-line row container: a new line starts
-        // where an item is not after the previous one on the main axis.
+        // where an item begins before the end of the previous one on the main axis.
         let row = matches!(
             s.flex_direction,
             FlexDirection::Row | FlexDirection::RowReverse
@@ -1129,21 +1156,22 @@ impl Engine<'_> {
             if b_kind == BoxKind::Flex && row && !matches!(s.flex_wrap, FlexWrap::Nowrap) {
                 let reverse = s.flex_direction == FlexDirection::RowReverse;
                 let mut line = 0;
-                let mut last: Option<f32> = None;
+                let mut last: Option<Rect> = None;
                 items
                     .iter()
                     .filter(|f| matches!(f.kind, FragmentKind::Box))
                     .map(|f| {
-                        if let Some(x) = last
-                            && (if reverse {
-                                f.rect.x >= x - 0.01
+                        if let Some(p) = last {
+                            let back = if reverse {
+                                f.rect.x + f.rect.width > p.x + 0.01
                             } else {
-                                f.rect.x <= x + 0.01
-                            })
-                        {
-                            line += 1;
+                                f.rect.x < p.x + p.width - 0.01
+                            };
+                            if back {
+                                line += 1;
+                            }
                         }
-                        last = Some(f.rect.x);
+                        last = Some(f.rect);
                         (f.id, line)
                     })
                     .collect()
@@ -1152,7 +1180,7 @@ impl Engine<'_> {
             };
         let (mut pieces, bottom) = match rows {
             Some(rows) if !rows.is_empty() => grid_pieces(items, &rows, head),
-            _ => pieces(items, head),
+            _ => lined_pieces(items, head, &line_of),
         };
         if matches!(b_kind, BoxKind::Flex) && matches!(s.flex_wrap, FlexWrap::Nowrap) {
             for p in &mut pieces {
