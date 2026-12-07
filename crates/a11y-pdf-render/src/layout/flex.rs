@@ -1054,7 +1054,24 @@ impl Engine<'_> {
                     at_top: at_boundary(top) || (top <= head + 0.01 && container_at_top),
                     ..splitter
                 };
-                let (first_part, mut rest) = sp.split(part, cut);
+                let (mut first_part, mut rest) = sp.split(part.clone(), cut);
+                // Nothing left above the cut at a fragmentainer top: `widows` and
+                // `orphans` give way, or the item stays whole.
+                let stuck = |rest: &[Fragment]| {
+                    let mut r = rest.to_vec();
+                    sp.normalize_rest(&mut r, cut);
+                    super::pieces::bottom_of(&r) >= h - 0.01
+                };
+                if sp.at_top && stuck(&rest) {
+                    (first_part, rest) = Splitter {
+                        strict: false,
+                        ..sp
+                    }
+                    .split(part.clone(), cut);
+                    if stuck(&rest) {
+                        break;
+                    }
+                }
                 if rest.is_empty() {
                     part = first_part;
                     break;
