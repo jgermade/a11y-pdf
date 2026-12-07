@@ -1,12 +1,18 @@
 name: Release
 
-# Run by hand from the Actions tab, on main. Builds the `a11y-pdf` command-line binary for
-# each platform and publishes a GitHub release `v<version>` with the archives and their
-# SHA-256 sums. The version is the workspace version in Cargo.toml: bump it first.
+# Run by hand from the Actions tab, on main. Bumps the workspace version in Cargo.toml
+# (patch, minor or major; `current` keeps it), commits the bump to main, then builds the
+# `a11y-pdf` command-line binary for each platform from that commit and publishes a GitHub
+# release `v<version>` with the archives and their SHA-256 sums.
 
 on:
   workflow_dispatch:
     inputs:
+      bump:
+        description: Version bump (current releases the version in Cargo.toml as it is)
+        type: choice
+        options: [patch, minor, major, current]
+        default: patch
       draft:
         description: Create the release as a draft
         type: boolean
@@ -18,22 +24,74 @@ env:
 permissions:
   contents: read
 
+concurrency:
+  group: release
+  cancel-in-progress: false
+
 jobs:
   version:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     outputs:
       version: ${{ steps.v.outputs.version }}
+      sha: ${{ steps.v.outputs.sha }}
     steps:
       - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
       - id: v
+        env:
+          BUMP: ${{ inputs.bump }}
         run: |
-          version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)
-          test -n "$version" && test "$version" != "0.0.0"
-          if git ls-remote --exit-code --tags origin "refs/tags/v$version" >/dev/null; then
-            echo "::error::v$version is already released: bump the version in Cargo.toml"
+          if [ "$GITHUB_REF" != refs/heads/main ]; then
+            echo "::error::Run the Release workflow on main"
             exit 1
           fi
+          current=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)
+          if ! [[ "$current" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+            echo "::error::Unexpected workspace version '$current' in Cargo.toml"
+            exit 1
+          fi
+          major=${BASH_REMATCH[1]} minor=${BASH_REMATCH[2]} patch=${BASH_REMATCH[3]}
+          case "$BUMP" in
+            major) version="$((major + 1)).0.0" ;;
+            minor) version="$major.$((minor + 1)).0" ;;
+            patch) version="$major.$minor.$((patch + 1))" ;;
+            current) version="$current" ;;
+            *) echo "::error::Unknown bump '$BUMP'"; exit 1 ;;
+          esac
+          test "$version" != "0.0.0"
+          if git ls-remote --exit-code --tags origin "refs/tags/v$version" >/dev/null; then
+            echo "::error::v$version is already released: choose another bump"
+            exit 1
+          fi
+          if [ "$version" != "$current" ]; then
+            echo "Bumping $current -> $version"
+            sed -i '/^\[workspace.package\]/,/^\[/s/^version = ".*"/version = "'"$version"'"/' Cargo.toml
+            # Cargo.lock: the workspace crates only, no dependency changes
+            python3 - "$version" <<'PY'
+          import json, re, subprocess, sys
+          new = sys.argv[1]
+          meta = json.loads(subprocess.check_output(
+              ["cargo", "metadata", "--no-deps", "--format-version", "1"]))
+          members = {p["name"] for p in meta["packages"]}
+          pattern = r'(\[\[package\]\]\nname = "([^"]+)"\nversion = ")[^"]+"'
+          with open("Cargo.lock") as f:
+              lock = f.read()
+          lock = re.sub(pattern,
+                        lambda m: m.group(1) + new + '"' if m.group(2) in members else m.group(0),
+                        lock)
+          with open("Cargo.lock", "w") as f:
+              f.write(lock)
+          PY
+            cargo metadata --locked --format-version 1 >/dev/null
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git commit -am "Version $version"
+            git push origin HEAD:main
+          fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
   build:
     needs: version
@@ -49,6 +107,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.version.outputs.sha }}
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
@@ -94,6 +154,8 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.version.outputs.sha }}
       - uses: actions/download-artifact@v4
         with:
           path: dist
@@ -102,6 +164,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.version.outputs.version }}
+          SHA: ${{ needs.version.outputs.sha }}
         run: |
           cat > notes.md <<NOTES
           The \`a11y-pdf\` command line, version $VERSION.
@@ -113,4 +176,4 @@ jobs:
           Download the archive for your platform, extract it and put \`a11y-pdf\` in your PATH. Each archive has a \`.sha256\` file.
           NOTES
           ls -l dist
-          gh release create "v$VERSION" dist/* --target "$GITHUB_SHA" --title "v$VERSION" --notes-file notes.md ${{ inputs.draft && '--draft' || '' }}
+          gh release create "v$VERSION" dist/* --target "$SHA" --title "v$VERSION" --notes-file notes.md ${{ inputs.draft && '--draft' || '' }}
