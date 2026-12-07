@@ -397,6 +397,13 @@ impl Engine<'_> {
                     continue;
                 };
                 let (w, h) = (f.rect.width, f.rect.height);
+                // Its own translation moves each fragment, by percentages of its size.
+                if let Some((tx, ty)) = self.tree.get(f.id).style.transform.translation() {
+                    let (dx, dy) = (tx.resolve(w), ty.resolve(h));
+                    if dx != 0.0 || dy != 0.0 {
+                        f.translate(dx, dy);
+                    }
+                }
                 for c in &mut f.children {
                     self.offset_relative(c, w, h);
                 }

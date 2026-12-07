@@ -784,7 +784,11 @@ fn paint_transform(s: &ComputedStyle, r: crate::layout::Rect) -> Option<Transfor
         s.transform_origin.x.resolve(r.width),
         s.transform_origin.y.resolve(r.height),
     );
+    // (Rounding noise of quarter-turn rotations is dropped, so an axis-aligned
+    // result stays axis-aligned.)
+    let snap = |v: f32| if v.abs() < 1e-5 { 0.0 } else { v };
     let [a, b, c, d, e, g] = s.transform.matrix(r.width, r.height, origin);
+    let (a, b, c, d) = (snap(a), snap(b), snap(c), snap(d));
     Some(Transform::from_row(
         a,
         b,
@@ -1004,6 +1008,19 @@ impl Painter<'_, '_> {
         }
     }
 
+    /// Whether box `id` is inside a multi-column container.
+    fn in_columns(&self, id: BoxId) -> bool {
+        let mut cur = self.tree.get(id).parent;
+        while let Some(a) = cur {
+            let s = &self.tree.get(a).style;
+            if s.column_count.is_some() || s.column_width.is_some() {
+                return true;
+            }
+            cur = self.tree.get(a).parent;
+        }
+        false
+    }
+
     /// Paints the layers below (`negative`) or above the normal flow.
     fn paint_layers(&mut self, surface: &mut Surface, layers: &[Layer], negative: bool) {
         let mut order: Vec<&Layer> = layers
@@ -1040,10 +1057,44 @@ impl Painter<'_, '_> {
             };
             let mut cur = self.tree.get(l.fragment.id).parent;
             while let Some(a) = cur {
-                let rect = self
-                    .transformed
-                    .get(&a)
-                    .and_then(|v| v.iter().copied().min_by(|p, q| near(p).total_cmp(&near(q))));
+                let rect = self.transformed.get(&a).and_then(|v| {
+                    let r = v
+                        .iter()
+                        .copied()
+                        .min_by(|p, q| near(p).total_cmp(&near(q)))?;
+                    // In a later column where the box has no fragment, it has an empty
+                    // one at the top of that column.
+                    let top = v.iter().map(|f| f.y).fold(f32::INFINITY, f32::min);
+                    // (The column step: between two of its fragments, else its width.)
+                    let step = {
+                        let mut xs: Vec<f32> = v.iter().map(|f| f.x).collect();
+                        xs.sort_by(f32::total_cmp);
+                        xs.windows(2)
+                            .map(|w| w[1] - w[0])
+                            .find(|d| *d > 0.01)
+                            .unwrap_or(r.width)
+                    };
+                    if step > 0.0 && at.x + 0.01 >= r.x + r.width && self.in_columns(a) {
+                        let n = ((at.x - r.x) / step).round().max(1.0);
+                        return Some(crate::layout::Rect {
+                            x: r.x + n * step,
+                            y: top,
+                            width: r.width,
+                            height: 0.0,
+                        });
+                    }
+                    // In an earlier column, it has an empty one where the layer starts.
+                    if step > 0.0 && at.x + at.width <= r.x + 0.01 && self.in_columns(a) {
+                        let n = ((r.x - at.x) / step).round().max(1.0);
+                        return Some(crate::layout::Rect {
+                            x: r.x - n * step,
+                            y: at.y,
+                            width: r.width,
+                            height: 0.0,
+                        });
+                    }
+                    Some(r)
+                });
                 if !self.applied.contains(&a)
                     && let Some(r) = rect
                     && let Some(t) = paint_transform(&self.tree.get(a).style, r)
