@@ -868,9 +868,26 @@ impl Engine<'_> {
             guard += 1;
             flow.page_break(&[]);
         }
-        let violations = flow.violations;
+        let mut violations = flow.violations;
         let regions = std::mem::take(&mut flow.regions);
         let mut pages = flow.finish();
+        // Breaks inside boxes that avoid them count against the balanced height too.
+        fn avoided(tree: &crate::boxes::BoxTree, f: &Fragment) -> u32 {
+            let own = u32::from(
+                matches!(f.kind, FragmentKind::Box)
+                    && f.continues_after
+                    && !matches!(
+                        tree.get(f.id).style.break_inside,
+                        crate::style::properties::BreakInside::Auto
+                    ),
+            );
+            own + f.children.iter().map(|c| avoided(tree, c)).sum::<u32>()
+        }
+        violations += pages
+            .iter()
+            .flat_map(|p| &p.fragments)
+            .map(|f| avoided(self.tree, f))
+            .sum::<u32>();
         // Content that overflows a box that clips it, past the end of the box, takes no
         // columns: the box ended in an earlier one.
         for p in &mut pages {

@@ -857,6 +857,24 @@ impl Flow {
         };
         let mut y = y;
         let old_y = self.y;
+        // A box of which only its top border and padding were placed, below the top of
+        // the page, starts on the next page with them: a break between its top edge
+        // and its first content is not a valid one.
+        let area_top = self.geometry.area_top();
+        let mut moved_edge = None;
+        if self.fragmentable
+            && let Some(open) = self.stack.last_mut()
+            && let Some(start) = open.start
+            && open.top_edge > 0.0
+            && open.children.is_empty()
+            && !open.continues_before
+            && open.clone.is_none()
+            && start > area_top + 0.01
+            && old_y <= start + open.top_edge + 0.01
+        {
+            open.start = None;
+            moved_edge = Some(open.top_edge);
+        }
         let mut closed: Option<Fragment> = None;
         for open in self.stack.iter_mut().rev() {
             // A box with nothing placed yet starts on the next page.
@@ -958,6 +976,13 @@ impl Flow {
                     self.y += top;
                 }
             }
+        }
+        if let Some(edge) = moved_edge
+            && let Some(open) = self.stack.last_mut()
+        {
+            open.start = Some(self.y);
+            self.y += edge;
+            self.placed = true;
         }
         // Floats split at the break continue at the top of the new fragmentainer.
         for mut rest in std::mem::take(&mut self.float_rests) {
