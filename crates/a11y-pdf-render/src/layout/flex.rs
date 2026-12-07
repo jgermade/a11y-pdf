@@ -1348,6 +1348,18 @@ impl Engine<'_> {
         // A cloned bottom edge has its room kept on every page.
         let kept = clone.map_or(0.0, |c| c.1);
         let mut tail = (height - bottom - kept).max(0.0);
+        // Space left below the items by their bottom margins, in a container of auto
+        // height, is truncated at a break.
+        if flow.fragmentable
+            && b_kind == BoxKind::Flex
+            && matches!(s.height, LengthPercentageAuto::Auto)
+            && flow.y + tail > flow.limit + 0.01
+        {
+            let edge = (h.border.bottom + h.padding.bottom - kept).max(0.0);
+            if flow.y + tail - edge > flow.limit + 0.01 {
+                tail = (flow.limit - flow.y).max(0.0) + edge;
+            }
+        }
         while flow.fragmentable && tail > 0.0 && flow.y + tail > flow.limit + 0.01 {
             tail -= flow.remaining();
             flow.y = flow.limit;

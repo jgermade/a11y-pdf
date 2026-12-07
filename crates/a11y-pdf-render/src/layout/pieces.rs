@@ -818,6 +818,10 @@ impl Engine<'_> {
                     // aligned to the end of their line move down with it instead, and
                     // centered ones half as far.
                     for (f, e) in rest.iter_mut().zip(ends) {
+                        // (The items whose own content grew the line are already there.)
+                        if f.rect.y + f.rect.height >= grown - 0.01 {
+                            continue;
+                        }
                         if (f.rect.y + f.rect.height - end).abs() < 0.01 || (e - end).abs() < 0.01 {
                             match self.line_align(f.id) {
                                 LineAlign::Stretch => f.rect.height = grown - f.rect.y,
