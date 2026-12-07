@@ -989,6 +989,17 @@ impl Engine<'_> {
                     && r.height <= page + 0.01
                 {
                     end - r.y
+                } else if k > 0
+                    && r.height > page + 0.01
+                    && !at_boundary(r.y)
+                    && !matches!(
+                        self.tree.get(items[i].id).style.break_inside,
+                        BreakInside::Auto
+                    )
+                {
+                    // Avoiding breaks inside but taller than a fragmentainer: it starts
+                    // at the top of the next one, to break as little as it can.
+                    end - r.y
                 } else {
                     0.0
                 };

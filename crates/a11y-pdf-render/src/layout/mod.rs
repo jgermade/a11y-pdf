@@ -1290,7 +1290,16 @@ impl Engine<'_> {
                         FlexDirection::Row | FlexDirection::RowReverse
                     )
                     && matches!(s.flex_wrap, FlexWrap::Nowrap);
-                if one_row {
+                // In a multi-line column flex container, every line starts and ends
+                // with the container: which items those are is known only after
+                // layout, so all count.
+                let columns = b.kind == BoxKind::Flex
+                    && matches!(
+                        s.flex_direction,
+                        FlexDirection::Column | FlexDirection::ColumnReverse
+                    )
+                    && !matches!(s.flex_wrap, FlexWrap::Nowrap);
+                if one_row || columns {
                     todo.extend(children);
                 } else if let Some(c) = if after_side {
                     children.next_back()
