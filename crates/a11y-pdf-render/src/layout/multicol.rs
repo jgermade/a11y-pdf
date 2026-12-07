@@ -78,6 +78,9 @@ struct ColumnFlow {
     violations: u32,
     /// The column boxes of nested multi-column containers, by column.
     regions: Vec<Region>,
+    /// Where the content ends in the last column, with the bottom margin of its last
+    /// box (not truncated: no break follows it).
+    end: f32,
 }
 
 /// Whether a style makes a block container a multi-column container.
@@ -522,6 +525,7 @@ impl Engine<'_> {
             mut pages,
             violations,
             mut regions,
+            mut end,
         } = self.column_pages(id, content, columns);
 
         // Not even the content of the first column fits in the room left here (it
@@ -571,7 +575,7 @@ impl Engine<'_> {
                 ..columns
             };
             let laid = self.column_pages(id, content, tall);
-            let h = content_bottom(&laid.pages);
+            let h = content_bottom(&laid.pages).max(laid.end);
             if laid.pages.len() > count && h <= first + 0.01 {
                 one_row = true;
                 columns = Columns {
@@ -581,6 +585,7 @@ impl Engine<'_> {
                 };
                 pages = laid.pages;
                 regions = laid.regions;
+                end = laid.end;
             }
         }
         // How far down the balanced columns the absolutely positioned boxes in them go.
@@ -605,7 +610,11 @@ impl Engine<'_> {
                     ..columns
                 };
                 let laid = self.column_pages(id, content, one);
-                content_bottom(&laid.pages).max(self.oof_end(id, &laid.pages, f32::INFINITY))
+                content_bottom(&laid.pages).max(laid.end).max(self.oof_end(
+                    id,
+                    &laid.pages,
+                    f32::INFINITY,
+                ))
             };
             let with = |h: f32| {
                 if k == 0 {
@@ -662,6 +671,7 @@ impl Engine<'_> {
             }
             pages = laid.pages;
             regions = laid.regions;
+            end = laid.end;
         }
 
         let rows: Vec<Vec<Page>> = if one_row {
@@ -702,12 +712,14 @@ impl Engine<'_> {
             } else if r == last
                 && (balance || row.len() < 2 || !columns.geometry(r * count).height.is_finite())
             {
-                content_bottom(&row).max(if r == 0 { oof } else { 0.0 })
+                content_bottom(&row)
+                    .max(end)
+                    .max(if r == 0 { oof } else { 0.0 })
             } else if r == last {
                 // (Filled in turn, content that went on past the first column filled
                 // it: the row is as tall as its columns.)
                 let h = columns.geometry(r * count).height;
-                content_bottom(&row).max(h)
+                content_bottom(&row).max(end).max(h)
             } else {
                 columns.geometry(r * count).height
             };
@@ -905,6 +917,7 @@ impl Engine<'_> {
         }
         let mut violations = flow.violations;
         let regions = std::mem::take(&mut flow.regions);
+        let (end, end_page) = (flow.y, flow.pages.len());
         let mut pages = flow.finish();
         // Breaks inside boxes that avoid them count against the balanced height too.
         violations += pages
@@ -920,10 +933,18 @@ impl Engine<'_> {
         while pages.len() > 1 && pages.last().is_some_and(|p| p.fragments.is_empty()) {
             pages.pop();
         }
+        // (Not in the parts of a container with spanners: the margins next to a spanner
+        // go with it.)
+        let end = if pages.len() == end_page + 1 && self.slices.is_empty() {
+            end
+        } else {
+            0.0
+        };
         ColumnFlow {
             pages,
             violations,
             regions,
+            end,
         }
     }
 }
