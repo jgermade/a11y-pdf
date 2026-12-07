@@ -33,6 +33,12 @@ pub(super) struct Container {
     pub head: f32,
     pub foot: f32,
     pub grow: bool,
+    /// Room kept below the last piece on its page: the start of the next box, when
+    /// the break after the container is avoided.
+    pub keep_after: f32,
+    /// Whether forced breaks between boxes inside the pieces' items move the content
+    /// after them down (flex items; table rows and grid items handle them themselves).
+    pub forced_inside: bool,
 }
 
 /// The border box of a fragment list: its height from 0.
@@ -473,7 +479,13 @@ impl Engine<'_> {
         footer: &[Piece],
         container: Container,
     ) {
-        let Container { head, foot, grow } = container;
+        let Container {
+            head,
+            foot,
+            grow,
+            keep_after,
+            forced_inside,
+        } = container;
         let header_h: f32 = header.iter().map(|p| p.height).sum();
         let footer_h: f32 = footer.iter().map(|p| p.height).sum();
         let place = |flow: &mut Flow, piece: &Piece, repeated: bool| {
@@ -496,16 +508,23 @@ impl Engine<'_> {
         for (index, piece) in all.iter().cloned().enumerate() {
             let mut piece = piece;
             let mut gap = piece.gap_before;
+            if forced_inside && flow.columns.is_some() && flow.limit.is_finite() {
+                self.push_forced_breaks(flow, &mut piece, flow.y + gap);
+            }
             // Pieces kept together by avoided breaks between them go to the next page
             // together when they do not fit here but fit there.
             if flow.fragmentable
                 && body_on_page
                 && piece.break_before.is_none()
-                && all.get(index + 1).is_some_and(|p| p.avoid_before)
+                && (all.get(index + 1).is_some_and(|p| p.avoid_before)
+                    || (index + 1 == all.len() && keep_after > 0.0 && index > 0))
             {
                 let mut run = gap + piece.height;
                 for p in all[index + 1..].iter().take_while(|p| p.avoid_before) {
                     run += p.gap_before + p.height;
+                }
+                if all[index + 1..].iter().all(|p| p.avoid_before) {
+                    run += foot + keep_after;
                 }
                 let page = flow.geometry.content_height() - head - header_h - footer_h;
                 // Or the break would fall right on one of the avoided breaks, nothing of
@@ -715,6 +734,103 @@ impl Engine<'_> {
         }
         for p in footer {
             place(flow, p, false);
+        }
+    }
+
+    /// Forced breaks between the boxes inside the items of a piece about to be placed
+    /// at `top`: the content after each break moves down to the start of the next
+    /// fragmentainer. A box of auto height grows with it; one of fixed height keeps its
+    /// height, the moved content overflowing it.
+    fn push_forced_breaks(&self, flow: &Flow, piece: &mut Piece, top: f32) {
+        let page = flow.next_page_height(self.page_rules).max(1.0);
+        let limit = flow.limit;
+        let boundary = |y: f32| {
+            if y <= limit + 0.01 {
+                limit
+            } else {
+                limit + ((y - limit - 0.01) / page).ceil() * page
+            }
+        };
+        for item in &mut piece.fragments {
+            for _ in 0..64 {
+                if !self.push_first_forced(flow, item, top, &boundary) {
+                    break;
+                }
+            }
+        }
+        piece.height = piece.height.max(bottom_of(&piece.fragments));
+    }
+
+    /// Moves the content after the first forced break inside `f` (at `top` + its
+    /// position) not yet at a fragmentainer start; returns whether it moved any, and
+    /// grows `f` by the move when its height is auto.
+    fn push_first_forced(
+        &self,
+        flow: &Flow,
+        f: &mut Fragment,
+        top: f32,
+        boundary: &dyn Fn(f32) -> f32,
+    ) -> bool {
+        self.push_forced_in(flow, f, top, boundary).is_some()
+    }
+
+    /// [`Self::push_first_forced`], returning how much `f` grew.
+    fn push_forced_in(
+        &self,
+        flow: &Flow,
+        f: &mut Fragment,
+        top: f32,
+        boundary: &dyn Fn(f32) -> f32,
+    ) -> Option<f32> {
+        if !matches!(f.kind, FragmentKind::Box) {
+            return None;
+        }
+        let boxes: Vec<usize> = (0..f.children.len())
+            .filter(|&i| matches!(f.children[i].kind, FragmentKind::Box))
+            .collect();
+        for (k, &i) in boxes.iter().enumerate() {
+            // A break inside the child first.
+            if let Some(grew) = self.push_forced_in(flow, &mut f.children[i], top, boundary) {
+                return Some(self.shift_after(f, &boxes[k + 1..], grew));
+            }
+            // Only block containers stack their children.
+            if k == 0
+                || !matches!(
+                    self.tree.get(f.id).kind,
+                    BoxKind::Block | BoxKind::InlineBlock | BoxKind::TableCell
+                )
+            {
+                continue;
+            }
+            let prev = f.children[boxes[k - 1]].id;
+            let cur = f.children[i].id;
+            let forced = flow.forces(self.tree.get(prev).style.break_after)
+                || flow.forces(self.tree.get(cur).style.break_before);
+            if !forced {
+                continue;
+            }
+            let y = top + f.children[i].rect.y;
+            let delta = boundary(y) - y;
+            if delta.abs() < 0.01 || delta < 0.0 {
+                continue;
+            }
+            return Some(self.shift_after(f, &boxes[k..], delta));
+        }
+        None
+    }
+
+    /// Moves the children `moved` of `f` down by `delta`, and grows `f` by it when its
+    /// height is auto; returns how much it grew.
+    fn shift_after(&self, f: &mut Fragment, moved: &[usize], delta: f32) -> f32 {
+        for &j in moved {
+            f.children[j].translate(0.0, delta);
+        }
+        let s = &self.tree.get(f.id).style;
+        if matches!(s.height, LengthPercentageAuto::Auto) {
+            f.rect.height += delta;
+            delta
+        } else {
+            0.0
         }
     }
 }

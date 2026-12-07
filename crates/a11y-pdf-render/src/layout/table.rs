@@ -975,6 +975,8 @@ impl Engine<'_> {
                 head: page_head.max(head),
                 foot: 0.0,
                 grow: true,
+                keep_after: 0.0,
+                forced_inside: false,
             },
         );
         // A definite height with no rows to grow: the empty grid takes it, across

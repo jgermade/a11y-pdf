@@ -1244,6 +1244,21 @@ struct Engine<'a> {
 impl Engine<'_> {
     /// Whether the break between a box and the box after it is avoided (`break-after`
     /// of the first, `break-before` of the second).
+    /// The start of box `n` kept on the same page as the box before it when the break
+    /// between them is avoided: its first line, or all of it when it does not break
+    /// inside.
+    fn next_start(&mut self, n: BoxId, cb_width: f32) -> f32 {
+        let ns = &self.tree.get(n).style;
+        if ns.monolithic()
+            || !matches!(ns.break_inside, BreakInside::Auto)
+            || matches!(self.tree.get(n).kind, BoxKind::Replaced(_))
+        {
+            self.measure_height(n, cb_width)
+        } else {
+            ns.line_height_px()
+        }
+    }
+
     fn avoids_break_between(&self, before: BoxId, after: BoxId) -> bool {
         let avoid = |v: BreakBetween| matches!(v, BreakBetween::Avoid | BreakBetween::AvoidPage);
         // A forced break on either side wins.
@@ -2161,17 +2176,7 @@ impl Engine<'_> {
             if avoid_inside || avoid_after {
                 let mut needed = self.measure_height(id, cb_width);
                 if avoid_after && let Some(n) = next {
-                    // Keep the start of the next box on the same page: its first line,
-                    // or all of it when it does not break inside.
-                    let ns = &self.tree.get(n).style;
-                    needed += if ns.monolithic()
-                        || !matches!(ns.break_inside, BreakInside::Auto)
-                        || matches!(self.tree.get(n).kind, BoxKind::Replaced(_))
-                    {
-                        self.measure_height(n, cb_width)
-                    } else {
-                        ns.line_height_px()
-                    };
+                    needed += self.next_start(n, cb_width);
                 }
                 let page = flow.geometry.content_height();
                 if needed + flow.margin.collapsed() > flow.remaining() && needed <= page {

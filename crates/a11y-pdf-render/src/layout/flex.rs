@@ -1112,8 +1112,11 @@ impl Engine<'_> {
                     head + p.gap_before + self.piece_start(flow, p, s.line_height_px())
                 })
             };
-            if avoid_after && let Some(n) = next {
-                needed = height + self.tree.get(n).style.line_height_px();
+            if avoid_after
+                && pieces.len() < 2
+                && let Some(n) = next
+            {
+                needed = height + self.next_start(n, cb_width);
             }
             let page = flow.geometry.content_height();
             if needed + flow.margin.collapsed() > flow.remaining() && needed <= page {
@@ -1154,12 +1157,26 @@ impl Engine<'_> {
         };
         // The rows of a grid of fixed height do not grow with content pushed down.
         let grow = b_kind != BoxKind::Grid || self.used_height(id, &s.height).is_none();
+        // The break after the container avoided: its last piece stays with the start of
+        // the next box.
+        let keep_after = match next {
+            Some(n) if flow.fragmentable && self.avoids_break_between(id, n) => {
+                self.next_start(n, cb_width)
+            }
+            _ => 0.0,
+        };
         self.place_pieces(
             flow,
             pieces,
             &[],
             &[],
-            super::pieces::Container { head, foot, grow },
+            super::pieces::Container {
+                head,
+                foot,
+                grow,
+                keep_after,
+                forced_inside: b_kind == BoxKind::Flex,
+            },
         );
 
         // The rest of the container: free space at the end, padding and border.
