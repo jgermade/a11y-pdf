@@ -1021,10 +1021,11 @@ impl Painter<'_, '_> {
             // (The fragments of its ancestors in the same column: the nearest ones.)
             let at = l.fragment.rect;
             let near = |r: &crate::layout::Rect| {
-                let dx = if at.x + at.width < r.x {
-                    r.x - at.x - at.width
-                } else if at.x > r.x + r.width {
-                    at.x - r.x - r.width
+                // (A fragment that only touches it is farther than one it overlaps.)
+                let dx = if at.x + at.width <= r.x + 0.01 {
+                    r.x - at.x - at.width + 1.0
+                } else if at.x + 0.01 >= r.x + r.width {
+                    at.x - r.x - r.width + 1.0
                 } else {
                     0.0
                 };
