@@ -242,6 +242,40 @@ fn inline_containing_block(
     ))
 }
 
+/// Where an absolutely positioned box is placed from: the page and rectangle of its
+/// containing block, its static position (page, x, y), and the last fragment of the box
+/// that clips it in the block direction, if any.
+#[derive(Clone, Copy)]
+struct Anchor {
+    page: usize,
+    cb: Rect,
+    static_pos: (usize, f32, f32),
+    clip: Option<(usize, Rect)>,
+}
+
+/// The last fragment of a box, with its page.
+fn last_fragment(layout: &PagedLayout, id: BoxId) -> Option<(usize, Rect)> {
+    fn walk(f: &Fragment, id: BoxId, out: &mut Option<Rect>) {
+        if f.id == id && matches!(f.kind, FragmentKind::Box) {
+            *out = Some(f.rect);
+        }
+        for c in &f.children {
+            walk(c, id, out);
+        }
+    }
+    let mut found = None;
+    for (i, page) in layout.pages.iter().enumerate() {
+        let mut r = None;
+        for f in &page.fragments {
+            walk(f, id, &mut r);
+        }
+        if let Some(r) = r {
+            found = Some((i, r));
+        }
+    }
+    found
+}
+
 /// The total height of the fragments of a box.
 fn fragments_height(layout: &PagedLayout, id: BoxId) -> f32 {
     fn walk(f: &Fragment, id: BoxId) -> f32 {
@@ -344,7 +378,16 @@ impl Engine<'_> {
                 let page = if vertical_static { p.page } else { page };
                 let mut f = self.place_absolute(p.id, cb, (p.x, p.y));
                 f.repeated = p.repeated.is_some();
-                self.through_columns(regions, p.id, page, cb, (p.page, p.x, p.y), f)
+                let clip = self
+                    .block_clipper(p.id)
+                    .and_then(|c| last_fragment(layout, c));
+                let at = Anchor {
+                    page,
+                    cb,
+                    static_pos: (p.page, p.x, p.y),
+                    clip,
+                };
+                self.through_columns(regions, p.id, at, f)
                     .into_iter()
                     .flat_map(|(page, f)| self.through_pages(layout, page, f))
                     .collect()
@@ -497,11 +540,15 @@ impl Engine<'_> {
         &self,
         regions: &[Region],
         id: BoxId,
-        page: usize,
-        cb: Rect,
-        static_pos: (usize, f32, f32),
+        at: Anchor,
         f: Fragment,
     ) -> Vec<(usize, Fragment)> {
+        let Anchor {
+            page,
+            cb,
+            static_pos,
+            clip,
+        } = at;
         // Relative offsets of the boxes around it moved its containing block and static
         // position, but not the columns: it flows through them unmoved, then moves.
         let (mut dx, mut dy) = (0.0, 0.0);
@@ -525,7 +572,7 @@ impl Engine<'_> {
             cur = self.tree.get(a).parent;
         }
         if cur.is_none() || (dx == 0.0 && dy == 0.0) {
-            return self.through_columns_at(regions, id, page, cb, static_pos, f);
+            return self.through_columns_at(regions, id, at, f);
         }
         let mut f = f;
         f.translate(-dx, -dy);
@@ -535,7 +582,23 @@ impl Engine<'_> {
             ..cb
         };
         let static_pos = (static_pos.0, static_pos.1 - dx, static_pos.2 - dy);
-        let mut out = self.through_columns_at(regions, id, page, cb, static_pos, f);
+        let clip = clip.map(|(p, r)| {
+            (
+                p,
+                Rect {
+                    x: r.x - dx,
+                    y: r.y - dy,
+                    ..r
+                },
+            )
+        });
+        let at = Anchor {
+            page,
+            cb,
+            static_pos,
+            clip,
+        };
+        let mut out = self.through_columns_at(regions, id, at, f);
         for (_, f) in &mut out {
             f.translate(dx, dy);
         }
@@ -547,11 +610,15 @@ impl Engine<'_> {
         &self,
         regions: &[Region],
         id: BoxId,
-        page: usize,
-        cb: Rect,
-        static_pos: (usize, f32, f32),
+        at: Anchor,
         f: Fragment,
     ) -> Vec<(usize, Fragment)> {
+        let Anchor {
+            page,
+            cb,
+            static_pos,
+            clip,
+        } = at;
         // The innermost multi-column container around the containing block (a box
         // whose containing block is the container itself is not in its columns).
         let cb_box = self.containing_box(id);
@@ -684,6 +751,24 @@ impl Engine<'_> {
         if static_only {
             return vec![(columns[j].page, f)];
         }
+        // Inside a box that clips in the block direction, nothing goes on past the end
+        // of its last fragment: no columns are made for what is clipped.
+        let clip_end = clip.and_then(|(p, r)| {
+            let bottom = r.y + r.height;
+            columns
+                .iter()
+                .find(|g| {
+                    g.page == p
+                        && r.x >= g.rect.x - 0.01
+                        && r.x < g.rect.x + g.rect.width - 0.01
+                        && bottom >= g.rect.y - 0.01
+                        && bottom <= g.rect.y + g.rect.height + 0.01
+                })
+                .map(|g| g.start + bottom - g.rect.y)
+        });
+        if clip_end.is_some_and(|e| top >= e - 0.01) {
+            return Vec::new();
+        }
         let mut out = Vec::new();
         let mut rest = vec![f];
         loop {
@@ -694,6 +779,9 @@ impl Engine<'_> {
                 .map(|f| self.visible_extent(f))
                 .fold(0.0, f32::max);
             if end <= bottom + 0.01 || g.rect.height <= 0.0 {
+                break;
+            }
+            if clip_end.is_some_and(|e| g.start + g.rect.height >= e - 0.01) {
                 break;
             }
             if j + 1 == columns.len() {
@@ -888,6 +976,24 @@ impl Engine<'_> {
         } else {
             style.contains_positioned()
         }
+    }
+
+    /// The nearest box that clips positioned box `id` in the block direction (its
+    /// containing block or an ancestor of it), up to (not including) its multi-column
+    /// container.
+    fn block_clipper(&self, id: BoxId) -> Option<BoxId> {
+        let mut cur = self.containing_box(id);
+        while let Some(a) = cur {
+            let s = &self.tree.get(a).style;
+            if s.column_count.is_some() || s.column_width.is_some() {
+                return None;
+            }
+            if s.overflow_y.clips() {
+                return Some(a);
+            }
+            cur = self.tree.get(a).parent;
+        }
+        None
     }
 
     /// Whether fixed positioned box `id` has a containing block other than the page:
