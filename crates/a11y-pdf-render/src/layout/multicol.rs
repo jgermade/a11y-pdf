@@ -205,7 +205,14 @@ impl Engine<'_> {
         };
         // (Sized from outside, as a flexed or stretched flex item.)
         let fixed = self.forced_basis.get(&id).copied().or(fixed);
-        let limit = fixed.map_or(max, |f| Some(max.map_or(f, |m| f.min(m))));
+        // `min-height` wins over both.
+        let min = super::definite_height(&s.min_height).map(|h| match s.box_sizing {
+            BoxSizing::ContentBox => h,
+            BoxSizing::BorderBox => (h - edges(&s)).max(0.0),
+        });
+        let limit = fixed
+            .map_or(max, |f| Some(max.map_or(f, |m| f.min(m))))
+            .map(|l| min.map_or(l, |m| l.max(m)));
         let rule = (s.column_rule_style != BorderStyle::None
             && s.column_rule_style != BorderStyle::Hidden
             && s.column_rule_width > 0.0)
@@ -664,6 +671,13 @@ impl Engine<'_> {
             let rule_height = match fixed {
                 Some(f) if r == 0 && r == last => height.max(f),
                 _ => height,
+            };
+            // (Not past the fragmentainer: the container continues in the next one,
+            // without columns there.)
+            let rule_height = if flow.fragmentable && flow.limit.is_finite() {
+                rule_height.min((flow.limit - top).max(height))
+            } else {
+                rule_height
             };
             let used = row.len();
             let page_index = flow.pages.len();

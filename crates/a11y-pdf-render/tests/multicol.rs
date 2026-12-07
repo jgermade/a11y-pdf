@@ -468,3 +468,43 @@ fn an_absolute_box_in_an_overflow_column_has_its_containing_block_there() {
     let i = boxes(html, "inner");
     assert_eq!((i[0].2, i[0].3), (o[0].2, o[0].3), "{o:?} {i:?}");
 }
+
+#[test]
+fn balancing_does_not_split_a_box_that_avoids_breaks() {
+    // An unbreakable 100px box in four balanced columns: they are 100px tall.
+    let html = r#"<div id="m" style="columns: 4; width: 200px">
+        <div id="a" style="break-inside: avoid; height: 100px"></div></div>"#;
+    assert_eq!(boxes(html, "m")[0].5, 100.0);
+    assert_eq!(boxes(html, "a").len(), 1);
+}
+
+#[test]
+fn min_height_wins_over_height_and_max_height() {
+    let html = r#"<div id="m" style="columns: 2; column-gap: 0; width: 100px; height: 20px;
+        max-height: 40px; min-height: 100px">
+        <div id="a" style="height: 200px"></div></div>"#;
+    let a: Vec<(f32, f32)> = boxes(html, "a").iter().map(|b| (b.2, b.5)).collect();
+    assert_eq!(a, [(50.0, 100.0), (100.0, 100.0)]);
+}
+
+#[test]
+fn column_rules_stop_at_the_end_of_the_outer_column() {
+    // The inner container is 300px tall in outer columns of 100px.
+    let html = r#"<div style="columns: 4; column-fill: auto; height: 100px; width: 300px">
+        <div style="columns: 2; column-rule: 2px solid; height: 300px"><p>x</p><p>y</p></div>
+        </div>"#;
+    let (_, _, layout) = run(html);
+    fn rules(f: &Fragment, out: &mut Vec<f32>) {
+        if matches!(f.kind, FragmentKind::ColumnRule { .. }) {
+            out.push(f.rect.height);
+        }
+        for c in &f.children {
+            rules(c, out);
+        }
+    }
+    let mut heights = Vec::new();
+    for f in layout.pages.iter().flat_map(|p| &p.fragments) {
+        rules(f, &mut heights);
+    }
+    assert_eq!(heights, [100.0]);
+}

@@ -2124,6 +2124,32 @@ impl Engine<'_> {
             self.clear_floats(flow, &s);
         }
 
+        // A box that avoids breaks inside but is taller than a fragmentainer breaks all
+        // the same: balancing counts that against shorter columns.
+        // So does a box kept with the next one when both are taller than one.
+        if flow.fragmentable && flow.columns.is_some() && slice.is_none() {
+            let page = flow.geometry.content_height() + 0.01;
+            let avoid_inside = !matches!(s.break_inside, BreakInside::Auto);
+            let after = next.filter(|&n| self.avoids_break_between(id, n));
+            if avoid_inside || after.is_some() {
+                let own = self.measure_height(id, cb_width);
+                if avoid_inside && own > page {
+                    flow.violations += 1;
+                }
+                if let Some(n) = after {
+                    let ns = &self.tree.get(n).style;
+                    let start = if ns.monolithic() || !matches!(ns.break_inside, BreakInside::Auto)
+                    {
+                        self.measure_height(n, cb_width)
+                    } else {
+                        ns.line_height_px()
+                    };
+                    if own + start > page {
+                        flow.violations += 1;
+                    }
+                }
+            }
+        }
         if flow.fragmentable && flow.placed && slice.is_none() {
             let avoid_inside = !matches!(s.break_inside, BreakInside::Auto);
             let avoid_after = next.is_some_and(|n| self.avoids_break_between(id, n));
