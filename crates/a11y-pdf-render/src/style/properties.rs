@@ -818,17 +818,185 @@ pub struct Contain {
     pub style: bool,
 }
 
-/// `transform`: only whether there is one (it makes a containing block for positioned
-/// descendants); the transform itself is not applied.
-fn transform<'i>(input: &mut Parser<'i>, _ctx: &ComputeContext) -> PResult<bool> {
+/// One 2D transform function.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum TransformFunction {
+    /// `translate()` and its variants; percentages of the border box.
+    Translate(LengthPercentage, LengthPercentage),
+    /// `scale()` and its variants.
+    Scale(f32, f32),
+    /// `rotate()`, in degrees, clockwise.
+    Rotate(f32),
+    /// `skew()` and its variants, in degrees.
+    Skew(f32, f32),
+    /// `matrix(a, b, c, d, e, f)`.
+    Matrix([f32; 6]),
+}
+
+/// `transform`: a list of 2D functions (3D ones keep their 2D part or are ignored).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Transform(pub Vec<TransformFunction>);
+
+impl Transform {
+    /// Whether there is a transform (it makes a containing block for positioned
+    /// descendants, even when it does nothing, as `translate(0)`).
+    pub fn is_some(&self) -> bool {
+        !self.0.is_empty()
+    }
+
+    /// The translation, when the transform is only translations.
+    pub fn translation(&self) -> Option<(LengthPercentage, LengthPercentage)> {
+        let mut x = LengthPercentage::ZERO;
+        let mut y = LengthPercentage::ZERO;
+        for f in &self.0 {
+            let TransformFunction::Translate(tx, ty) = f else {
+                return None;
+            };
+            x = LengthPercentage {
+                px: x.px + tx.px,
+                fraction: x.fraction + tx.fraction,
+            };
+            y = LengthPercentage {
+                px: y.px + ty.px,
+                fraction: y.fraction + ty.fraction,
+            };
+        }
+        Some((x, y))
+    }
+
+    /// The matrix `(a, b, c, d, e, f)` for a border box of `width` x `height`, about
+    /// `origin` (from its top left corner).
+    pub fn matrix(&self, width: f32, height: f32, origin: (f32, f32)) -> [f32; 6] {
+        let mul = |m: [f32; 6], n: [f32; 6]| {
+            [
+                m[0] * n[0] + m[2] * n[1],
+                m[1] * n[0] + m[3] * n[1],
+                m[0] * n[2] + m[2] * n[3],
+                m[1] * n[2] + m[3] * n[3],
+                m[0] * n[4] + m[2] * n[5] + m[4],
+                m[1] * n[4] + m[3] * n[5] + m[5],
+            ]
+        };
+        let (ox, oy) = origin;
+        let mut m = [1.0, 0.0, 0.0, 1.0, ox, oy];
+        for f in &self.0 {
+            let n = match *f {
+                TransformFunction::Translate(x, y) => {
+                    [1.0, 0.0, 0.0, 1.0, x.resolve(width), y.resolve(height)]
+                }
+                TransformFunction::Scale(x, y) => [x, 0.0, 0.0, y, 0.0, 0.0],
+                TransformFunction::Rotate(deg) => {
+                    let (sin, cos) = deg.to_radians().sin_cos();
+                    [cos, sin, -sin, cos, 0.0, 0.0]
+                }
+                TransformFunction::Skew(x, y) => [
+                    1.0,
+                    y.to_radians().tan(),
+                    x.to_radians().tan(),
+                    1.0,
+                    0.0,
+                    0.0,
+                ],
+                TransformFunction::Matrix(n) => n,
+            };
+            m = mul(m, n);
+        }
+        mul(m, [1.0, 0.0, 0.0, 1.0, -ox, -oy])
+    }
+}
+
+fn transform<'i>(input: &mut Parser<'i>, ctx: &ComputeContext) -> PResult<Transform> {
     if input.try_parse(|i| i.expect_ident_matching("none")).is_ok() {
-        return Ok(false);
+        return Ok(Transform::default());
     }
-    let mut any = false;
-    while input.next().is_ok() {
-        any = true;
+    let angle = |i: &mut Parser<'i>| -> PResult<f32> {
+        match i.next()?.clone() {
+            Token::Dimension { value, unit, .. } => Ok(match unit.to_ascii_lowercase().as_str() {
+                "deg" => value,
+                "rad" => value.to_degrees(),
+                "grad" => value * 0.9,
+                "turn" => value * 360.0,
+                _ => return err(),
+            }),
+            Token::Number { value: 0.0, .. } => Ok(0.0),
+            _ => err(),
+        }
+    };
+    let number = |i: &mut Parser<'i>| -> PResult<f32> {
+        match i.next()?.clone() {
+            Token::Number { value, .. } => Ok(value),
+            Token::Percentage { unit_value, .. } => Ok(unit_value),
+            _ => err(),
+        }
+    };
+    let comma = |i: &mut Parser<'i>| i.try_parse(|i| i.expect_comma()).is_ok();
+    let mut out = Vec::new();
+    while !input.is_exhausted() {
+        let name = match input.next()?.clone() {
+            Token::Function(name) => name.to_ascii_lowercase(),
+            _ => return err(),
+        };
+        let f = input.parse_nested_block(|i| {
+            use TransformFunction as T;
+            let zero = LengthPercentage::ZERO;
+            Ok(match name.as_str() {
+                "translate" => {
+                    let x = lp(i, ctx)?;
+                    let y = if comma(i) { lp(i, ctx)? } else { zero };
+                    Some(T::Translate(x, y))
+                }
+                "translatex" => Some(T::Translate(lp(i, ctx)?, zero)),
+                "translatey" => Some(T::Translate(zero, lp(i, ctx)?)),
+                "translate3d" => {
+                    let x = lp(i, ctx)?;
+                    comma(i);
+                    let y = lp(i, ctx)?;
+                    while i.next().is_ok() {}
+                    Some(T::Translate(x, y))
+                }
+                "translatez" | "perspective" => {
+                    while i.next().is_ok() {}
+                    None
+                }
+                "scale" => {
+                    let x = number(i)?;
+                    let y = if comma(i) { number(i)? } else { x };
+                    Some(T::Scale(x, y))
+                }
+                "scalex" => Some(T::Scale(number(i)?, 1.0)),
+                "scaley" => Some(T::Scale(1.0, number(i)?)),
+                "rotate" | "rotatez" => Some(T::Rotate(angle(i)?)),
+                "skew" => {
+                    let x = angle(i)?;
+                    let y = if comma(i) { angle(i)? } else { 0.0 };
+                    Some(T::Skew(x, y))
+                }
+                "skewx" => Some(T::Skew(angle(i)?, 0.0)),
+                "skewy" => Some(T::Skew(0.0, angle(i)?)),
+                "matrix" => {
+                    let mut m = [0.0; 6];
+                    for (k, v) in m.iter_mut().enumerate() {
+                        if k > 0 {
+                            i.expect_comma()?;
+                        }
+                        *v = number(i)?;
+                    }
+                    Some(T::Matrix(m))
+                }
+                _ => return err(),
+            })
+        })?;
+        // (A no-op function still makes a containing block.)
+        out.push(f.unwrap_or(TransformFunction::Translate(
+            LengthPercentage::ZERO,
+            LengthPercentage::ZERO,
+        )));
     }
-    if any { Ok(true) } else { err() }
+    if out.is_empty() {
+        err()
+    } else {
+        Ok(Transform(out))
+    }
 }
 
 fn contain<'i>(input: &mut Parser<'i>, _ctx: &ComputeContext) -> PResult<Contain> {
@@ -1912,6 +2080,14 @@ longhands! {
     "background-color" => background_color: Rgba = Rgba::TRANSPARENT, false, rgba;
     "background-image" => background_image: Option<BackgroundImage> = None, false, background_image;
     "background-repeat" => background_repeat: BackgroundRepeat = BackgroundRepeat::REPEAT, false, background_repeat;
+    "transform-origin" => transform_origin: BackgroundPosition = BackgroundPosition {
+        x: LengthPercentage { px: 0.0, fraction: 0.5 }, y: LengthPercentage { px: 0.0, fraction: 0.5 },
+    }, false, |i: &mut Parser, c| {
+        let v = background_position(i, c)?;
+        // (A z offset is ignored.)
+        let _ = i.try_parse(|i| lp(i, c));
+        Ok(v)
+    };
     "background-position" => background_position: BackgroundPosition = BackgroundPosition {
         x: LengthPercentage::ZERO, y: LengthPercentage::ZERO,
     }, false, background_position;
@@ -1922,7 +2098,7 @@ longhands! {
     };
     "background-size" => background_size: BackgroundSize = BackgroundSize::Explicit(None, None), false, background_size;
     "opacity" => opacity: f32 = 1.0, false, opacity;
-    "transform" => transform: bool = false, false, transform;
+    "transform" => transform: Transform = Transform::default(), false, transform;
     "visibility" => visibility: Visibility = Visibility::Visible, true, Visibility::parse;
     "font-family" => font_family: Vec<String> = vec!["serif".to_owned()], true, font_family;
     "font-size" => font_size: f32 = 16.0, true, font_size;
@@ -2069,7 +2245,7 @@ impl ComputedStyle {
     /// Whether the box is the containing block of its fixed positioned descendants: with
     /// a transform or layout or paint containment.
     pub fn contains_fixed(&self) -> bool {
-        self.transform || self.contain.layout || self.contain.paint
+        self.transform.is_some() || self.contain.layout || self.contain.paint
     }
 
     /// Whether the box is monolithic in the block direction (CSS Fragmentation 3,

@@ -533,3 +533,29 @@ fn background_shorthand_sets_image_repeat_position_size_and_origin() {
         })
     );
 }
+
+#[test]
+fn transform_functions_and_origin() {
+    use a11y_pdf_render::style::properties::TransformFunction as T;
+    let d = styled("<p id=t style='transform: translate(10px, 50%) translateY(5px)'>x</p>");
+    let s = style(&d, "t");
+    let (x, y) = s.transform.translation().expect("only translations");
+    assert_eq!((x.px, y.px, y.fraction), (10.0, 5.0, 0.5));
+    let d = styled(
+        "<p id=t style='transform: rotate(90deg) scale(2); transform-origin: top left'>x</p>",
+    );
+    let s = style(&d, "t");
+    assert_eq!(s.transform.0, [T::Rotate(90.0), T::Scale(2.0, 2.0)]);
+    assert!(s.transform.translation().is_none());
+    let origin = (
+        s.transform_origin.x.resolve(100.0),
+        s.transform_origin.y.resolve(50.0),
+    );
+    assert_eq!(origin, (0.0, 0.0));
+    // A quarter turn about the top left corner: (1, 0) goes to (0, 2) after the scale.
+    let m = s.transform.matrix(100.0, 50.0, origin);
+    let (px, py) = (m[0] + m[4], m[1] + m[5]);
+    assert!(px.abs() < 1e-5 && (py - 2.0).abs() < 1e-5, "{m:?}");
+    let d = styled("<p id=t style='transform: none'>x</p>");
+    assert!(!style(&d, "t").transform.is_some());
+}

@@ -166,6 +166,8 @@ fn write(
         canvas_box: None,
         page_index: 0,
         slices: background_slices(tree, &layout.pages),
+        transformed: HashMap::new(),
+        applied: Vec::new(),
     };
     let (canvas, canvas_image, canvas_box) = canvas_background(doc, tree);
     painter.canvas_box = canvas_box;
@@ -719,6 +721,31 @@ struct Painter<'a, 't> {
     /// The fragments of sliced boxes with a background image, in order: their page,
     /// position and height (the image is positioned over the whole box).
     slices: HashMap<BoxId, Vec<(usize, f32, f32, f32)>>,
+    /// The fragments on this page of each box with a transform to paint.
+    transformed: HashMap<BoxId, Vec<crate::layout::Rect>>,
+    /// The boxes whose transform is applied to what is being painted.
+    applied: Vec<BoxId>,
+}
+
+/// The transform of box style `s` for its fragment at `r`, if it has one to paint
+/// (translations are applied by layout).
+fn paint_transform(s: &ComputedStyle, r: crate::layout::Rect) -> Option<Transform> {
+    if !s.transform.is_some() || s.transform.translation().is_some() {
+        return None;
+    }
+    let origin = (
+        s.transform_origin.x.resolve(r.width),
+        s.transform_origin.y.resolve(r.height),
+    );
+    let [a, b, c, d, e, g] = s.transform.matrix(r.width, r.height, origin);
+    Some(Transform::from_row(
+        a,
+        b,
+        c,
+        d,
+        r.x + e - a * r.x - c * r.y,
+        r.y + g - b * r.x - d * r.y,
+    ))
 }
 
 fn fill(color: Rgba) -> Fill {
@@ -828,6 +855,20 @@ impl Painter<'_, '_> {
     /// negative z-index, the normal flow, floats, then the other positioned layers by
     /// z-index (tree order among equals).
     fn paint_page(&mut self, surface: &mut Surface, fragments: &[Fragment], cb_width: f32) {
+        fn find(tree: &BoxTree, f: &Fragment, out: &mut HashMap<BoxId, Vec<crate::layout::Rect>>) {
+            if matches!(f.kind, FragmentKind::Box)
+                && paint_transform(&tree.get(f.id).style, f.rect).is_some()
+            {
+                out.entry(f.id).or_default().push(f.rect);
+            }
+            for c in &f.children {
+                find(tree, c, out);
+            }
+        }
+        self.transformed.clear();
+        for f in fragments {
+            find(self.tree, f, &mut self.transformed);
+        }
         let mut layers = Vec::new();
         for f in fragments {
             match self.layer(f) {
@@ -861,7 +902,50 @@ impl Painter<'_, '_> {
             let saved = (self.artifact, self.collapsed);
             self.artifact = l.artifact;
             self.collapsed = false;
+            // The transforms of its ancestors, when it is painted apart from them.
+            let mut chain = Vec::new();
+            let mut cur = self.tree.get(l.fragment.id).parent;
+            while let Some(a) = cur {
+                // (Its fragment in the same column: the nearest one.)
+                let at = l.fragment.rect;
+                let near = |r: &crate::layout::Rect| {
+                    let dx = if at.x + at.width < r.x {
+                        r.x - at.x - at.width
+                    } else if at.x > r.x + r.width {
+                        at.x - r.x - r.width
+                    } else {
+                        0.0
+                    };
+                    let dy = if at.y > r.y + r.height {
+                        at.y - r.y - r.height
+                    } else if at.y + at.height < r.y {
+                        r.y - at.y - at.height
+                    } else {
+                        0.0
+                    };
+                    dx * 1000.0 + dy
+                };
+                let rect = self
+                    .transformed
+                    .get(&a)
+                    .and_then(|v| v.iter().copied().min_by(|p, q| near(p).total_cmp(&near(q))));
+                if !self.applied.contains(&a)
+                    && let Some(r) = rect
+                    && let Some(t) = paint_transform(&self.tree.get(a).style, r)
+                {
+                    chain.push((a, t));
+                }
+                cur = self.tree.get(a).parent;
+            }
+            for (a, t) in chain.iter().rev() {
+                surface.push_transform(t);
+                self.applied.push(*a);
+            }
             self.paint_layer(surface, l.fragment, l.cb_width);
+            for _ in &chain {
+                surface.pop();
+                self.applied.pop();
+            }
             (self.artifact, self.collapsed) = saved;
         }
     }
@@ -887,6 +971,16 @@ impl Painter<'_, '_> {
         let opacity = s.opacity.clamp(0.0, 1.0);
         if opacity < 1.0 {
             surface.push_opacity(NormalizedF32::new(opacity).unwrap_or(NormalizedF32::ONE));
+        }
+        // Transforms other than translations (applied by layout, like relative offsets)
+        // apply to the fragment and its content, about its center.
+        let transform = matches!(f.kind, FragmentKind::Box)
+            .then(|| paint_transform(s, f.rect))
+            .flatten();
+        let transformed = transform.is_some();
+        if let Some(t) = transform {
+            surface.push_transform(&t);
+            self.applied.push(f.id);
         }
         let visible = s.visibility == Visibility::Visible;
         let saved = (self.artifact, self.collapsed, self.pagination);
@@ -1069,6 +1163,10 @@ impl Painter<'_, '_> {
             self.tagger.mark_empty_cell(surface, f.id, rect);
         }
         (self.artifact, self.collapsed, self.pagination) = saved;
+        if transformed {
+            surface.pop();
+            self.applied.pop();
+        }
         if opacity < 1.0 {
             surface.pop();
         }

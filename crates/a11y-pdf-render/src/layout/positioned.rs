@@ -220,6 +220,13 @@ impl Engine<'_> {
                     f.translate(dx, dy);
                 }
             }
+            // A translation moves each fragment, by percentages of its own size.
+            if let Some((tx, ty)) = s.transform.translation() {
+                let (dx, dy) = (tx.resolve(f.rect.width), ty.resolve(f.rect.height));
+                if dx != 0.0 || dy != 0.0 {
+                    f.translate(dx, dy);
+                }
+            }
         }
         // Relatively positioned inline boxes move the text and atomic inlines in them
         // (CSS 2.1 section 9.4.3).

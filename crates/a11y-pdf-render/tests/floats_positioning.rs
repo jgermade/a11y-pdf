@@ -405,3 +405,17 @@ fn float_percentage_heights_use_the_parent() {
         (180.0, 20.0, 150.0, 120.0)
     );
 }
+
+#[test]
+fn translations_move_fragments_by_their_own_size() {
+    let (s, tree, layout) = run(
+        "<div class=a style='transform: translate(10px, 50%); height: 20px'></div>
+         <div class=c style='height: 20px'></div>",
+    );
+    assert_eq!(
+        xywh(rect(&layout, &s, &tree, "a")),
+        (30.0, 30.0, 360.0, 20.0)
+    );
+    // The flow is not affected.
+    assert_eq!(rect(&layout, &s, &tree, "c").y, 40.0);
+}
