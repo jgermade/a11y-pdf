@@ -1320,7 +1320,13 @@ impl Engine<'_> {
 
         let lanes = matches!(s.display, Display::GridLanes | Display::InlineGridLanes);
         let (items, height, rows) = if lanes {
-            let (items, height) = self.lanes(id, x, width);
+            // The fragmentainer breaks the items meet, from the container's top: items
+            // that avoid breaks inside move past them (CSS Grid Layout 3).
+            let breaks = (flow.fragmentable && flow.limit.is_finite()).then(|| {
+                let top = flow.y + flow.margin.collapsed();
+                (flow.limit - top, flow.geometry.content_height())
+            });
+            let (items, height) = self.lanes(id, x, width, breaks);
             (items, height, None)
         } else {
             let used = self.used_height(id, &s.height).filter(
@@ -1789,7 +1795,13 @@ impl Engine<'_> {
     /// `grid-template-rows` when only those are given) where they can start the
     /// earliest, stacked in each lane. Returns the item fragments, for the container's
     /// border box at (`x`, 0), and its border-box height.
-    pub(super) fn lanes(&mut self, id: BoxId, x: f32, width: f32) -> (Vec<Fragment>, f32) {
+    pub(super) fn lanes(
+        &mut self,
+        id: BoxId,
+        x: f32,
+        width: f32,
+        breaks: Option<(f32, f32)>,
+    ) -> (Vec<Fragment>, f32) {
         let s = self.tree.get(id).style.clone();
         let (b, p) = (border_widths(&s), paddings(&s, width));
         let content_x = x + b.left + p.left;
@@ -1803,7 +1815,7 @@ impl Engine<'_> {
         let mut items: Vec<BoxId> = self.tree.get(id).children.clone();
         items.retain(|&c| !self.is_absolute(c));
         items.sort_by_key(|&c| self.tree.get(c).style.order);
-        let mut out = Vec::new();
+        let mut out: Vec<Fragment> = Vec::new();
         let mut extent = 0.0f32;
         if !rows {
             let lanes = lane_sizes(&s.grid_template_columns, content_w, column_gap, None);
@@ -1817,6 +1829,20 @@ impl Engine<'_> {
                 })
                 .collect();
             let mut running = vec![0.0f32; n];
+            // The fragmentainer break after `y` (from the content box's top).
+            let break_after = |y: f32| -> Option<f32> {
+                let (first, step) = breaks?;
+                if step <= 0.0 {
+                    return None;
+                }
+                let first = first - content_y;
+                let k = ((y - first) / step).floor().max(-1.0) + 1.0;
+                Some(first + k * step)
+            };
+            // The last item placed in each lane: its index in `out`, top (with its top
+            // margin), bottom (with its bottom margin), id and lanes.
+            type Placed = (usize, f32, f32, BoxId, usize, usize);
+            let mut last: Vec<Option<Placed>> = vec![None; n];
             for c in items {
                 let cs = self.tree.get(c).style.clone();
                 let (first, span) = lane_span(&cs.grid_column_start, &cs.grid_column_end, n);
@@ -1832,7 +1858,49 @@ impl Engine<'_> {
                 let mut f = self.layout_cell(c, h.border_box());
                 let margin_top = lpa(&cs.margin_top, lane_w).unwrap_or(0.0);
                 let margin_bottom = lpa(&cs.margin_bottom, lane_w).unwrap_or(0.0);
-                let top = top_of(first);
+                let mut top = top_of(first);
+                // An item that avoids breaks inside and meets a break, but fits in a
+                // fragmentainer, moves past it; when the break before it is avoided too,
+                // the item before it in its lane moves along (an earlier break).
+                let own = margin_top + f.rect.height + margin_bottom;
+                if !matches!(cs.break_inside, BreakInside::Auto)
+                    && let Some((_, step)) = breaks
+                    && own <= step + 0.01
+                    && let Some(b) = break_after(top + 0.01)
+                    && top + own > b + 0.01
+                {
+                    // (The same item last in every lane of this one.)
+                    let prev = last[first].filter(|p| {
+                        last[first..first + span]
+                            .iter()
+                            .all(|q| q.is_some_and(|q| q.0 == p.0))
+                    });
+                    let early = prev.filter(|&(_, ptop, _, pid, _, _)| {
+                        ptop < b - 0.01
+                            && break_after(ptop + 0.01).is_some_and(|pb| (pb - b).abs() < 0.01)
+                            && self.avoids_break_between(pid, c)
+                    });
+                    match early {
+                        Some((i, ptop, pbottom, _, pfirst, pspan))
+                            if pbottom - ptop + own <= step + 0.01 =>
+                        {
+                            let delta = b - ptop;
+                            out[i].translate(0.0, delta);
+                            for r in &mut running[pfirst..pfirst + pspan] {
+                                *r = pbottom + delta + row_gap;
+                            }
+                            for l in last[pfirst..pfirst + pspan].iter_mut().flatten() {
+                                l.1 += delta;
+                                l.2 += delta;
+                            }
+                            top = running[first..first + span]
+                                .iter()
+                                .copied()
+                                .fold(0.0, f32::max);
+                        }
+                        _ => top = b,
+                    }
+                }
                 f.translate(
                     content_x + starts[first] + h.margin_left - f.rect.x,
                     content_y + top + margin_top - f.rect.y,
@@ -1840,6 +1908,9 @@ impl Engine<'_> {
                 let bottom = top + margin_top + f.rect.height + margin_bottom;
                 for r in &mut running[first..first + span] {
                     *r = bottom + row_gap;
+                }
+                for l in &mut last[first..first + span] {
+                    *l = Some((out.len(), top, bottom, c, first, span));
                 }
                 extent = extent.max(bottom);
                 out.push(f);
