@@ -1108,6 +1108,9 @@ impl Engine<'_> {
         // Items a forced break moved, with the break: a piece they start breaks
         // before it.
         let mut moved = HashMap::new();
+        // The tops of the margin boxes of items after forced breaks, when above their
+        // border boxes.
+        let mut forced_top: HashMap<usize, f32> = HashMap::new();
         for (n, (_, _, mut line)) in lines.into_iter().enumerate() {
             line.sort_by(|&a, &b| items[a].rect.y.total_cmp(&items[b].rect.y));
             let mut shift = 0.0;
@@ -1129,7 +1132,9 @@ impl Engine<'_> {
                     lpa(&self.tree.get(items[i].id).style.margin_top, width).unwrap_or(0.0);
                 let delta = if forced {
                     let top = r.y - margin;
-                    if at_boundary(top) {
+                    // (A line whose first item starts above the container, pulled up by
+                    // a negative margin, has nothing before it to break from.)
+                    if at_boundary(top) || (k == 0 && margin < 0.0 && top <= head + 0.01) {
                         0.0
                     } else {
                         boundary(top) - top
@@ -1154,6 +1159,10 @@ impl Engine<'_> {
                 } else {
                     0.0
                 };
+                if forced && margin < 0.0 {
+                    // (Its column is where its margin box starts, after the break.)
+                    forced_top.insert(i, items[i].rect.y + delta - margin);
+                }
                 if delta > 0.0 && forced {
                     let b = self.edge_break(flow, items[i].id, false).or_else(|| {
                         (k > 0)
@@ -1230,8 +1239,11 @@ impl Engine<'_> {
                 if let Some(e) = extra.get(&i) {
                     f.rect.height -= e;
                 }
-                for part in split_parts(&f) {
-                    let k = column(part.rect.y);
+                for (j, part) in split_parts(&f).into_iter().enumerate() {
+                    let k = column(match forced_top.get(&i) {
+                        Some(&t) if j == 0 => t,
+                        _ => part.rect.y,
+                    });
                     end = end.max(part.rect.y + part.rect.height);
                     if columns.len() <= k {
                         columns.resize_with(k + 1, Vec::new);
