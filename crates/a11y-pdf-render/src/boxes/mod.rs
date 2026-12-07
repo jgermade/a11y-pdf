@@ -348,13 +348,13 @@ impl BoxTree {
         self.originals.values().any(|&o| o == id)
     }
 
-    /// The inline boxes a block was inside before they were split around it, innermost
-    /// first.
     /// The rendered legend of fieldset box `id`, if it has one.
     pub fn rendered_legend(&self, id: BoxId) -> Option<BoxId> {
         self.legends.get(&id).copied()
     }
 
+    /// The inline boxes a block was inside before they were split around it, innermost
+    /// first.
     pub fn inline_wrappers(&self, id: BoxId) -> &[BoxId] {
         self.inline_wrappers.get(&id).map_or(&[], Vec::as_slice)
     }
