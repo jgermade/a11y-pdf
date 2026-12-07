@@ -1056,6 +1056,7 @@ impl Flow<'_> {
                 && pieces::bottom_of(&part) > room + 0.01
             {
                 let sp = pieces::Splitter {
+                    lanes: false,
                     tree,
                     page: room,
                     full: self.geometry.content_height(),
@@ -1880,6 +1881,7 @@ impl Engine<'_> {
         };
         let (mut x, mut y) = place(flow);
         let splitter = |flow: &Flow| pieces::Splitter {
+            lanes: false,
             tree: self.tree,
             page: flow.geometry.content_height(),
             full: flow.geometry.content_height(),
@@ -2224,6 +2226,7 @@ impl Engine<'_> {
     pub(super) fn push_overflowing(&mut self, flow: &mut Flow, fragments: Vec<Fragment>, x: f32) {
         let page = flow.next_page_height(self.page_rules);
         let splitter = pieces::Splitter {
+            lanes: false,
             tree: self.tree,
             page,
             full: page,
@@ -2244,6 +2247,7 @@ impl Engine<'_> {
                 break;
             }
             let (a, b) = pieces::Splitter {
+                lanes: false,
                 at_top: true,
                 ..splitter
             }

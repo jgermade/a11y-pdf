@@ -45,6 +45,8 @@ pub(super) struct Container {
     /// Whether the container (of fixed height) fits in the current fragmentainer: its
     /// first piece starts there, overflowing, rather than moving on.
     pub fits_whole: bool,
+    /// Whether the items are in grid lanes (see [`Splitter::lanes`]).
+    pub lanes: bool,
 }
 
 /// How an item sits in the cross size of its flex line (or grid row) when the line
@@ -113,6 +115,9 @@ pub(super) struct Splitter<'a> {
     pub slice_tall: bool,
     /// Whether the content split starts at the top of the fragmentainer.
     pub at_top: bool,
+    /// Whether the fragments are grid-lanes items: content pushed down by a break
+    /// moves only the items below in the same lanes (that overlap it horizontally).
+    pub lanes: bool,
 }
 
 impl Splitter<'_> {
@@ -441,23 +446,45 @@ impl Splitter<'_> {
         for f in rest.iter_mut() {
             f.translate(0.0, -cut);
         }
-        self.settle(rest, 0.0);
+        self.settle(rest, 0.0, self.lanes);
     }
 
     /// Pushes fragments that start above `top` down to it, and the ones below them
     /// along (side by side ones, like table cells, stay); returns how far the bottom of
     /// the content was pushed.
-    fn settle(self, fragments: &mut [Fragment], top: f32) -> f32 {
-        // (original top, original bottom, how far its bottom moved)
-        let mut moved: Vec<(f32, f32, f32)> = Vec::new();
+    /// With `lanes`, only the fragments that overlap one horizontally move along with
+    /// it.
+    fn settle(self, fragments: &mut [Fragment], top: f32, lanes: bool) -> f32 {
+        // (original top, original bottom, how far its bottom moved, left and right)
+        let mut moved: Vec<(f32, f32, f32, f32, f32)> = Vec::new();
         let mut push_bottom = 0.0f32;
         for f in fragments.iter_mut() {
             let (y0, b0) = (f.rect.y, f.rect.y + f.rect.height);
-            let along = moved
-                .iter()
-                .filter(|&&(t, b, _)| t < y0 - 0.01 && b <= y0 + 0.01)
-                .map(|&(_, _, d)| d)
-                .fold(0.0f32, f32::max);
+            let (x0, x1) = (f.rect.x, f.rect.x + f.rect.width);
+            let above = |&&(t, b, _, l, r): &&(f32, f32, f32, f32, f32)| {
+                t < y0 - 0.01 && b <= y0 + 0.01 && (!lanes || (l < x1 - 0.01 && x0 < r - 0.01))
+            };
+            let along = if lanes {
+                // An item starts below the items above it in its lanes, as far below
+                // the lowest of them as it was (the gap).
+                let gap = y0
+                    - moved
+                        .iter()
+                        .filter(above)
+                        .map(|m| m.1)
+                        .fold(f32::MIN, f32::max);
+                moved
+                    .iter()
+                    .filter(above)
+                    .map(|&(_, b, d, _, _)| b + d + gap.max(0.0) - y0)
+                    .fold(0.0f32, f32::max)
+            } else {
+                moved
+                    .iter()
+                    .filter(above)
+                    .map(|&(_, _, d, _, _)| d)
+                    .fold(0.0f32, f32::max)
+            };
             if along > 0.0 {
                 f.translate(0.0, along);
             }
@@ -467,7 +494,7 @@ impl Splitter<'_> {
             }
             if matches!(f.kind, FragmentKind::Box) && !f.children.is_empty() {
                 let inner = f.rect.y.max(top);
-                let grown = self.settle(&mut f.children, inner);
+                let grown = self.settle(&mut f.children, inner, false);
                 if grown > 0.0 && self.grows(f) {
                     let bottom = bottom_of_children(f);
                     f.rect.height += (bottom - (f.rect.y + f.rect.height)).max(0.0);
@@ -475,7 +502,7 @@ impl Splitter<'_> {
             }
             let d = f.rect.y + f.rect.height - b0;
             if d > 0.0 {
-                moved.push((y0, b0, d));
+                moved.push((y0, b0, d, x0, x1));
                 push_bottom = push_bottom.max(d);
             }
         }
@@ -525,6 +552,7 @@ impl Engine<'_> {
     pub(super) fn piece_start(&self, flow: &Flow, piece: &Piece, line_height: f32) -> f32 {
         let page = flow.geometry.content_height();
         let splitter = Splitter {
+            lanes: false,
             tree: self.tree,
             page,
             full: page,
@@ -562,6 +590,7 @@ impl Engine<'_> {
             keep_after,
             side_by_side,
             fits_whole,
+            lanes,
         } = container;
         let header_h: f32 = header.iter().map(|p| p.height).sum();
         let footer_h: f32 = footer.iter().map(|p| p.height).sum();
@@ -813,6 +842,7 @@ impl Engine<'_> {
                 // its start: the content moves on to the next one, where it stays.)
                 let zero_first = cut <= 0.01 && !pushed && !continued;
                 let mut splitter = Splitter {
+                    lanes,
                     tree: self.tree,
                     // (Content that avoids breaks inside moves on from an inset
                     // column, whether or not it fits the next one.)
@@ -935,7 +965,8 @@ impl Engine<'_> {
                     for (f, e) in rest.iter_mut().zip(ends) {
                         f.rect.height = (e - f.rect.y).max(0.0);
                     }
-                } else if grown > end + 0.01 {
+                } else if grown > end + 0.01 && !lanes {
+                    // (Grid lanes have no lines: each item ends with its own content.)
                     // (As they ended before their own content was pushed down.) Items
                     // aligned to the end of their line move down with it instead, and
                     // centered ones half as far.

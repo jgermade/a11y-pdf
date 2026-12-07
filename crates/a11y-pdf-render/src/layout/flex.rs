@@ -941,6 +941,14 @@ impl Engine<'_> {
 
     /// A forced break before (or after) a laid-out flex or grid item: its own, or one
     /// of the items in the first (or last) row of a flex or grid container it is.
+    /// Whether a forced break comes before or after `f` or any box inside it.
+    fn has_forced_break(&self, flow: &Flow, f: &Fragment) -> bool {
+        matches!(f.kind, FragmentKind::Box)
+            && (self.edge_break(flow, f.id, false).is_some()
+                || self.edge_break(flow, f.id, true).is_some()
+                || f.children.iter().any(|c| self.has_forced_break(flow, c)))
+    }
+
     fn item_break(&self, flow: &Flow, f: &Fragment, after: bool) -> Option<BreakBetween> {
         if let Some(b) = self.edge_break(flow, f.id, after) {
             return Some(b);
@@ -1003,6 +1011,7 @@ impl Engine<'_> {
         let at_boundary =
             |y: f32| (y - first).abs() < 0.01 || (y > first && (y - boundary(y)).abs() < 0.01);
         let splitter = Splitter {
+            lanes: false,
             tree: self.tree,
             page,
             full: page,
@@ -1053,6 +1062,7 @@ impl Engine<'_> {
                     break;
                 }
                 let sp = Splitter {
+                    lanes: false,
                     at_top: at_boundary(top) || (top <= head + 0.01 && container_at_top),
                     ..splitter
                 };
@@ -1066,6 +1076,7 @@ impl Engine<'_> {
                 };
                 if sp.at_top && stuck(&rest) {
                     (first_part, rest) = Splitter {
+                        lanes: false,
                         strict: false,
                         ..sp
                     }
@@ -1420,6 +1431,53 @@ impl Engine<'_> {
             Some(rows) if !rows.is_empty() => grid_pieces(items, &rows, head),
             _ => lined_pieces(items, head, &line_of),
         };
+        // Grid lanes are independent flows: one piece holds every item, so content a
+        // break pushes down in one lane moves only the items below it in that lane.
+        // (Not with forced breaks between items, which apply between pieces.)
+        let row_lanes =
+            s.grid_template_columns.items.is_empty() && !s.grid_template_rows.items.is_empty();
+        if lanes
+            && !row_lanes
+            && pieces.len() > 1
+            && !pieces.iter().flat_map(|p| &p.fragments).any(|f| {
+                self.has_forced_break(flow, f)
+                    // (Nor with content overflowing an item.)
+                    || super::pieces::extent(f) > f.rect.y + f.rect.height + 0.01
+            })
+        {
+            // (A piece the break before which is avoided stays one of its own: the
+            // break is chosen between pieces.)
+            // (So do the pieces before such a break: the piece before it may move on
+            // with it.)
+            let avoided: Vec<bool> = (0..pieces.len())
+                .map(|k| {
+                    k > 0
+                        && pieces[k].fragments.iter().any(|f| {
+                            pieces[k - 1]
+                                .fragments
+                                .iter()
+                                .any(|g| self.avoids_break_between(g.id, f.id))
+                        })
+                })
+                .collect();
+            let mut out: Vec<Piece> = Vec::new();
+            for (k, p) in pieces.into_iter().enumerate() {
+                let alone = avoided[k] || avoided.get(k + 1).copied().unwrap_or(false);
+                let last_alone = k > 0 && avoided[k - 1];
+                match out.last_mut() {
+                    Some(m) if !alone && !last_alone => {
+                        let at = m.height + p.gap_before;
+                        for mut f in p.fragments {
+                            f.translate(0.0, at);
+                            m.fragments.push(f);
+                        }
+                        m.height = at + p.height;
+                    }
+                    _ => out.push(p),
+                }
+            }
+            pieces = out;
+        }
         if matches!(b_kind, BoxKind::Flex) && matches!(s.flex_wrap, FlexWrap::Nowrap) {
             for p in &mut pieces {
                 p.keep_gap = true;
@@ -1598,6 +1656,7 @@ impl Engine<'_> {
                 keep_after,
                 side_by_side: b_kind == BoxKind::Flex && !column,
                 fits_whole,
+                lanes,
             },
         );
 
@@ -1835,8 +1894,9 @@ impl Engine<'_> {
             // What each lane holds: the items' extents, with the gap after them.
             let mut occupied: Vec<Vec<(f32, f32)>> = vec![Vec::new(); n];
             // Every item: its index in `out`, lanes, top, bottom (with margins) and
-            // whether it stretches in the stacking axis.
-            let mut placed: Vec<(usize, usize, usize, f32, f32, bool)> = Vec::new();
+            // its alignment in the stacking axis (`None` for a `stretch` it does not
+            // take, its height being fixed).
+            let mut placed: Vec<(usize, usize, usize, f32, f32, Option<ItemAlign>)> = Vec::new();
             // The fragmentainer break after `y` (from the content box's top).
             let break_after = |y: f32| -> Option<f32> {
                 let (first, step) = breaks?;
@@ -1952,15 +2012,20 @@ impl Engine<'_> {
                     ItemAlign::Normal => s.align_items,
                     a => a,
                 };
-                let stretch =
-                    align == ItemAlign::Stretch && matches!(cs.height, LengthPercentageAuto::Auto);
-                placed.push((out.len(), first, span, top, bottom, stretch));
+                let align = (align != ItemAlign::Stretch
+                    || matches!(cs.height, LengthPercentageAuto::Auto))
+                .then_some(align);
+                placed.push((out.len(), first, span, top, bottom, align));
                 out.push(f);
             }
-            // `stretch` in the stacking axis: an item of auto height grows to the next
-            // item below it in its lanes (the alignment space it has).
-            for &(i, first, span, _, bottom, stretch) in &placed {
-                if !stretch {
+            // Alignment in the stacking axis, in the space up to the next item below it
+            // in its lanes: `stretch` grows an item of auto height into it, `end` and
+            // `center` move the item down.
+            for &(i, first, span, _, bottom, align) in &placed {
+                if !matches!(
+                    align,
+                    Some(ItemAlign::Stretch | ItemAlign::End | ItemAlign::Center)
+                ) {
                     continue;
                 }
                 let below = placed
@@ -1970,9 +2035,15 @@ impl Engine<'_> {
                     .filter(|&t| t >= bottom - 0.01)
                     .fold(f32::INFINITY, f32::min);
                 if below.is_finite() {
-                    let grow = (below - row_gap - bottom).max(0.0);
-                    out[i].rect.height += grow;
-                    extent = extent.max(bottom + grow);
+                    let space = (below - row_gap - bottom).max(0.0);
+                    match align {
+                        Some(ItemAlign::Stretch) => {
+                            out[i].rect.height += space;
+                            extent = extent.max(bottom + space);
+                        }
+                        Some(ItemAlign::End) => out[i].translate(0.0, space),
+                        _ => out[i].translate(0.0, space / 2.0),
+                    }
                 }
             }
         } else {
@@ -1992,8 +2063,9 @@ impl Engine<'_> {
                     ItemAlign::Normal => s.justify_items,
                     j => j,
                 };
-                let stretch =
-                    justify == ItemAlign::Stretch && matches!(cs.width, LengthPercentageAuto::Auto);
+                let stretch = (justify != ItemAlign::Stretch
+                    || matches!(cs.width, LengthPercentageAuto::Auto))
+                .then_some(justify);
                 let h = self.horizontal(c, content_w, true);
                 let f = self.layout_cell(c, h.border_box());
                 let margins = lpa(&cs.margin_top, content_w).unwrap_or(0.0)
@@ -2028,8 +2100,8 @@ impl Engine<'_> {
             // What each lane holds (with the gap after), for dense packing.
             let mut occupied: Vec<Vec<(f32, f32)>> = vec![Vec::new(); n];
             // Every item: its index in `out`, lanes, left and right ends (with
-            // margins) and whether it stretches.
-            let mut placed: Vec<(usize, usize, usize, f32, f32, bool)> = Vec::new();
+            // margins) and its alignment in the stacking axis.
+            let mut placed: Vec<(usize, usize, usize, f32, f32, Option<ItemAlign>)> = Vec::new();
             for (c, first, span, h, mut f, stretch) in laid {
                 let cs = self.tree.get(c).style.clone();
                 let own = h.margin_left + f.rect.width + h.margin_right;
@@ -2071,8 +2143,11 @@ impl Engine<'_> {
                 }
                 out.push(f);
             }
-            for &(i, first, span, _, right, stretch) in &placed {
-                if !stretch {
+            for &(i, first, span, _, right, align) in &placed {
+                if !matches!(
+                    align,
+                    Some(ItemAlign::Stretch | ItemAlign::End | ItemAlign::Center)
+                ) {
                     continue;
                 }
                 let next = placed
@@ -2086,7 +2161,12 @@ impl Engine<'_> {
                 } else {
                     content_w
                 };
-                out[i].rect.width += (end - right).max(0.0);
+                let space = (end - right).max(0.0);
+                match align {
+                    Some(ItemAlign::Stretch) => out[i].rect.width += space,
+                    Some(ItemAlign::End) => out[i].translate(space, 0.0),
+                    _ => out[i].translate(space / 2.0, 0.0),
+                }
             }
             extent = starts.last().copied().unwrap_or(0.0) + lanes.last().copied().unwrap_or(0.0);
         }

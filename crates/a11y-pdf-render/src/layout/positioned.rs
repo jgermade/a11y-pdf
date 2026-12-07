@@ -799,6 +799,7 @@ impl Engine<'_> {
             }
             let next = columns[j + 1];
             let splitter = Splitter {
+                lanes: false,
                 tree: self.tree,
                 page: g.rect.height,
                 full: g.rect.height,
@@ -875,6 +876,7 @@ impl Engine<'_> {
             let page_bottom = bottom;
             let bottom = forced.unwrap_or(bottom);
             let splitter = Splitter {
+                lanes: false,
                 tree: self.tree,
                 page: g.content_height(),
                 full: g.content_height(),
