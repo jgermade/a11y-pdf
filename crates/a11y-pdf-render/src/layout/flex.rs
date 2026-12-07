@@ -1053,9 +1053,8 @@ impl Engine<'_> {
                 };
                 let end = boundary(r.y + 0.02);
                 // The break goes before the item's margin box.
-                let margin = lpa(&self.tree.get(items[i].id).style.margin_top, width)
-                    .unwrap_or(0.0)
-                    .max(0.0);
+                let margin =
+                    lpa(&self.tree.get(items[i].id).style.margin_top, width).unwrap_or(0.0);
                 let delta = if forced {
                     let top = r.y - margin;
                     if at_boundary(top) {
@@ -1147,6 +1146,10 @@ impl Engine<'_> {
             }
         }
         let (mut out, bottom) = pieces(items, head);
+        // The items keep their offsets: margins are not truncated at breaks.
+        for p in &mut out {
+            p.keep_gap = true;
+        }
         for p in &mut out {
             let Some((b, margin)) = p
                 .fragments

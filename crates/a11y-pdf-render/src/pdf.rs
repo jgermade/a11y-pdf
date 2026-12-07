@@ -881,6 +881,26 @@ impl Painter<'_, '_> {
         }
     }
 
+    /// The z-index of a positioned box placed at the page level, out of its
+    /// ancestors' fragments: with `auto`, it is painted in the stacking context of the
+    /// nearest positioned ancestor with a z-index.
+    fn hoisted_z(&self, id: BoxId, z: i32) -> i32 {
+        if self.tree.get(id).style.z_index.is_some() {
+            return z;
+        }
+        let mut cur = self.tree.get(id).parent;
+        while let Some(p) = cur {
+            let s = &self.tree.get(p).style;
+            if s.position != Position::Static
+                && let Some(z) = s.z_index
+            {
+                return z;
+            }
+            cur = self.tree.get(p).parent;
+        }
+        z
+    }
+
     /// The layers below `f` that are not inside another layer, in tree order;
     /// `artifact` tells whether `f` is inside a repeated copy.
     fn collect_layers<'f>(&self, f: &'f Fragment, artifact: bool, out: &mut Vec<Layer<'f>>) {
@@ -943,7 +963,7 @@ impl Painter<'_, '_> {
                 Some(z) => layers.push(Layer {
                     fragment: f,
                     cb_width,
-                    z,
+                    z: z.map(|z| self.hoisted_z(f.id, z)),
                     artifact: f.repeated,
                 }),
                 None => self.collect_layers(f, false, &mut layers),

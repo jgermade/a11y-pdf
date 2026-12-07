@@ -601,6 +601,8 @@ impl Engine<'_> {
                     gap = 0.0;
                 }
             }
+            // Whether the gap goes on after the piece's own forced break.
+            let mut forced_gap = false;
             if let Some(b) = piece.break_before
                 && flow.fragmentable
                 && body_on_page
@@ -616,10 +618,17 @@ impl Engine<'_> {
                 if !piece.keep_gap {
                     gap = 0.0;
                 }
+                forced_gap = piece.keep_gap;
             }
             // Space before the first piece that crossed a break (free space aligning
             // the lines, in a container taller than them): what is left of it goes on.
-            let mut carried = false;
+            let mut carried = forced_gap;
+            if forced_gap && gap < 0.0 {
+                // (A negative top margin after the break: the piece overflows the top
+                // of the fragmentainer.)
+                flow.y += gap;
+                gap = 0.0;
+            }
             // Whether the piece started in an earlier fragmentainer: what is left of
             // its line cannot break before it any more.
             let mut continued = false;
