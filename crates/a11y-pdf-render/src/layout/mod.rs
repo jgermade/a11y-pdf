@@ -2453,7 +2453,8 @@ impl Engine<'_> {
         });
         let depth = flow.stack.len() - 1;
         let outer_bfc = bfc_root.then(|| flow.enter_bfc());
-        if bfc_root || top_edge > 0.0 {
+        let has_legend = first && self.tree.rendered_legend(id).is_some();
+        if bfc_root || top_edge > 0.0 || has_legend {
             if flow.fragmentable
                 && flow.placed
                 && flow.y + flow.margin.collapsed() + top_edge > flow.limit
@@ -2461,7 +2462,27 @@ impl Engine<'_> {
                 flow.page_break(self.page_rules);
             }
             flow.resolve_margin();
-            flow.y += top_edge;
+            // A fieldset's rendered legend sits over its top border, which is as tall
+            // as the legend, centered on it (HTML, section 15.3.13).
+            match self.tree.rendered_legend(id).filter(|_| first) {
+                Some(legend) => {
+                    let y0 = flow.y;
+                    let at = flow.stack[depth].children.len();
+                    self.layout_block(flow, legend, content_x, h.content, true, None);
+                    flow.resolve_margin();
+                    let height = flow.y - y0;
+                    let edge = height.max(h.border.top);
+                    let shift = (edge - height) / 2.0;
+                    if shift > 0.0 {
+                        for c in &mut flow.stack[depth].children[at..] {
+                            c.translate(0.0, shift);
+                        }
+                    }
+                    flow.y = y0 + edge + h.padding.top;
+                    flow.stack[depth].top_edge = edge + h.padding.top;
+                }
+                None => flow.y += top_edge,
+            }
         }
 
         // Margin boxes are not multi-column containers.
@@ -2473,7 +2494,11 @@ impl Engine<'_> {
             let children: Vec<BoxId> = slice
                 .as_ref()
                 .map_or_else(|| b.children.clone(), |s| s.children.clone());
+            let legend = self.tree.rendered_legend(id);
             for (i, &c) in children.iter().enumerate() {
+                if legend == Some(c) {
+                    continue;
+                }
                 // On a page with another width, the box takes the width it has there.
                 self.refresh_widths(flow);
                 let (content_x, content_width) = flow.stack[depth]

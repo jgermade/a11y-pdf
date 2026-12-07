@@ -252,6 +252,9 @@ pub struct BoxTree {
     /// In-flow blocks inside inline boxes, which split around them: the inline boxes
     /// (as generated, innermost first).
     inline_wrappers: HashMap<BoxId, Vec<BoxId>>,
+    /// The rendered legend of each fieldset: its first in-flow `legend` child, placed
+    /// over the fieldset's top border (HTML, section 15.3.13).
+    legends: HashMap<BoxId, BoxId>,
     /// `string-set` assignments, in document order.
     pub strings: Vec<StringAssignment>,
     /// The counters at each element with an `id`, for `target-counter()`.
@@ -347,6 +350,11 @@ impl BoxTree {
 
     /// The inline boxes a block was inside before they were split around it, innermost
     /// first.
+    /// The rendered legend of fieldset box `id`, if it has one.
+    pub fn rendered_legend(&self, id: BoxId) -> Option<BoxId> {
+        self.legends.get(&id).copied()
+    }
+
     pub fn inline_wrappers(&self, id: BoxId) -> &[BoxId] {
         self.inline_wrappers.get(&id).map_or(&[], Vec::as_slice)
     }
@@ -904,7 +912,24 @@ impl Builder<'_> {
             Display::Block | Display::ListItem | Display::FlowRoot => BoxKind::Block,
             Display::None | Display::Contents => unreachable!("handled above"),
         };
+        let legend = (html && local == "fieldset")
+            .then(|| {
+                children.iter().copied().find(|&c| {
+                    let child = self.tree.get(c);
+                    !child.is_out_of_flow()
+                        && child.node.is_some_and(|n| {
+                            self.doc
+                                .document
+                                .element(n)
+                                .is_some_and(|e| &*e.name.local == "legend")
+                        })
+                })
+            })
+            .flatten();
         let b = self.new_box(kind, style, Some(id), children);
+        if let Some(l) = legend {
+            self.tree.legends.insert(b, l);
+        }
         call.into_iter().chain([b]).collect()
     }
 

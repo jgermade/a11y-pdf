@@ -1231,6 +1231,20 @@ impl Painter<'_, '_> {
 
     /// Paints a fragment and its descendants, except layers (painted on their own);
     /// `cb_width` is the containing block width (for percentage paddings).
+    /// How far down the border of fieldset fragment `f` starts: half the amount its
+    /// rendered legend is taller than its top border, on its first fragment.
+    fn legend_shift(&self, f: &Fragment) -> Option<f32> {
+        if f.continues_before {
+            return None;
+        }
+        let legend = self.tree.rendered_legend(f.id)?;
+        let l = f.children.iter().find(|c| c.id == legend)?;
+        let top = border_widths(&self.tree.get(f.id).style).top;
+        // (The legend's top edge is at the fragment's top when it is the taller.)
+        let height = l.rect.y + l.rect.height - f.rect.y;
+        (height > top + 0.01).then(|| (height - top) / 2.0)
+    }
+
     fn paint(&mut self, surface: &mut Surface, f: &Fragment, cb_width: f32) {
         if matches!(f.kind, FragmentKind::Slice) {
             self.paint_slice(surface, f, cb_width);
@@ -1318,20 +1332,36 @@ impl Painter<'_, '_> {
                 }
             }
             FragmentKind::Box => {
-                let r = f.rect;
+                // A fieldset's border and background start lower, centered on its
+                // rendered legend when that is taller than the top border.
+                let shifted = self.legend_shift(f).map(|d| Fragment {
+                    id: f.id,
+                    rect: crate::layout::Rect {
+                        y: f.rect.y + d,
+                        height: (f.rect.height - d).max(0.0),
+                        ..f.rect
+                    },
+                    kind: FragmentKind::Box,
+                    children: Vec::new(),
+                    continues_before: f.continues_before,
+                    continues_after: f.continues_after,
+                    repeated: f.repeated,
+                });
+                let deco = shifted.as_ref().unwrap_or(f);
+                let r = deco.rect;
                 let is_root = self.tree.root == Some(f.id);
                 if visible && !(self.collapsed && table_part) {
                     self.start_artifact(surface);
                     if !is_root && self.canvas_box != Some(f.id) {
                         fill_rect(surface, r.x, r.y, r.width, r.height, s.background_color);
-                        self.paint_box_image(surface, f, cb_width);
+                        self.paint_box_image(surface, deco, cb_width);
                     }
                     if b.kind == BoxKind::Table && s.border_collapse == BorderCollapse::Collapse {
                         // Collapsed borders go over every background of the table.
                         self.paint_table_parts(surface, f, false);
                         self.paint_table_parts(surface, f, true);
                     }
-                    self.paint_borders(surface, f);
+                    self.paint_borders(surface, deco);
                     surface.end_tagged();
                 }
                 if b.kind == BoxKind::Table {
