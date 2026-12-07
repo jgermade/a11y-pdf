@@ -79,6 +79,99 @@ fn find_fragment(layout: &PagedLayout, id: BoxId) -> Option<(usize, Rect)> {
     })
 }
 
+/// The containing block formed by an inline box (CSS 2.1 section 10.1, for
+/// left-to-right text): from the start of the padding box of its first fragment to the
+/// end of that of its last one, as tall as its fragments in each fragmentainer
+/// together. Horizontal positions of the last fragment are taken in its own
+/// fragmentainer, from the block it is in.
+fn inline_containing_block(
+    layout: &PagedLayout,
+    tree: &crate::boxes::BoxTree,
+    id: BoxId,
+) -> Option<(usize, Rect)> {
+    // (page, block x, fragment rect, group): each fragment with the block fragment it
+    // is in.
+    let mut found: Vec<(usize, f32, Rect, usize)> = Vec::new();
+    fn walk(
+        f: &Fragment,
+        id: BoxId,
+        page: usize,
+        block: (f32, usize),
+        next: &mut usize,
+        found: &mut Vec<(usize, f32, Rect, usize)>,
+    ) {
+        if let FragmentKind::Line { line, .. } = &f.kind {
+            for b in line.inline_boxes.iter().filter(|b| b.id == id) {
+                found.push((
+                    page,
+                    block.0,
+                    Rect {
+                        x: f.rect.x + b.x,
+                        y: f.rect.y + b.y,
+                        width: b.width,
+                        height: b.height,
+                    },
+                    block.1,
+                ));
+            }
+            return;
+        }
+        let block = if matches!(f.kind, FragmentKind::Box)
+            && f.children
+                .iter()
+                .any(|c| matches!(c.kind, FragmentKind::Line { .. }))
+        {
+            *next += 1;
+            (f.rect.x, *next)
+        } else {
+            block
+        };
+        for c in &f.children {
+            walk(c, id, page, block, next, found);
+        }
+    }
+    let mut next = 0;
+    for (i, page) in layout.pages.iter().enumerate() {
+        for f in &page.fragments {
+            walk(f, id, i, (0.0, 0), &mut next, &mut found);
+        }
+    }
+    let &(page, first_block, first, _) = found.first()?;
+    let &(_, last_block, last, _) = found.last()?;
+    let s = &tree.get(id).style;
+    let border = border_widths(s);
+    let start = first.x + border.left - first_block;
+    let end = last.x + last.width - border.right - last_block;
+    let (left, right) = if end >= start {
+        (start, end)
+    } else {
+        (end, start)
+    };
+    // The height: in each fragmentainer, from the top of its first fragment there to
+    // the bottom of its last one.
+    let mut height = 0.0;
+    let mut i = 0;
+    while i < found.len() {
+        let group = found[i].3;
+        let (mut top, mut bottom) = (f32::INFINITY, f32::NEG_INFINITY);
+        while i < found.len() && found[i].3 == group {
+            top = top.min(found[i].2.y);
+            bottom = bottom.max(found[i].2.y + found[i].2.height);
+            i += 1;
+        }
+        height += bottom - top;
+    }
+    Some((
+        page,
+        Rect {
+            x: first_block + left,
+            y: first.y + border.top,
+            width: (right - left).max(0.0),
+            height: (height - border.top - border.bottom).max(0.0),
+        },
+    ))
+}
+
 /// The total height of the fragments of a box.
 fn fragments_height(layout: &PagedLayout, id: BoxId) -> f32 {
     fn walk(f: &Fragment, id: BoxId) -> f32 {
@@ -747,8 +840,14 @@ impl Engine<'_> {
         while let Some(a) = cur {
             let b = self.tree.get(a);
             positioned |= self.makes_containing_block(id, &b.style);
-            // An inline ancestor has no fragment of its own: the block around it
-            // stands in for it.
+            // An inline ancestor: from its fragments on the lines.
+            if positioned
+                && b.kind == BoxKind::Inline
+                && let Some(cb) = inline_containing_block(layout, self.tree, a)
+            {
+                return cb;
+            }
+            // (Without them, the block around it stands in for it.)
             if positioned
                 && b.kind != BoxKind::Inline
                 && let Some((page, r)) = find_fragment(layout, a)
