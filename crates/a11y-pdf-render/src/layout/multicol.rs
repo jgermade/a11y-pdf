@@ -88,7 +88,11 @@ pub(super) fn is_multicol(s: &ComputedStyle) -> bool {
     (s.column_count.is_some() || s.column_width.is_some() || s.column_height.is_some())
         && matches!(
             s.display,
-            Display::Block | Display::FlowRoot | Display::ListItem | Display::InlineBlock
+            Display::Block
+                | Display::FlowRoot
+                | Display::ListItem
+                | Display::InlineBlock
+                | Display::TableCell
         )
 }
 
@@ -674,6 +678,23 @@ impl Engine<'_> {
             end = laid.end;
         }
 
+        // The columns absolutely positioned boxes in the content reach into: column
+        // rules are drawn between them too.
+        // (With how far down the columns of the last row they go, for the rules' height.)
+        let (oof_columns, oof_rule) = match rule {
+            Some(_) if column_height.is_none() => {
+                let h = columns.geometry(1).height;
+                if h.is_finite() && h > 0.0 {
+                    let end = self.oof_end(id, &pages, h);
+                    let n = (end / h - 0.01).ceil().max(0.0) as usize;
+                    let rows_before = n.saturating_sub(1) / count.max(1);
+                    (n, (end - (rows_before * count) as f32 * h).clamp(0.0, h))
+                } else {
+                    (0, 0.0)
+                }
+            }
+            _ => (0, 0.0),
+        };
         let rows: Vec<Vec<Page>> = if one_row {
             vec![pages]
         } else {
@@ -734,7 +755,20 @@ impl Engine<'_> {
             } else {
                 rule_height
             };
-            let used = row.len();
+            let used = row
+                .len()
+                .max(oof_columns.saturating_sub(r * count).min(count));
+            // (The rules of a row the boxes reach past its content go as far as they do.)
+            let rule_height = if oof_columns > r * count {
+                let reach = if oof_columns > (r + 1) * count {
+                    columns.geometry(r * count).height
+                } else {
+                    oof_rule
+                };
+                rule_height.max(reach)
+            } else {
+                rule_height
+            };
             let page_index = flow.pages.len();
             for (i, column) in row.into_iter().enumerate() {
                 let x = content_x + i as f32 * (width + gap);

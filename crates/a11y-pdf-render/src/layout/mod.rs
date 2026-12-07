@@ -2474,6 +2474,17 @@ impl Engine<'_> {
                 return;
             }
             {
+                // (Past the short columns of a nested multicol's first row, to the next,
+                // taller, row it fits.)
+                let h = fragment.rect.height;
+                let mut guard = 0;
+                while flow.taller_row().is_some_and(|row| h <= row + 0.01)
+                    && flow.margin.collapsed() + h > flow.remaining() + 0.01
+                    && guard < 1000
+                {
+                    guard += 1;
+                    flow.page_break(self.page_rules);
+                }
                 let top = flow.place_monolithic(fragment.rect.height, self.page_rules);
                 fragment.translate(x - fragment.rect.x, top - fragment.rect.y);
                 flow.push_fragment(fragment);
