@@ -565,7 +565,9 @@ impl Engine<'_> {
                 for p in header {
                     place(flow, p, true);
                 }
-                gap = 0.0;
+                if !piece.keep_gap {
+                    gap = 0.0;
+                }
             }
             // Space before the first piece that crossed a break (free space aligning
             // the lines, in a container taller than them): what is left of it goes on.
@@ -622,7 +624,12 @@ impl Engine<'_> {
                     carried = true;
                     continue;
                 }
-                if !fresh && piece.keep_gap && flow.y + gap >= flow.limit - footer_h - 0.01 {
+                // (At the top of a fragmentainer, only a gap as tall as it goes on.)
+                if piece.keep_gap
+                    && gap > 0.0
+                    && (!fresh || gap >= flow.limit - flow.y - footer_h - 0.01)
+                    && flow.y + gap >= flow.limit - footer_h - 0.01
+                {
                     // Not even the gap fits: what is left of it goes on.
                     gap -= (flow.limit - footer_h - flow.y).max(0.0);
                     flow.y = flow.limit - footer_h;

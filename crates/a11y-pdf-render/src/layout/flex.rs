@@ -895,6 +895,8 @@ impl Engine<'_> {
         groups: Vec<Piece>,
         head: f32,
         bottom: f32,
+        broke_before: bool,
+        width: f32,
     ) -> (Vec<Piece>, f32) {
         let mut items = Vec::new();
         let mut y = head;
@@ -927,7 +929,10 @@ impl Engine<'_> {
             at_top: false,
         };
         // Flex lines: items whose horizontal extents overlap.
-        let mut order: Vec<usize> = (0..items.len()).collect();
+        // (Placeholders of absolutely positioned children are in no line.)
+        let mut order: Vec<usize> = (0..items.len())
+            .filter(|&i| matches!(items[i].kind, FragmentKind::Box))
+            .collect();
         order.sort_by(|&a, &b| items[a].rect.x.total_cmp(&items[b].rect.x));
         let mut lines: Vec<(f32, f32, Vec<usize>)> = Vec::new();
         for i in order {
@@ -948,22 +953,35 @@ impl Engine<'_> {
         if lines.len() < 2 {
             return (groups, bottom);
         }
-        for (_, _, mut line) in lines {
+        // Items a forced break moved, with the break: a piece they start breaks
+        // before it.
+        let mut moved = HashMap::new();
+        for (n, (_, _, mut line)) in lines.into_iter().enumerate() {
             line.sort_by(|&a, &b| items[a].rect.y.total_cmp(&items[b].rect.y));
             let mut shift = 0.0;
             for k in 0..line.len() {
                 let i = line[k];
                 items[i].translate(0.0, shift);
                 let r = items[i].rect;
-                let forced = k > 0
-                    && (self.edge_break(flow, items[line[k - 1]].id, true).is_some()
-                        || self.edge_break(flow, items[i].id, false).is_some());
+                // A forced break before the first item of a line moves that line,
+                // unless one went before the container (propagated from its items).
+                let forced = if k > 0 {
+                    self.edge_break(flow, items[line[k - 1]].id, true).is_some()
+                        || self.edge_break(flow, items[i].id, false).is_some()
+                } else {
+                    n > 0 && !broke_before && self.edge_break(flow, items[i].id, false).is_some()
+                };
                 let end = boundary(r.y + 0.02);
+                // The break goes before the item's margin box.
+                let margin = lpa(&self.tree.get(items[i].id).style.margin_top, width)
+                    .unwrap_or(0.0)
+                    .max(0.0);
                 let delta = if forced {
-                    if at_boundary(r.y) {
+                    let top = r.y - margin;
+                    if at_boundary(top) {
                         0.0
                     } else {
-                        boundary(r.y) - r.y
+                        boundary(top) - top
                     }
                 } else if splitter.whole(&items[i])
                     && end < r.y + r.height - 0.01
@@ -974,6 +992,16 @@ impl Engine<'_> {
                 } else {
                     0.0
                 };
+                if delta > 0.0 && forced {
+                    let b = self.edge_break(flow, items[i].id, false).or_else(|| {
+                        (k > 0)
+                            .then(|| self.edge_break(flow, items[line[k - 1]].id, true))
+                            .flatten()
+                    });
+                    if let Some(b) = b {
+                        moved.insert(items[i].id, (b, margin));
+                    }
+                }
                 if delta > 0.0 {
                     items[i].translate(0.0, delta);
                     shift += delta;
@@ -1000,7 +1028,22 @@ impl Engine<'_> {
                 }
             }
         }
-        pieces(items, head)
+        let (mut out, bottom) = pieces(items, head);
+        for p in &mut out {
+            let Some((b, margin)) = p
+                .fragments
+                .iter()
+                .filter(|f| f.rect.y.abs() < 0.01)
+                .find_map(|f| moved.get(&f.id).copied())
+            else {
+                continue;
+            };
+            // After the break, the item's top margin.
+            p.break_before = Some(b);
+            p.gap_before = margin;
+            p.keep_gap = true;
+        }
+        (out, bottom)
     }
 
     /// Lays out a flex or grid container into the flow.
@@ -1138,7 +1181,8 @@ impl Engine<'_> {
             .and_then(|p| p.break_before.take())
             .filter(|_| !flow.forces(s.break_before))
             .unwrap_or(s.break_before);
-        if flow.forces(before) {
+        let broke_before = flow.forces(before);
+        if broke_before {
             flow.pending_break = Some(before);
         }
         flow.apply_pending_break(self.page_rules);
@@ -1190,7 +1234,7 @@ impl Engine<'_> {
             FlexDirection::Column | FlexDirection::ColumnReverse
         );
         let (pieces, bottom) = if b_kind == BoxKind::Flex && column && flow.fragmentable {
-            self.break_flex_lines(flow, pieces, head, bottom)
+            self.break_flex_lines(flow, pieces, head, bottom, broke_before, h.content)
         } else {
             (pieces, bottom)
         };
