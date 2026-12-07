@@ -164,6 +164,7 @@ impl LayoutBox {
                     | Display::InlineTable
                     | Display::InlineFlex
                     | Display::InlineGrid
+                    | Display::InlineGridLanes
             ),
         }
     }
@@ -888,7 +889,9 @@ impl Builder<'_> {
             Display::TableColumnGroup => BoxKind::TableColumnGroup,
             Display::TableColumn => BoxKind::TableColumn,
             Display::Flex | Display::InlineFlex => BoxKind::Flex,
-            Display::Grid | Display::InlineGrid => BoxKind::Grid,
+            Display::Grid | Display::InlineGrid | Display::GridLanes | Display::InlineGridLanes => {
+                BoxKind::Grid
+            }
             Display::Block | Display::ListItem | Display::FlowRoot => BoxKind::Block,
             Display::None | Display::Contents => unreachable!("handled above"),
         };

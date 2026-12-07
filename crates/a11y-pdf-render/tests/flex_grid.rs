@@ -443,3 +443,49 @@ fn percentages_in_a_flexed_item_refer_to_its_size() {
     );
     assert_eq!(rects(&layout, &s, &tree, "p")[0].height, 100.0);
 }
+
+#[test]
+fn grid_lanes_stack_items_in_the_shortest_lane() {
+    // Three 50px column lanes with 10px gaps: auto items go where they start the
+    // earliest (the first such lane), explicit ones in their lanes, spanning ones
+    // below the lanes they span.
+    let (s, tree, layout) = run(
+        "<div class=c style='display: grid-lanes; grid-template-columns: repeat(3, 50px);
+         gap: 10px; width: 170px'>
+         <div class=a style='height: 40px'></div>
+         <div class=b style='height: 20px'></div>
+         <div class=d style='height: 30px; grid-column: 3'></div>
+         <div class=e style='height: 10px'></div>
+         <div class=f style='height: 10px; grid-column: span 2'></div>
+         </div>",
+    );
+    let at = |class| xywh(&rects(&layout, &s, &tree, class)[0]);
+    assert_eq!(at("a"), (20.0, 20.0, 50.0, 40.0));
+    assert_eq!(at("b"), (80.0, 20.0, 50.0, 20.0));
+    assert_eq!(at("d"), (140.0, 20.0, 50.0, 30.0));
+    // Lane 2 ends first (at 40 + 10 gap).
+    assert_eq!(at("e"), (80.0, 50.0, 50.0, 10.0));
+    // Spanning two lanes: lanes 2 and 3 are free from 70, lanes 1 and 2 from 70 too;
+    // the first wins.
+    assert_eq!(at("f"), (20.0, 70.0, 110.0, 10.0));
+    // The container is as tall as its tallest lane.
+    assert_eq!(at("c"), (20.0, 20.0, 170.0, 60.0));
+}
+
+#[test]
+fn grid_lanes_in_rows_place_items_side_by_side() {
+    let (s, tree, layout) = run(
+        "<div class=c style='display: grid-lanes; grid-template-rows: 30px 20px;
+         column-gap: 5px; row-gap: 0; width: 200px'>
+         <div class=a style='width: 40px'></div>
+         <div class=b style='width: 10px'></div>
+         <div class=d style='width: 20px'></div>
+         </div>",
+    );
+    let at = |class| xywh(&rects(&layout, &s, &tree, class)[0]);
+    // Items stretch to their lane's height.
+    assert_eq!(at("a"), (20.0, 20.0, 40.0, 30.0));
+    assert_eq!(at("b"), (20.0, 50.0, 10.0, 20.0));
+    assert_eq!(at("d"), (35.0, 50.0, 20.0, 20.0));
+    assert_eq!(at("c"), (20.0, 20.0, 200.0, 50.0));
+}

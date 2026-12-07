@@ -26,7 +26,9 @@ use super::{
 };
 use crate::boxes::{BoxId, BoxKind};
 use crate::style::grid::{GridLine, Repeat, TrackBreadth, TrackList, TrackListItem, TrackSize};
-use crate::style::properties::{BoxSizing, ContentAlign, FlexDirection, FlexWrap, ItemAlign};
+use crate::style::properties::{
+    BoxSizing, ContentAlign, Display, FlexDirection, FlexWrap, ItemAlign,
+};
 use crate::style::values::{LengthPercentage, LengthPercentageAuto, MaxSize};
 
 type Style = taffy::Style<String>;
@@ -999,7 +1001,11 @@ impl Engine<'_> {
         let width = h.border_box();
         let head = h.border.top + h.padding.top;
 
-        let (items, height, rows) = {
+        let lanes = matches!(s.display, Display::GridLanes | Display::InlineGridLanes);
+        let (items, height, rows) = if lanes {
+            let (items, height) = self.lanes(id, x, width);
+            (items, height, None)
+        } else {
             let used = self.used_height(id, &s.height).filter(
                 |_| matches!(&s.height, LengthPercentageAuto::Value(l) if l.has_percentage()),
             );
@@ -1017,6 +1023,18 @@ impl Engine<'_> {
             );
             let rows = tree.grid_rows.take();
             (tree.items(0, x, 0.0), out.size.height, rows)
+        };
+        let height = if lanes {
+            // A definite height of the container.
+            self.used_height(id, &s.height)
+                .map_or(height, |v| match s.box_sizing {
+                    BoxSizing::ContentBox => {
+                        v + h.border.top + h.border.bottom + h.padding.top + h.padding.bottom
+                    }
+                    BoxSizing::BorderBox => v,
+                })
+        } else {
+            height
         };
 
         // Forced breaks before and after items apply between the pieces (flex lines,
@@ -1060,8 +1078,7 @@ impl Engine<'_> {
 
         if flow.fragmentable && flow.placed {
             let avoid_inside = !matches!(s.break_inside, BreakInside::Auto);
-            let avoid_after =
-                matches!(s.break_after, BreakBetween::Avoid | BreakBetween::AvoidPage);
+            let avoid_after = next.is_some_and(|n| self.avoids_break_between(id, n));
             let mut needed = if avoid_inside {
                 height
             } else {
@@ -1168,5 +1185,268 @@ impl Engine<'_> {
         } else {
             self.after_break(flow, &s);
         }
+    }
+}
+
+/// The sizes of the tracks of a lane container's lane axis, `available` long; `auto`
+/// and content-sized tracks are flexible (`1fr`) unless `content` gives their sizes.
+fn lane_sizes(list: &TrackList, available: f32, gap: f32, content: Option<&[f32]>) -> Vec<f32> {
+    let mut tracks: Vec<TrackSize> = Vec::new();
+    for item in &list.items {
+        match item {
+            TrackListItem::Track(t) => tracks.push(*t),
+            TrackListItem::Repeat {
+                count, tracks: r, ..
+            } => {
+                let n = match count {
+                    Repeat::Count(n) => usize::from(*n),
+                    // As many as fit, for fixed sizes.
+                    Repeat::AutoFill | Repeat::AutoFit => {
+                        let one: f32 = r
+                            .iter()
+                            .map(|t| match t {
+                                TrackSize::Breadth(TrackBreadth::Length(l))
+                                | TrackSize::MinMax(TrackBreadth::Length(l), _) => {
+                                    l.resolve(available)
+                                }
+                                _ => 0.0,
+                            })
+                            .sum::<f32>();
+                        if one > 0.0 {
+                            (((available + gap) / (one + gap * r.len() as f32)).floor() as usize)
+                                .max(1)
+                        } else {
+                            1
+                        }
+                    }
+                };
+                for _ in 0..n.min(1000) {
+                    tracks.extend(r.iter().cloned());
+                }
+            }
+        }
+    }
+    if tracks.is_empty() {
+        tracks.push(TrackSize::Breadth(TrackBreadth::Auto));
+    }
+    let n = tracks.len();
+    let mut sizes = vec![0.0f32; n];
+    let mut fr = vec![0.0f32; n];
+    for (i, t) in tracks.iter().enumerate() {
+        let breadth = match t {
+            TrackSize::Breadth(b) | TrackSize::MinMax(_, b) => *b,
+            TrackSize::FitContent(l) => TrackBreadth::Length(*l),
+        };
+        match breadth {
+            TrackBreadth::Length(l) => sizes[i] = l.resolve(available),
+            TrackBreadth::Fr(f) => fr[i] = f,
+            _ => match content {
+                Some(c) => sizes[i] = c.get(i).copied().unwrap_or(0.0),
+                None => fr[i] = 1.0,
+            },
+        }
+    }
+    let total_fr: f32 = fr.iter().sum();
+    if total_fr > 0.0 {
+        let fixed: f32 = sizes.iter().sum::<f32>() + gap * (n - 1) as f32;
+        let free = (available - fixed).max(0.0);
+        for i in 0..n {
+            if fr[i] > 0.0 {
+                sizes[i] = free * fr[i] / total_fr.max(1.0);
+            }
+        }
+    }
+    sizes
+}
+
+/// The first lane and the number of lanes an item's placement (`start`, `end`) gives
+/// among `n` lanes; `None` as the first lane for automatic placement.
+fn lane_span(start: &GridLine, end: &GridLine, n: usize) -> (Option<usize>, usize) {
+    let line = |k: i16| -> i64 {
+        if k > 0 {
+            i64::from(k)
+        } else {
+            n as i64 + 2 + i64::from(k)
+        }
+    };
+    let span_of = |l: &GridLine| match l {
+        GridLine::Span(m) | GridLine::NamedSpan(_, m) => Some(usize::from(*m).max(1)),
+        _ => None,
+    };
+    let (first, span) = match (start, end) {
+        (GridLine::Line(a), GridLine::Line(b)) => {
+            let (a, b) = (line(*a), line(*b));
+            let (a, b) = (a.min(b), a.max(b));
+            (Some(a - 1), ((b - a).max(1)) as usize)
+        }
+        (GridLine::Line(a), e) => (Some(line(*a) - 1), span_of(e).unwrap_or(1)),
+        (s, GridLine::Line(b)) => {
+            let span = span_of(s).unwrap_or(1);
+            (Some(line(*b) - 1 - span as i64), span)
+        }
+        (s, e) => (None, span_of(s).or(span_of(e)).unwrap_or(1)),
+    };
+    let span = span.clamp(1, n.max(1));
+    let first = first.map(|f| (f.max(0) as usize).min(n.saturating_sub(span)));
+    (first, span)
+}
+
+impl Engine<'_> {
+    /// Lays out a lane container (`display: grid-lanes`, CSS Grid Layout 3): items go
+    /// in order into the lanes (columns of `grid-template-columns`, or rows of
+    /// `grid-template-rows` when only those are given) where they can start the
+    /// earliest, stacked in each lane. Returns the item fragments, for the container's
+    /// border box at (`x`, 0), and its border-box height.
+    pub(super) fn lanes(&mut self, id: BoxId, x: f32, width: f32) -> (Vec<Fragment>, f32) {
+        let s = self.tree.get(id).style.clone();
+        let (b, p) = (border_widths(&s), paddings(&s, width));
+        let content_x = x + b.left + p.left;
+        let content_y = b.top + p.top;
+        let content_w = (width - b.left - b.right - p.left - p.right).max(0.0);
+        let rows =
+            s.grid_template_columns.items.is_empty() && !s.grid_template_rows.items.is_empty();
+        let column_gap = s.column_gap.map_or(0.0, |g| g.resolve(content_w));
+        let row_gap = s.row_gap.resolve(0.0);
+        let tolerance = s.font_size;
+        let mut items: Vec<BoxId> = self.tree.get(id).children.clone();
+        items.retain(|&c| !self.is_absolute(c));
+        items.sort_by_key(|&c| self.tree.get(c).style.order);
+        let mut out = Vec::new();
+        let mut extent = 0.0f32;
+        if !rows {
+            let lanes = lane_sizes(&s.grid_template_columns, content_w, column_gap, None);
+            let n = lanes.len();
+            let starts: Vec<f32> = lanes
+                .iter()
+                .scan(0.0, |at, w| {
+                    let x = *at;
+                    *at += w + column_gap;
+                    Some(x)
+                })
+                .collect();
+            let mut running = vec![0.0f32; n];
+            for c in items {
+                let cs = self.tree.get(c).style.clone();
+                let (first, span) = lane_span(&cs.grid_column_start, &cs.grid_column_end, n);
+                let top_of = |f: usize| running[f..f + span].iter().copied().fold(0.0, f32::max);
+                let first = first.unwrap_or_else(|| {
+                    let best = (0..=n - span).map(top_of).fold(f32::INFINITY, f32::min);
+                    (0..=n - span)
+                        .find(|&f| top_of(f) <= best + tolerance)
+                        .unwrap_or(0)
+                });
+                let lane_w = starts[first + span - 1] + lanes[first + span - 1] - starts[first];
+                let h = self.horizontal(c, lane_w, false);
+                let mut f = self.layout_cell(c, h.border_box());
+                let margin_top = lpa(&cs.margin_top, lane_w).unwrap_or(0.0);
+                let margin_bottom = lpa(&cs.margin_bottom, lane_w).unwrap_or(0.0);
+                let top = top_of(first);
+                f.translate(
+                    content_x + starts[first] + h.margin_left - f.rect.x,
+                    content_y + top + margin_top - f.rect.y,
+                );
+                let bottom = top + margin_top + f.rect.height + margin_bottom;
+                for r in &mut running[first..first + span] {
+                    *r = bottom + row_gap;
+                }
+                extent = extent.max(bottom);
+                out.push(f);
+            }
+        } else {
+            // Row lanes: lay the items out first, at their shrink-to-fit widths, to
+            // size `auto` lanes by their content.
+            let probe = lane_sizes(&s.grid_template_rows, 0.0, row_gap, None);
+            let n = probe.len();
+            let mut laid = Vec::new();
+            let mut natural = vec![0.0f32; n];
+            for &c in &items {
+                let cs = self.tree.get(c).style.clone();
+                let (first, span) = lane_span(&cs.grid_row_start, &cs.grid_row_end, n);
+                // `stretch` in the stacking axis fills the container.
+                let justify = match cs.justify_self {
+                    ItemAlign::Normal => s.justify_items,
+                    j => j,
+                };
+                let stretch =
+                    justify == ItemAlign::Stretch && matches!(cs.width, LengthPercentageAuto::Auto);
+                let h = self.horizontal(c, content_w, !stretch);
+                let f = self.layout_cell(c, h.border_box());
+                let margins = lpa(&cs.margin_top, content_w).unwrap_or(0.0)
+                    + lpa(&cs.margin_bottom, content_w).unwrap_or(0.0);
+                if span == 1
+                    && let Some(l) = first
+                {
+                    natural[l] = natural[l].max(f.rect.height + margins);
+                }
+                laid.push((c, first, span, h, f));
+            }
+            // Automatically placed items size the lanes they could go in alike.
+            let auto_max = laid
+                .iter()
+                .filter(|l| l.1.is_none() && l.2 == 1)
+                .map(|l| l.4.rect.height)
+                .fold(0.0, f32::max);
+            for v in &mut natural {
+                *v = v.max(auto_max);
+            }
+            let used = self.used_height(id, &s.height).unwrap_or(0.0);
+            let lanes = lane_sizes(&s.grid_template_rows, used, row_gap, Some(&natural));
+            let starts: Vec<f32> = lanes
+                .iter()
+                .scan(0.0, |at, h| {
+                    let y = *at;
+                    *at += h + row_gap;
+                    Some(y)
+                })
+                .collect();
+            let mut running = vec![0.0f32; n];
+            for (c, first, span, h, mut f) in laid {
+                let cs = self.tree.get(c).style.clone();
+                let left_of = |l: usize| running[l..l + span].iter().copied().fold(0.0, f32::max);
+                let first = first.unwrap_or_else(|| {
+                    let best = (0..=n - span).map(left_of).fold(f32::INFINITY, f32::min);
+                    (0..=n - span)
+                        .find(|&l| left_of(l) <= best + tolerance)
+                        .unwrap_or(0)
+                });
+                let lane_h = starts[first + span - 1] + lanes[first + span - 1] - starts[first];
+                let margin_top = lpa(&cs.margin_top, content_w).unwrap_or(0.0);
+                let margin_bottom = lpa(&cs.margin_bottom, content_w).unwrap_or(0.0);
+                if matches!(cs.height, LengthPercentageAuto::Auto) {
+                    f.rect.height = (lane_h - margin_top - margin_bottom).max(f.rect.height);
+                }
+                let left = left_of(first);
+                f.translate(
+                    content_x + left + h.margin_left - f.rect.x,
+                    content_y + starts[first] + margin_top - f.rect.y,
+                );
+                let right = left + h.margin_left + f.rect.width + h.margin_right;
+                for r in &mut running[first..first + span] {
+                    *r = right + column_gap;
+                }
+                out.push(f);
+            }
+            extent = starts.last().copied().unwrap_or(0.0) + lanes.last().copied().unwrap_or(0.0);
+        }
+        // Absolutely positioned children: placeholders at the content box's corner.
+        for &c in &self.tree.get(id).children.clone() {
+            if self.is_absolute(c) {
+                out.push(Fragment {
+                    id: c,
+                    rect: Rect {
+                        x: content_x,
+                        y: content_y,
+                        width: 0.0,
+                        height: 0.0,
+                    },
+                    kind: FragmentKind::Placeholder,
+                    children: Vec::new(),
+                    continues_before: false,
+                    continues_after: false,
+                    repeated: false,
+                });
+            }
+        }
+        (out, extent + b.top + p.top + b.bottom + p.bottom)
     }
 }

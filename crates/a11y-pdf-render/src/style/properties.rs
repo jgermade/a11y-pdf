@@ -102,6 +102,10 @@ keywords! {
         Grid = "grid",
         /// `inline-grid`.
         InlineGrid = "inline-grid",
+        /// `grid-lanes` (CSS Grid Layout 3: masonry).
+        GridLanes = "grid-lanes",
+        /// `inline-grid-lanes`.
+        InlineGridLanes = "inline-grid-lanes",
     }
 }
 
@@ -128,6 +132,8 @@ impl Display {
             ["flex", "inline"] => Display::InlineFlex,
             ["block", "grid"] => Display::Grid,
             ["grid", "inline"] => Display::InlineGrid,
+            ["block", "grid-lanes"] => Display::GridLanes,
+            ["grid-lanes", "inline"] => Display::InlineGridLanes,
             ["block", "table"] => Display::Table,
             ["inline", "table"] => Display::InlineTable,
             ["block", "list-item"] | ["flow", "list-item"] | ["block", "flow", "list-item"] => {
@@ -145,6 +151,7 @@ impl Display {
             Display::InlineTable => Display::Table,
             Display::InlineFlex => Display::Flex,
             Display::InlineGrid => Display::Grid,
+            Display::InlineGridLanes => Display::GridLanes,
             Display::TableRowGroup
             | Display::TableHeaderGroup
             | Display::TableFooterGroup
@@ -167,6 +174,7 @@ impl Display {
                 | Display::Table
                 | Display::Flex
                 | Display::Grid
+                | Display::GridLanes
         )
     }
 }

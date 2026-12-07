@@ -667,7 +667,12 @@ fn fixup(style: &mut ComputedStyle, parent: Option<&ComputedStyle>, is_root: boo
     let parent_is_container = parent.is_some_and(|p| {
         matches!(
             p.display,
-            Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid
+            Display::Flex
+                | Display::InlineFlex
+                | Display::Grid
+                | Display::InlineGrid
+                | Display::GridLanes
+                | Display::InlineGridLanes
         )
     });
     if style.display != Display::None
