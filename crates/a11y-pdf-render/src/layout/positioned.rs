@@ -355,6 +355,20 @@ impl Engine<'_> {
             return vec![(page, f)];
         }
         let mut cur = cb_box.and_then(|c| self.tree.get(c).parent);
+        // (The static block position of a flex child, though, aligned in its
+        // fragmented container, is in the columns of a multi-column containing block.)
+        // It is placed in its column, not split across the next ones.
+        let s = &self.tree.get(id).style;
+        let mut static_only = false;
+        if matches!(s.top, LengthPercentageAuto::Auto)
+            && matches!(s.bottom, LengthPercentageAuto::Auto)
+            && self.flex_static.contains_key(&id)
+            && let Some(c) = cb_box
+            && regions.iter().any(|g| g.container == c)
+        {
+            cur = Some(c);
+            static_only = true;
+        }
         let container = loop {
             let Some(c) = cur else {
                 return vec![(page, f)];
@@ -462,6 +476,9 @@ impl Engine<'_> {
             columns[j].rect.x - columns[k].rect.x,
             columns[j].rect.y + (top - columns[j].start) - f.rect.y,
         );
+        if static_only {
+            return vec![(columns[j].page, f)];
+        }
         let mut out = Vec::new();
         let mut rest = vec![f];
         loop {

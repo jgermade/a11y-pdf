@@ -60,6 +60,8 @@ struct Tree<'e, 'a> {
     /// The rows of the outermost container when it is a grid: start and end of each
     /// track, from its border box.
     grid_rows: Option<Vec<(f32, f32)>>,
+    /// Whether the container is laid out to be fragmented.
+    fragmenting: bool,
 }
 
 fn calc_handle(index: usize) -> CalcHandle {
@@ -116,6 +118,7 @@ impl<'e, 'a> Tree<'e, 'a> {
             calcs: Vec::new(),
             laid: HashMap::new(),
             grid_rows: None,
+            fragmenting: false,
         }
     }
 
@@ -269,6 +272,23 @@ impl<'e, 'a> Tree<'e, 'a> {
             width: self.lpa(&s.min_width),
             height: self.lpa(&s.min_height),
         };
+        // In fragmentation, an item of auto height in a column flex container of auto
+        // height expands to hold its content, whatever its `min-height` (as Blink
+        // does).
+        if self.fragmenting
+            && matches!(s.height, LengthPercentageAuto::Auto)
+            && let Some(p) = b.parent
+            && let ps = &self.engine.tree.get(p).style
+            && self.engine.tree.get(p).kind == BoxKind::Flex
+            && matches!(
+                ps.flex_direction,
+                FlexDirection::Column | FlexDirection::ColumnReverse
+            )
+            && matches!(ps.height, LengthPercentageAuto::Auto)
+            && matches!(ps.max_height, MaxSize::None)
+        {
+            t.min_size.height = taffy::LengthPercentageAuto::auto();
+        }
         let max = |tree: &mut Self, v: &MaxSize| match v {
             MaxSize::None => taffy::LengthPercentageAuto::auto(),
             MaxSize::Value(l) => tree.lpa(&LengthPercentageAuto::Value(*l)),
@@ -1171,6 +1191,7 @@ impl Engine<'_> {
                 |_| matches!(&s.height, LengthPercentageAuto::Value(l) if l.has_percentage()),
             );
             let mut tree = Tree::new(self);
+            tree.fragmenting = flow.fragmentable && flow.limit.is_finite();
             tree.build(id);
             // Percentages of the container's own height refer to its containing block.
             if let Some(h) = used {
