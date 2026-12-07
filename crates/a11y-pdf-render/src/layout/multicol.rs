@@ -24,6 +24,10 @@ pub(super) struct Columns {
     pub rest: f32,
     /// The height of the columns from this index on (a balanced last row).
     pub last: Option<(usize, f32)>,
+    /// Whether the first row starts below the top of the enclosing fragmentainer: the
+    /// tops of its columns are not the start of a fragmentainer for content that
+    /// would rather move to the next one (as Blink has it).
+    pub inset: bool,
 }
 
 impl Columns {
@@ -508,6 +512,11 @@ impl Engine<'_> {
             first,
             rest: page,
             last: None,
+            inset: flow.fragmentable
+                && flow.limit.is_finite()
+                && column_height.is_none()
+                && first < page - 0.01
+                && flow.y > flow.geometry.area_top() + 0.01,
         };
         let ColumnFlow {
             mut pages,

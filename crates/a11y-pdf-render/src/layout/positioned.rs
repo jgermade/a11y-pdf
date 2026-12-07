@@ -843,6 +843,16 @@ impl Engine<'_> {
         let height = fragment.rect.height;
         let (x, static_y) = match self.flex_static.get(&id) {
             Some(&area) => {
+                // A container that is the containing block is as tall as its fragments
+                // together: space consumed by breaks counts.
+                let mut area = area;
+                if let Some(parent) = self.tree.get(id).parent
+                    && self.tree.get(parent).style.position != Position::Static
+                {
+                    let ps = &self.tree.get(parent).style;
+                    let p = paddings(ps, cb_w);
+                    area.1 = area.1.max(cb.height - p.top - p.bottom);
+                }
                 let (dx, dy) = self.flex_static_offset(
                     id,
                     area,

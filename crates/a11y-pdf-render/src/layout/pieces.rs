@@ -615,6 +615,9 @@ impl Engine<'_> {
             // Space before the first piece that crossed a break (free space aligning
             // the lines, in a container taller than them): what is left of it goes on.
             let mut carried = false;
+            // Whether the piece started in an earlier fragmentainer: what is left of
+            // its line cannot break before it any more.
+            let mut continued = false;
             loop {
                 if broke && !body_on_page && !carried {
                     // Gaps at the top of a page are dropped.
@@ -655,8 +658,13 @@ impl Engine<'_> {
                 }
                 gap = gap.max(0.0);
                 let page = flow.geometry.content_height();
-                let fresh =
-                    !body_on_page && flow.y <= flow.geometry.area_top() + head + header_h + 0.01;
+                let inset = flow
+                    .columns
+                    .as_ref()
+                    .is_some_and(|c| c.inset && flow.pages.len() < c.count);
+                let fresh = !body_on_page
+                    && !inset
+                    && flow.y <= flow.geometry.area_top() + head + header_h + 0.01;
                 broke = true;
                 let next_page = |engine: &Self, flow: &mut Flow| {
                     // Next page, with the footer and header repeated.
@@ -704,12 +712,26 @@ impl Engine<'_> {
                 let cut = (flow.limit - flow.y - footer_h - foot).max(0.0);
                 let mut splitter = Splitter {
                     tree: self.tree,
-                    page: page - head - header_h - footer_h,
+                    // (Content that avoids breaks inside moves on from an inset
+                    // column, whether or not it fits the next one.)
+                    page: if inset {
+                        f32::INFINITY
+                    } else {
+                        page - head - header_h - footer_h
+                    },
                     full: page,
                     strict: true,
                     slice_tall: flow.columns.is_none(),
                     at_top: fresh,
                 };
+                // (An item that avoids breaks inside moves its line down only when it
+                // fits a fragmentainer.)
+                let next_height = flow.next_page_height(self.page_rules);
+                let line_top = piece
+                    .fragments
+                    .iter()
+                    .map(|f| f.rect.y)
+                    .fold(f32::INFINITY, f32::min);
                 // Without lines, the boxes split anywhere, as empty blocks do.
                 let boxes_only = !splitter.has_leaf(&piece.fragments);
                 let (mut first, mut rest) = splitter.split(piece.fragments.clone(), cut);
@@ -725,10 +747,15 @@ impl Engine<'_> {
                 let item_splits = side_by_side
                     && cut > 0.01
                     && !has_line(&piece.fragments)
-                    && piece.fragments.iter().all(|f| {
-                        matches!(f.kind, FragmentKind::Box)
-                            && matches!(self.tree.get(f.id).style.break_inside, BreakInside::Auto)
-                    });
+                    && (continued
+                        || piece.fragments.iter().all(|f| {
+                            matches!(f.kind, FragmentKind::Box)
+                                && (matches!(
+                                    self.tree.get(f.id).style.break_inside,
+                                    BreakInside::Auto
+                                ) || f.rect.y > line_top + 0.01
+                                    || f.rect.height > next_height + 0.01)
+                        }));
                 if !has_leaf(&first)
                     && !(boxes_only && cut > 0.01)
                     && !item_splits
@@ -808,6 +835,7 @@ impl Engine<'_> {
                     avoid_before: false,
                     keep_gap: piece.keep_gap,
                 };
+                continued = true;
                 next_page(self, flow);
                 body_on_page = false;
             }
