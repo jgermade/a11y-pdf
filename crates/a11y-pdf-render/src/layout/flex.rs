@@ -1033,6 +1033,59 @@ impl Engine<'_> {
         if lines.len() < 2 {
             return (groups, bottom);
         }
+        let container_at_top = flow.y - head <= flow.geometry.area_top() + 0.01;
+        // The parts of an item split at the fragmentainer ends it crosses, positioned
+        // in the container, each within one fragmentainer.
+        let split_parts = |f: &Fragment| -> Vec<Fragment> {
+            if !matches!(f.kind, FragmentKind::Box) || splitter.whole(f) {
+                return vec![f.clone()];
+            }
+            let mut out = Vec::new();
+            let (mut top, mut h) = (f.rect.y, f.rect.height);
+            let mut g = f.clone();
+            g.translate(0.0, -top);
+            let mut part = vec![g];
+            for _ in 0..1000 {
+                let cut = boundary(top + 0.02) - top;
+                if cut >= h - 0.01 || cut <= 0.01 {
+                    break;
+                }
+                let sp = Splitter {
+                    at_top: at_boundary(top) || (top <= head + 0.01 && container_at_top),
+                    ..splitter
+                };
+                let (first_part, mut rest) = sp.split(part, cut);
+                if rest.is_empty() {
+                    part = first_part;
+                    break;
+                }
+                for mut a in first_part {
+                    a.translate(0.0, top);
+                    out.push(a);
+                }
+                sp.normalize_rest(&mut rest, cut);
+                let auto = matches!(self.tree.get(f.id).style.height, LengthPercentageAuto::Auto)
+                    || matches!(self.tree.get(f.id).style.flex_basis, FlexBasis::Content);
+                let rest_h = if auto {
+                    super::pieces::bottom_of(&rest).max(h - cut)
+                } else {
+                    h - cut
+                };
+                for r in &mut rest {
+                    if matches!(r.kind, FragmentKind::Box) && r.id == f.id {
+                        r.rect.height = rest_h - r.rect.y;
+                    }
+                }
+                (part, top, h) = (rest, top + cut, rest_h);
+            }
+            for mut a in part {
+                a.translate(0.0, top);
+                out.push(a);
+            }
+            out
+        };
+        // How much each item grew from the content its breaks pushed down.
+        let mut extra: HashMap<usize, f32> = HashMap::new();
         // Items a forced break moved, with the break: a piece they start breaks
         // before it.
         let mut moved = HashMap::new();
@@ -1095,27 +1148,16 @@ impl Engine<'_> {
                 if delta > 0.0 {
                     items[i].translate(0.0, delta);
                     shift += delta;
-                } else if !forced && !splitter.whole(&items[i]) && !items[i].children.is_empty() {
-                    // Split across a fragmentainer end: content pushed down by the break
+                } else if !forced {
+                    // Split across fragmentainer ends: content pushed down by the breaks
                     // makes it taller, and the rest of its line moves down with it.
-                    let r = items[i].rect;
-                    let end = boundary(r.y + 0.02);
-                    if end > r.y + 0.01 && end < r.y + r.height - 0.01 {
-                        let mut f = items[i].clone();
-                        f.translate(0.0, -r.y);
-                        let cut = end - r.y;
-                        let (_, mut rest) = splitter.split(vec![f], cut);
-                        splitter.normalize_rest(&mut rest, cut);
-                        let grown = super::pieces::bottom_of(&rest) - (r.height - cut);
-                        if grown > 0.01
-                            && matches!(
-                                self.tree.get(items[i].id).style.height,
-                                LengthPercentageAuto::Auto
-                            )
-                        {
-                            items[i].rect.height += grown;
-                            shift += grown;
-                        }
+                    let parts = split_parts(&items[i]);
+                    let end = parts.last().map_or(0.0, |f| f.rect.y + f.rect.height);
+                    let grown = end - (items[i].rect.y + items[i].rect.height);
+                    if grown > 0.01 {
+                        extra.insert(i, grown);
+                        items[i].rect.height += grown;
+                        shift += grown;
                     }
                 }
                 // Where the item starts now, at a fragmentainer start.
@@ -1144,6 +1186,65 @@ impl Engine<'_> {
                     }
                 }
             }
+        }
+        // Each line was fragmented on its own: the items are split into parts, one
+        // piece per fragmentainer, which the pieces are placed as.
+        if flow.limit.is_finite() && moved.is_empty() {
+            let column = |y: f32| {
+                if y < first - 0.01 {
+                    0
+                } else {
+                    1 + ((y - first + 0.01) / page).floor() as usize
+                }
+            };
+            let start = |k: usize| {
+                if k == 0 {
+                    head
+                } else {
+                    first + (k - 1) as f32 * page
+                }
+            };
+            let mut columns: Vec<Vec<Fragment>> = Vec::new();
+            let mut end = 0.0f32;
+            for (i, f) in items.into_iter().enumerate() {
+                let mut f = f;
+                if let Some(e) = extra.get(&i) {
+                    f.rect.height -= e;
+                }
+                for part in split_parts(&f) {
+                    let k = column(part.rect.y);
+                    end = end.max(part.rect.y + part.rect.height);
+                    if columns.len() <= k {
+                        columns.resize_with(k + 1, Vec::new);
+                    }
+                    columns[k].push(part);
+                }
+            }
+            let n = columns.len();
+            let out = columns
+                .into_iter()
+                .enumerate()
+                .map(|(k, mut fragments)| {
+                    let s = start(k);
+                    for f in &mut fragments {
+                        f.translate(0.0, -s);
+                    }
+                    let height = if k + 1 < n {
+                        start(k + 1) - s
+                    } else {
+                        (end - s).max(0.0)
+                    };
+                    Piece {
+                        gap_before: 0.0,
+                        height: height.max(0.0),
+                        fragments,
+                        break_before: None,
+                        avoid_before: false,
+                        keep_gap: true,
+                    }
+                })
+                .collect();
+            return (out, end.max(head));
         }
         let (mut out, bottom) = pieces(items, head);
         // The items keep their offsets: margins are not truncated at breaks.
