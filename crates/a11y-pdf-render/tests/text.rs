@@ -277,3 +277,50 @@ fn font_face_rules_load_fonts() {
     // The monospace face is used: `i` and `W` have the same advance.
     assert!((glyphs[0].advance - glyphs[5].advance).abs() < 0.01);
 }
+
+#[test]
+fn inline_boxes_take_their_edges_and_have_a_fragment_per_line() {
+    let html = "<p style='font: 20px/1 sans-serif'>ab<span style='padding: 0 10px; \
+                border-left: 5px solid; background: #eee'>cd ef gh</span>ij</p>";
+    let wide = layout(html, 1000.0);
+    let narrow_plain = layout(
+        "<p style='font: 20px/1 sans-serif'>abcd ef ghij</p>",
+        1000.0,
+    );
+    // Start edge 15px, end edge 10px.
+    let extra = wide.lines[0].width - narrow_plain.lines[0].width;
+    assert!((extra - 25.0).abs() < 0.5, "{extra}");
+    let f = &wide.lines[0].inline_boxes;
+    assert_eq!(f.len(), 1);
+    assert!(f[0].first && f[0].last);
+    // The edges glue to the text: no break between "ab" and the span, nor before "ij".
+    // The word joiners that glue them have no glyphs.
+    for r in runs(&wide) {
+        for g in &r.glyphs {
+            assert_ne!(&r.text[g.cluster.clone()], "\u{2060}", "{r:?}");
+        }
+    }
+
+    let narrow = layout(html, 80.0);
+    let parts: Vec<(bool, bool)> = narrow
+        .lines
+        .iter()
+        .flat_map(|l| &l.inline_boxes)
+        .map(|f| (f.first, f.last))
+        .collect();
+    assert!(parts.len() > 1, "{parts:?}");
+    assert_eq!(parts.first(), Some(&(true, false)));
+    assert_eq!(parts.last(), Some(&(false, true)));
+    let first_line: String = narrow.lines[0]
+        .items
+        .iter()
+        .filter_map(|i| match i {
+            LineItem::Glyphs(g) => Some(g.text.as_str()),
+            LineItem::Atomic { .. } => None,
+        })
+        .collect();
+    assert!(
+        first_line.replace('\u{2060}', "").starts_with("abcd"),
+        "{first_line:?}"
+    );
+}

@@ -236,6 +236,11 @@ impl Engine<'_> {
                     }
                 }
             }
+            for b in &mut line.inline_boxes {
+                let (dx, dy) = self.inline_offset(b.id, block, cb_width, cb_height);
+                b.x += dx;
+                b.y += dy;
+            }
             for c in &mut f.children {
                 let parent = self.tree.get(c.id).parent;
                 if let Some(p) = parent {

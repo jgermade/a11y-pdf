@@ -2864,6 +2864,9 @@ impl Engine<'_> {
                 let dy = line.top;
                 line.top = 0.0;
                 line.baseline -= dy;
+                for b in &mut line.inline_boxes {
+                    b.y -= dy;
+                }
                 let mut children = Vec::new();
                 for item in &mut line.items {
                     match item {
@@ -2886,7 +2889,7 @@ impl Engine<'_> {
                     .text
                     .get(line.text_range.clone())
                     .unwrap_or_default()
-                    .replace('\u{fffc}', "")
+                    .replace(['\u{fffc}', '\u{2060}'], "")
                     .trim_end()
                     .to_owned();
                 let rect = Rect {
@@ -3040,6 +3043,9 @@ impl Engine<'_> {
         let dy = line.top;
         line.top = 0.0;
         line.baseline -= dy;
+        for b in &mut line.inline_boxes {
+            b.y -= dy;
+        }
         for item in &mut line.items {
             if let LineItem::Glyphs(run) = item {
                 run.baseline -= dy;

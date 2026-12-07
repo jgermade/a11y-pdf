@@ -908,6 +908,27 @@ impl Painter<'_, '_> {
         );
         match &f.kind {
             FragmentKind::Line { line, .. } => {
+                // The backgrounds and borders of inline boxes, under their text.
+                for b in &line.inline_boxes {
+                    let s = &self.tree.get(b.id).style;
+                    if s.visibility != Visibility::Visible {
+                        continue;
+                    }
+                    let r = crate::layout::Rect {
+                        x: f.rect.x + b.x,
+                        y: f.rect.y + b.y,
+                        width: b.width,
+                        height: b.height,
+                    };
+                    let w = border_widths(s);
+                    let clone = s.box_decoration_break == BoxDecorationBreak::Clone;
+                    let left = if b.first || clone { w.left } else { 0.0 };
+                    let right = if b.last || clone { w.right } else { 0.0 };
+                    self.start_artifact(surface);
+                    fill_rect(surface, r.x, r.y, r.width, r.height, s.background_color);
+                    paint_border_sides(surface, s, r, [w.top, right, w.bottom, left]);
+                    surface.end_tagged();
+                }
                 for item in &line.items {
                     if let LineItem::Glyphs(run) = item {
                         self.paint_run(surface, f, run);
@@ -1173,7 +1194,6 @@ impl Painter<'_, '_> {
         let s = &self.tree.get(f.id).style;
         let w = border_widths(s);
         let r = f.rect;
-        let color = |c: Option<Rgba>| c.unwrap_or(s.color);
         // Sliced boxes have no border where they continue; cloned ones repeat it.
         let clone = cloned(s, f);
         let top = if f.continues_before && !clone {
@@ -1186,62 +1206,7 @@ impl Painter<'_, '_> {
         } else {
             w.bottom
         };
-        let sides = [
-            (
-                top,
-                s.border_top_style,
-                color(s.border_top_color),
-                (r.x, r.y + top / 2.0),
-                (r.x + r.width, r.y + top / 2.0),
-            ),
-            (
-                w.right,
-                s.border_right_style,
-                color(s.border_right_color),
-                (r.x + r.width - w.right / 2.0, r.y),
-                (r.x + r.width - w.right / 2.0, r.y + r.height),
-            ),
-            (
-                bottom,
-                s.border_bottom_style,
-                color(s.border_bottom_color),
-                (r.x, r.y + r.height - bottom / 2.0),
-                (r.x + r.width, r.y + r.height - bottom / 2.0),
-            ),
-            (
-                w.left,
-                s.border_left_style,
-                color(s.border_left_color),
-                (r.x + w.left / 2.0, r.y),
-                (r.x + w.left / 2.0, r.y + r.height),
-            ),
-        ];
-        for (width, style, color, from, to) in sides {
-            if width <= 0.0 || color.a <= 0.0 {
-                continue;
-            }
-            if style == BorderStyle::Double && width >= 3.0 {
-                // Two lines of a third of the width each.
-                let third = width / 3.0;
-                let (dx, dy) = if from.1 == to.1 {
-                    (0.0, third)
-                } else {
-                    (third, 0.0)
-                };
-                let line = |p: (f32, f32), k: f32| (p.0 + dx * k, p.1 + dy * k);
-                stroke_line(
-                    surface,
-                    line(from, -1.0),
-                    line(to, -1.0),
-                    third,
-                    color,
-                    style,
-                );
-                stroke_line(surface, line(from, 1.0), line(to, 1.0), third, color, style);
-            } else {
-                stroke_line(surface, from, to, width, color, style);
-            }
-        }
+        paint_border_sides(surface, s, r, [top, w.right, bottom, w.left]);
     }
 
     fn paint_run(&mut self, surface: &mut Surface, line: &Fragment, run: &GlyphRun) {
@@ -1716,6 +1681,74 @@ fn percent_decode(s: &str) -> Vec<u8> {
 /// empty continuation (overflow alone) has none.
 fn cloned(s: &ComputedStyle, f: &Fragment) -> bool {
     s.box_decoration_break == BoxDecorationBreak::Clone && f.rect.height > 0.0
+}
+
+/// Paints the borders of a box with style `s` around border box `r`, with these widths
+/// (top, right, bottom, left; zero where a fragment has no border).
+fn paint_border_sides(
+    surface: &mut Surface,
+    s: &ComputedStyle,
+    r: crate::layout::Rect,
+    w: [f32; 4],
+) {
+    let color = |c: Option<Rgba>| c.unwrap_or(s.color);
+    let [top, right, bottom, left] = w;
+    let sides = [
+        (
+            top,
+            s.border_top_style,
+            color(s.border_top_color),
+            (r.x, r.y + top / 2.0),
+            (r.x + r.width, r.y + top / 2.0),
+        ),
+        (
+            right,
+            s.border_right_style,
+            color(s.border_right_color),
+            (r.x + r.width - right / 2.0, r.y),
+            (r.x + r.width - right / 2.0, r.y + r.height),
+        ),
+        (
+            bottom,
+            s.border_bottom_style,
+            color(s.border_bottom_color),
+            (r.x, r.y + r.height - bottom / 2.0),
+            (r.x + r.width, r.y + r.height - bottom / 2.0),
+        ),
+        (
+            left,
+            s.border_left_style,
+            color(s.border_left_color),
+            (r.x + left / 2.0, r.y),
+            (r.x + left / 2.0, r.y + r.height),
+        ),
+    ];
+    for (width, style, color, from, to) in sides {
+        if width <= 0.0 || color.a <= 0.0 {
+            continue;
+        }
+        if style == BorderStyle::Double && width >= 3.0 {
+            // Two lines of a third of the width each.
+            let third = width / 3.0;
+            let (dx, dy) = if from.1 == to.1 {
+                (0.0, third)
+            } else {
+                (third, 0.0)
+            };
+            let line = |p: (f32, f32), k: f32| (p.0 + dx * k, p.1 + dy * k);
+            stroke_line(
+                surface,
+                line(from, -1.0),
+                line(to, -1.0),
+                third,
+                color,
+                style,
+            );
+            stroke_line(surface, line(from, 1.0), line(to, 1.0), third, color, style);
+        } else {
+            stroke_line(surface, from, to, width, color, style);
+        }
+    }
 }
 
 #[cfg(test)]
