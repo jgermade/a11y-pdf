@@ -1811,7 +1811,7 @@ impl Engine<'_> {
             s.grid_template_columns.items.is_empty() && !s.grid_template_rows.items.is_empty();
         let column_gap = s.column_gap.map_or(0.0, |g| g.resolve(content_w));
         let row_gap = s.row_gap.resolve(0.0);
-        let tolerance = s.fit_tolerance.unwrap_or(s.font_size);
+        let tolerance = s.fit_tolerance.unwrap_or(0.0);
         // `grid-lanes-pack: dense`: items go to the highest place they fit, in gaps
         // left above the end of their lanes too.
         let dense = s.grid_lanes_dense;
@@ -2023,9 +2023,22 @@ impl Engine<'_> {
                 })
                 .collect();
             let mut running = vec![0.0f32; n];
+            // What each lane holds (with the gap after), for dense packing.
+            let mut occupied: Vec<Vec<(f32, f32)>> = vec![Vec::new(); n];
             for (c, first, span, h, mut f) in laid {
                 let cs = self.tree.get(c).style.clone();
-                let left_of = |l: usize| running[l..l + span].iter().copied().fold(0.0, f32::max);
+                let own = h.margin_left + f.rect.width + h.margin_right;
+                let left_of = |l: usize| {
+                    let end = running[l..l + span].iter().copied().fold(0.0, f32::max);
+                    if !dense {
+                        return end;
+                    }
+                    let held = || occupied[l..l + span].iter().flatten();
+                    std::iter::once(0.0)
+                        .chain(held().map(|&(_, b)| b))
+                        .filter(|&x| held().all(|&(a, b)| x + own <= a + 0.01 || x >= b - 0.01))
+                        .fold(end, f32::min)
+                };
                 let first = first.unwrap_or_else(|| {
                     let best = (0..=n - span).map(left_of).fold(f32::INFINITY, f32::min);
                     (0..=n - span)
@@ -2043,9 +2056,12 @@ impl Engine<'_> {
                     content_x + left + h.margin_left - f.rect.x,
                     content_y + starts[first] + margin_top - f.rect.y,
                 );
-                let right = left + h.margin_left + f.rect.width + h.margin_right;
-                for r in &mut running[first..first + span] {
-                    *r = right + column_gap;
+                let right = left + own;
+                for l in first..first + span {
+                    occupied[l].push((left, right + column_gap));
+                    if !dense || right + column_gap >= running[l] - 0.01 {
+                        running[l] = right + column_gap;
+                    }
                 }
                 out.push(f);
             }
