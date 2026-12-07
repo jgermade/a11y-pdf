@@ -1301,6 +1301,12 @@ impl Engine<'_> {
             }
             _ => 0.0,
         };
+        // A flex container of fixed height that fits here as a whole: a break before
+        // its first piece would be one before the container.
+        let fits_whole = b_kind == BoxKind::Flex
+            && !matches!(s.height, LengthPercentageAuto::Auto)
+            && flow.limit.is_finite()
+            && flow.y + height + h.border.bottom + h.padding.bottom <= flow.limit + 0.01;
         self.place_pieces(
             flow,
             pieces,
@@ -1312,6 +1318,7 @@ impl Engine<'_> {
                 grow,
                 keep_after,
                 side_by_side: b_kind == BoxKind::Flex && !column,
+                fits_whole,
             },
         );
 

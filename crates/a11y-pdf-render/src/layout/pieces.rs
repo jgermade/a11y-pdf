@@ -39,6 +39,9 @@ pub(super) struct Container {
     /// Whether the pieces of one line are side by side items (a row flex container):
     /// pushing one to the next fragmentainer does not move the others.
     pub side_by_side: bool,
+    /// Whether the container (of fixed height) fits in the current fragmentainer: its
+    /// first piece starts there, overflowing, rather than moving on.
+    pub fits_whole: bool,
 }
 
 /// How an item sits in the cross size of its flex line (or grid row) when the line
@@ -512,6 +515,7 @@ impl Engine<'_> {
             grow,
             keep_after,
             side_by_side,
+            fits_whole,
         } = container;
         let header_h: f32 = header.iter().map(|p| p.height).sum();
         let footer_h: f32 = footer.iter().map(|p| p.height).sum();
@@ -722,7 +726,9 @@ impl Engine<'_> {
                     full: page,
                     strict: true,
                     slice_tall: flow.columns.is_none(),
-                    at_top: fresh,
+                    // (The first piece of a container that fits here as a whole stays
+                    // as if at the top: moving it would move the container.)
+                    at_top: fresh || (index == 0 && fits_whole && !continued),
                 };
                 // (An item that avoids breaks inside moves its line down only when it
                 // fits a fragmentainer.)
@@ -859,14 +865,42 @@ impl Engine<'_> {
                 limit + ((y - limit - 0.01) / page).ceil() * page
             }
         };
-        for item in &mut piece.fragments {
+        let before = piece.height;
+        let mut grown = Vec::new();
+        for (i, item) in piece.fragments.iter_mut().enumerate() {
             for _ in 0..64 {
                 if !self.push_first_forced(flow, item, top, &boundary) {
                     break;
                 }
+                grown.push(i);
             }
         }
         piece.height = piece.height.max(bottom_of(&piece.fragments));
+        // The flex line grew: the other items that were as tall as it follow it, as
+        // their alignment has them.
+        let d = piece.height - before;
+        if d > 0.01 {
+            for (i, f) in piece.fragments.iter_mut().enumerate() {
+                let flex_item = self
+                    .tree
+                    .get(f.id)
+                    .parent
+                    .is_some_and(|p| self.tree.get(p).kind == BoxKind::Flex);
+                if grown.contains(&i)
+                    || !flex_item
+                    || !matches!(f.kind, FragmentKind::Box)
+                    || (f.rect.y + f.rect.height - before).abs() > 0.01
+                {
+                    continue;
+                }
+                match self.line_align(f.id) {
+                    LineAlign::Stretch => f.rect.height += d,
+                    LineAlign::End => f.translate(0.0, d),
+                    LineAlign::Center => f.translate(0.0, d / 2.0),
+                    LineAlign::Start => {}
+                }
+            }
+        }
     }
 
     /// Moves the content after the first forced break inside `f` (at `top` + its

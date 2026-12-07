@@ -350,6 +350,10 @@ impl Engine<'_> {
         // The innermost multi-column container around the containing block (a box
         // whose containing block is the container itself is not in its columns).
         let cb_box = self.containing_box(id);
+        // (Inside a monolithic containing block nothing is fragmented.)
+        if cb_box.is_some_and(|c| self.tree.get(c).style.monolithic()) {
+            return vec![(page, f)];
+        }
         let mut cur = cb_box.and_then(|c| self.tree.get(c).parent);
         let container = loop {
             let Some(c) = cur else {
