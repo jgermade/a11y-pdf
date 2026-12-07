@@ -1991,14 +1991,23 @@ fn justify_items<'i>(input: &mut Parser<'i>, ctx: &ComputeContext) -> PResult<It
     ItemAlign::parse(input, ctx)
 }
 
-fn flex_basis<'i>(input: &mut Parser<'i>, ctx: &ComputeContext) -> PResult<LengthPercentageAuto> {
+/// `flex-basis`: `content`, or a size (`auto` uses the item's main size).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum FlexBasis {
+    /// `content`: the size of the item's content, whatever its main size.
+    Content,
+    /// `auto` or a length or percentage.
+    Size(LengthPercentageAuto),
+}
+
+fn flex_basis<'i>(input: &mut Parser<'i>, ctx: &ComputeContext) -> PResult<FlexBasis> {
     if input
         .try_parse(|i| i.expect_ident_matching("content"))
         .is_ok()
     {
-        return Ok(LengthPercentageAuto::Auto);
+        return Ok(FlexBasis::Content);
     }
-    size(input, ctx)
+    size(input, ctx).map(FlexBasis::Size)
 }
 
 /// Declares the longhand properties: the [`ComputedStyle`] struct, initial values,
@@ -2186,7 +2195,7 @@ longhands! {
     "flex-wrap" => flex_wrap: FlexWrap = FlexWrap::Nowrap, false, FlexWrap::parse;
     "flex-grow" => flex_grow: f32 = 0.0, false, non_negative_number;
     "flex-shrink" => flex_shrink: f32 = 1.0, false, non_negative_number;
-    "flex-basis" => flex_basis: LengthPercentageAuto = LengthPercentageAuto::Auto, false, flex_basis;
+    "flex-basis" => flex_basis: FlexBasis = FlexBasis::Size(LengthPercentageAuto::Auto), false, flex_basis;
     "order" => order: i32 = 0, false, integer;
     "justify-content" => justify_content: ContentAlign = ContentAlign::Normal, false, ContentAlign::parse;
     "align-content" => align_content: ContentAlign = ContentAlign::Normal, false, ContentAlign::parse;

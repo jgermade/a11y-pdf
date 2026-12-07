@@ -27,7 +27,7 @@ use super::{
 use crate::boxes::{BoxId, BoxKind};
 use crate::style::grid::{GridLine, Repeat, TrackBreadth, TrackList, TrackListItem, TrackSize};
 use crate::style::properties::{
-    BoxSizing, ContentAlign, Display, FlexDirection, FlexWrap, ItemAlign,
+    BoxSizing, ContentAlign, Display, FlexBasis, FlexDirection, FlexWrap, ItemAlign,
 };
 use crate::style::values::{LengthPercentage, LengthPercentageAuto, MaxSize};
 
@@ -297,7 +297,24 @@ impl<'e, 'a> Tree<'e, 'a> {
         };
         t.align_self = item_align(s.align_self);
         t.justify_self = item_align(s.justify_self);
-        t.flex_basis = self.dim(&s.flex_basis);
+        match &s.flex_basis {
+            FlexBasis::Size(b) => t.flex_basis = self.dim(b),
+            FlexBasis::Content => {
+                // The content size: the main size does not count (as `auto` with an
+                // automatic main size).
+                t.flex_basis = taffy::Dimension::auto();
+                if let Some(p) = b.parent
+                    && matches!(
+                        self.engine.tree.get(p).style.flex_direction,
+                        FlexDirection::Column | FlexDirection::ColumnReverse
+                    )
+                {
+                    t.size.height = taffy::Dimension::auto();
+                } else {
+                    t.size.width = taffy::Dimension::auto();
+                }
+            }
+        }
         t.flex_grow = s.flex_grow;
         t.flex_shrink = s.flex_shrink;
         t.grid_row = taffy::Line {
@@ -472,8 +489,24 @@ impl<'e, 'a> Tree<'e, 'a> {
                 }
             }
         };
+        let content = matches!(
+            self.engine.tree.get(id).style.flex_basis,
+            FlexBasis::Content
+        );
         let height = match known.height {
             Some(h) => h,
+            // (`flex-basis: content`: the height of the content, not the box's own.)
+            None if content => {
+                let s = &self.engine.tree.get(id).style;
+                let edge = border_widths(s).top + paddings(s, width).top;
+                let f = self.laid(id, width + edges_x);
+                let top = f.rect.y + edge;
+                f.children
+                    .iter()
+                    .map(|c| c.rect.y + c.rect.height - top)
+                    .fold(0.0, f32::max)
+                    .max(0.0)
+            }
             None => (self.laid(id, width + edges_x).rect.height - edges_y).max(0.0),
         };
         taffy::Size { width, height }

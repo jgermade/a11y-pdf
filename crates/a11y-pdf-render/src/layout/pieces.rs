@@ -4,7 +4,7 @@
 
 use super::{Engine, Flow, Fragment, FragmentKind, Rect, border_widths};
 use crate::boxes::{BoxId, BoxKind, BoxTree};
-use crate::style::properties::{BreakBetween, BreakInside, FlexDirection, ItemAlign};
+use crate::style::properties::{BreakBetween, BreakInside, FlexBasis, FlexDirection, ItemAlign};
 use crate::style::values::LengthPercentageAuto;
 
 /// Content laid out together, positioned from its top: rows joined by row-spanning
@@ -461,7 +461,9 @@ impl Splitter<'_> {
         let b = self.tree.get(f.id);
         f.rect.height > 0.0
             && (matches!(b.kind, BoxKind::TableCell | BoxKind::TableRow)
-                || matches!(b.style.height, LengthPercentageAuto::Auto))
+                || matches!(b.style.height, LengthPercentageAuto::Auto)
+                // (Sized by its content, whatever its height.)
+                || matches!(b.style.flex_basis, FlexBasis::Content))
     }
 }
 
