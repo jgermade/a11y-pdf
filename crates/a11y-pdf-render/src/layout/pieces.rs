@@ -728,8 +728,9 @@ impl Engine<'_> {
                         f.rect.height = (e - f.rect.y).max(0.0);
                     }
                 } else if grown > end + 0.01 {
-                    for f in &mut rest {
-                        if (f.rect.y + f.rect.height - end).abs() < 0.01 {
+                    // (As they ended before their own content was pushed down.)
+                    for (f, e) in rest.iter_mut().zip(ends) {
+                        if (f.rect.y + f.rect.height - end).abs() < 0.01 || (e - end).abs() < 0.01 {
                             f.rect.height = grown - f.rect.y;
                         }
                     }
@@ -810,7 +811,8 @@ impl Engine<'_> {
         for (k, &i) in boxes.iter().enumerate() {
             // A break inside the child first.
             if let Some(grew) = self.push_forced_in(flow, &mut f.children[i], top, boundary) {
-                return Some(self.shift_after(f, &boxes[k + 1..], grew));
+                let after: Vec<usize> = (i + 1..f.children.len()).collect();
+                return Some(self.shift_after(f, &after, grew));
             }
             // Only block containers stack their children.
             if k == 0
@@ -833,7 +835,9 @@ impl Engine<'_> {
             if delta.abs() < 0.01 || delta < 0.0 {
                 continue;
             }
-            return Some(self.shift_after(f, &boxes[k..], delta));
+            // (Placeholders after the break move too.)
+            let after: Vec<usize> = (i..f.children.len()).collect();
+            return Some(self.shift_after(f, &after, delta));
         }
         None
     }
