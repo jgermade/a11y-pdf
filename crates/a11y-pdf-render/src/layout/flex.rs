@@ -1434,8 +1434,9 @@ impl Engine<'_> {
         // Grid lanes are independent flows: one piece holds every item, so content a
         // break pushes down in one lane moves only the items below it in that lane.
         // (Not with forced breaks between items, which apply between pieces.)
-        let row_lanes =
-            s.grid_template_columns.items.is_empty() && !s.grid_template_rows.items.is_empty();
+        let row_lanes = s.grid_lanes_direction.row.unwrap_or(
+            s.grid_template_columns.items.is_empty() && !s.grid_template_rows.items.is_empty(),
+        );
         if lanes
             && !row_lanes
             && pieces.len() > 1
@@ -1866,8 +1867,19 @@ impl Engine<'_> {
         let content_x = x + b.left + p.left;
         let content_y = b.top + p.top;
         let content_w = (width - b.left - b.right - p.left - p.right).max(0.0);
-        let rows =
-            s.grid_template_columns.items.is_empty() && !s.grid_template_rows.items.is_empty();
+        let rows = s.grid_lanes_direction.row.unwrap_or(
+            s.grid_template_columns.items.is_empty() && !s.grid_template_rows.items.is_empty(),
+        );
+        let direction = s.grid_lanes_direction;
+        // (Right to left, the inline axis runs from the right: the lanes of column
+        // lanes, the stacking of row lanes.)
+        let rtl = s.direction == crate::style::properties::Direction::Rtl;
+        // The content height, when definite: `fill-reverse` stacks items up from its
+        // end.
+        let definite = self.used_height(id, &s.height).map(|v| match s.box_sizing {
+            BoxSizing::ContentBox => v,
+            BoxSizing::BorderBox => (v - b.top - b.bottom - p.top - p.bottom).max(0.0),
+        });
         let column_gap = s.column_gap.map_or(0.0, |g| g.resolve(content_w));
         let row_gap = s.row_gap.resolve(0.0);
         let tolerance = s.fit_tolerance.unwrap_or(0.0);
@@ -2046,6 +2058,28 @@ impl Engine<'_> {
                     }
                 }
             }
+            // `fill-reverse` and `track-reverse` (`grid-lanes-direction`): the stacking
+            // and the lanes run from the end, mirrored.
+            let end = definite.map_or(extent, |d| d.max(extent));
+            let total =
+                starts.last().copied().unwrap_or(0.0) + lanes.last().copied().unwrap_or(0.0);
+            for &(i, first, span, _, _, _) in &placed {
+                let f = &mut out[i];
+                let dy = if direction.fill_reverse {
+                    let y = f.rect.y - content_y;
+                    end - 2.0 * y - f.rect.height
+                } else {
+                    0.0
+                };
+                let dx = if direction.track_reverse != rtl {
+                    let start = starts[first];
+                    let stop = starts[first + span - 1] + lanes[first + span - 1];
+                    (total - stop) - start
+                } else {
+                    0.0
+                };
+                f.translate(dx, dy);
+            }
         } else {
             // Row lanes: lay the items out first, at their shrink-to-fit widths, to
             // size `auto` lanes by their content.
@@ -2169,6 +2203,24 @@ impl Engine<'_> {
                 }
             }
             extent = starts.last().copied().unwrap_or(0.0) + lanes.last().copied().unwrap_or(0.0);
+            // `fill-reverse` and `track-reverse`, mirrored as in column lanes.
+            for &(i, first, span, _, _, _) in &placed {
+                let f = &mut out[i];
+                let dx = if direction.fill_reverse != rtl {
+                    let x = f.rect.x - content_x;
+                    content_w - 2.0 * x - f.rect.width
+                } else {
+                    0.0
+                };
+                let dy = if direction.track_reverse {
+                    let start = starts[first];
+                    let stop = starts[first + span - 1] + lanes[first + span - 1];
+                    (extent - stop) - start
+                } else {
+                    0.0
+                };
+                f.translate(dx, dy);
+            }
         }
         // Absolutely positioned children: placeholders at the content box's corner.
         for &c in &self.tree.get(id).children.clone() {

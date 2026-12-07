@@ -2,7 +2,9 @@
 
 use cssparser::{ParseError, Parser, Token};
 
-use super::grid::{self, GridAreas, GridAutoFlow, GridLine, TrackList, TrackSize};
+use super::grid::{
+    self, GridAreas, GridAutoFlow, GridLanesDirection, GridLine, TrackList, TrackSize,
+};
 use super::values::{
     LengthContext, LengthPercentage, LengthPercentageAuto, MaxSize, Rgba, color, length_percentage,
     number,
@@ -2257,6 +2259,7 @@ longhands! {
     "grid-template-areas" => grid_template_areas: Option<GridAreas> = None, false, grid::template_areas;
     "grid-auto-columns" => grid_auto_columns: Vec<TrackSize> = Vec::new(), false, grid::auto_tracks;
     "grid-auto-rows" => grid_auto_rows: Vec<TrackSize> = Vec::new(), false, grid::auto_tracks;
+    "grid-lanes-direction" => grid_lanes_direction: GridLanesDirection = GridLanesDirection::default(), false, grid::lanes_direction;
     "grid-auto-flow" => grid_auto_flow: GridAutoFlow = GridAutoFlow::default(), false, grid::auto_flow;
     "grid-lanes-pack" => grid_lanes_dense: bool = false, false, |i: &mut Parser, _c: &ComputeContext| {
         if i.try_parse(|i| i.expect_ident_matching("dense")).is_ok() {
