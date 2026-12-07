@@ -1043,6 +1043,28 @@ impl Engine<'_> {
                 if delta > 0.0 {
                     items[i].translate(0.0, delta);
                     shift += delta;
+                } else if !forced && !splitter.whole(&items[i]) && !items[i].children.is_empty() {
+                    // Split across a fragmentainer end: content pushed down by the break
+                    // makes it taller, and the rest of its line moves down with it.
+                    let r = items[i].rect;
+                    let end = boundary(r.y + 0.02);
+                    if end > r.y + 0.01 && end < r.y + r.height - 0.01 {
+                        let mut f = items[i].clone();
+                        f.translate(0.0, -r.y);
+                        let cut = end - r.y;
+                        let (_, mut rest) = splitter.split(vec![f], cut);
+                        splitter.normalize_rest(&mut rest, cut);
+                        let grown = super::pieces::bottom_of(&rest) - (r.height - cut);
+                        if grown > 0.01
+                            && matches!(
+                                self.tree.get(items[i].id).style.height,
+                                LengthPercentageAuto::Auto
+                            )
+                        {
+                            items[i].rect.height += grown;
+                            shift += grown;
+                        }
+                    }
                 }
                 // Where the item starts now, at a fragmentainer start.
                 let now = items[i].rect.y;

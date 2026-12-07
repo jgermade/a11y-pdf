@@ -4,7 +4,7 @@
 
 use super::{Engine, Flow, Fragment, FragmentKind, Rect, border_widths};
 use crate::boxes::{BoxId, BoxKind, BoxTree};
-use crate::style::properties::{BreakBetween, BreakInside, ItemAlign};
+use crate::style::properties::{BreakBetween, BreakInside, FlexDirection, ItemAlign};
 use crate::style::values::LengthPercentageAuto;
 
 /// Content laid out together, positioned from its top: rows joined by row-spanning
@@ -989,6 +989,16 @@ impl Engine<'_> {
         // ones of auto height.)
         if !parent.is_some_and(|p| p.kind == BoxKind::Flex) {
             return LineAlign::Stretch;
+        }
+        // (In a column flex container alignment is across the columns: the items of
+        // other lines beside one that grew stay as they are.)
+        if parent.is_some_and(|p| {
+            matches!(
+                p.style.flex_direction,
+                FlexDirection::Column | FlexDirection::ColumnReverse
+            )
+        }) {
+            return LineAlign::Start;
         }
         let align = match s.align_self {
             ItemAlign::Normal => parent.map_or(ItemAlign::Normal, |p| p.style.align_items),
