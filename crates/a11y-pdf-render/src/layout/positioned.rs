@@ -93,7 +93,7 @@ fn inline_containing_block(
 ) -> Option<(usize, Rect)> {
     let b = tree.get(id);
     // The parts of the box, in order: those of the same element in the tree.
-    let parts: Vec<BoxId> = if b.split.continues_before || b.split.continues_after {
+    let parts: Vec<BoxId> = if b.node.is_some() {
         let mut parts = Vec::new();
         let mut stack: Vec<BoxId> = tree.root.into_iter().collect();
         while let Some(c) = stack.pop() {
@@ -167,7 +167,6 @@ fn inline_containing_block(
     let blocks: Vec<(BoxId, (f32, f32))> = parts
         .iter()
         .map(|&p| (block_of(p), p))
-        .filter(|&(k, _)| tree.get(k).anonymous)
         .map(|(k, p)| (k, offset_of(p, k)))
         .collect();
     let mut found = Vec::new();
@@ -894,14 +893,26 @@ impl Engine<'_> {
     /// Whether fixed positioned box `id` has a containing block other than the page:
     /// an ancestor with a transform or containment.
     fn fixed_in_box(&self, id: BoxId) -> bool {
-        let mut cur = self.tree.get(id).parent;
-        while let Some(a) = cur {
-            if self.tree.get(a).style.contains_fixed() {
-                return true;
+        self.ancestors(id)
+            .into_iter()
+            .any(|a| self.tree.get(a).style.contains_fixed())
+    }
+
+    /// The ancestors of a box, nearest first, with the inline boxes that blocks among
+    /// them were split out of (each before the block's parent).
+    fn ancestors(&self, id: BoxId) -> Vec<BoxId> {
+        let mut out = Vec::new();
+        let mut cur = id;
+        loop {
+            out.extend(self.tree.inline_wrappers(cur).iter().copied());
+            match self.tree.get(cur).parent {
+                Some(p) => {
+                    out.push(p);
+                    cur = p;
+                }
+                None => return out,
             }
-            cur = self.tree.get(a).parent;
         }
-        false
     }
 
     /// The containing block box of absolutely positioned box `id`: its nearest
@@ -940,9 +951,8 @@ impl Engine<'_> {
     /// nearest positioned ancestor that has a fragment (from its first fragment, as tall
     /// as all of them), or the page area of the first page.
     fn containing_block(&self, layout: &PagedLayout, id: BoxId) -> (usize, Rect) {
-        let mut cur = self.tree.get(id).parent;
         let mut positioned = false;
-        while let Some(a) = cur {
+        for a in self.ancestors(id) {
             let b = self.tree.get(a);
             positioned |= self.makes_containing_block(id, &b.style);
             // An inline ancestor: from its fragments on the lines.
@@ -976,7 +986,6 @@ impl Engine<'_> {
                     },
                 );
             }
-            cur = b.parent;
         }
         let g = layout
             .pages

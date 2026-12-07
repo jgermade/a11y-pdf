@@ -914,7 +914,7 @@
     "css/css-break/out-of-flow-in-multicolumn-086.html": "FAIL",
     "css/css-break/out-of-flow-in-multicolumn-087.html": "FAIL",
     "css/css-break/out-of-flow-in-multicolumn-088.html": "FAIL",
-    "css/css-break/out-of-flow-in-multicolumn-089.html": "FAIL",
+    "css/css-break/out-of-flow-in-multicolumn-089.html": "PASS",
     "css/css-break/out-of-flow-in-multicolumn-090.html": "FAIL",
     "css/css-break/out-of-flow-in-multicolumn-091.html": "PASS",
     "css/css-break/out-of-flow-in-multicolumn-092.html": "PASS",

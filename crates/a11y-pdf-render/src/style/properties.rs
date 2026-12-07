@@ -1914,6 +1914,19 @@ fn non_negative_number<'i>(input: &mut Parser<'i>, ctx: &ComputeContext) -> PRes
     if n < 0.0 { err() } else { Ok(n) }
 }
 
+/// `filter`: whether there is one (`none` or not). Filters are not applied; they
+/// only make containing blocks.
+fn filter<'i>(input: &mut Parser<'i>, _ctx: &ComputeContext) -> PResult<bool> {
+    if input.try_parse(|i| i.expect_ident_matching("none")).is_ok() {
+        return Ok(false);
+    }
+    let mut any = false;
+    while input.next().is_ok() {
+        any = true;
+    }
+    if any { Ok(true) } else { err() }
+}
+
 fn page_name<'i>(input: &mut Parser<'i>, _ctx: &ComputeContext) -> PResult<Option<String>> {
     let name = input.expect_ident()?.as_ref().to_owned();
     Ok((!name.eq_ignore_ascii_case("auto")).then_some(name))
@@ -2108,6 +2121,7 @@ longhands! {
     "background-size" => background_size: BackgroundSize = BackgroundSize::Explicit(None, None), false, background_size;
     "opacity" => opacity: f32 = 1.0, false, opacity;
     "transform" => transform: Transform = Transform::default(), false, transform;
+    "filter" => filter: bool = false, false, filter;
     "visibility" => visibility: Visibility = Visibility::Visible, true, Visibility::parse;
     "font-family" => font_family: Vec<String> = vec!["serif".to_owned()], true, font_family;
     "font-size" => font_size: f32 = 16.0, true, font_size;
@@ -2252,9 +2266,9 @@ impl ComputedStyle {
     }
 
     /// Whether the box is the containing block of its fixed positioned descendants: with
-    /// a transform or layout or paint containment.
+    /// a transform, a filter, or layout or paint containment.
     pub fn contains_fixed(&self) -> bool {
-        self.transform.is_some() || self.contain.layout || self.contain.paint
+        self.transform.is_some() || self.filter || self.contain.layout || self.contain.paint
     }
 
     /// Whether the box is monolithic in the block direction (CSS Fragmentation 3,

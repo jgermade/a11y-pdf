@@ -2577,7 +2577,15 @@ impl Engine<'_> {
         }
 
         let open = flow.pop_open();
-        let start = open.start.unwrap_or(flow.y);
+        // (A box its margins collapse through is where the content after them starts:
+        // CSS 2.1 section 8.3.1. Not in columns, where its end would count as content
+        // for the height of the row.)
+        let pending = if flow.columns.is_none() {
+            flow.margin.collapsed()
+        } else {
+            0.0
+        };
+        let start = open.start.unwrap_or(flow.y + pending);
         flow.push_fragment(Fragment {
             id,
             rect: Rect {
