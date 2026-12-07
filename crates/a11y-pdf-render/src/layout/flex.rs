@@ -509,7 +509,12 @@ impl<'e, 'a> Tree<'e, 'a> {
             },
             vertical_margins_are_collapsible: taffy::Line::FALSE,
         };
-        self.compute_child_layout(NodeId::from(0usize), inputs)
+        let out = self.compute_child_layout(NodeId::from(0usize), inputs);
+        if mode == RunMode::PerformLayout {
+            // The root's own layout is not stored by the algorithms.
+            self.nodes[0].layout.size = out.size;
+        }
+        out
     }
 
     /// The fragment of a node with its border box at (x, y).
@@ -568,8 +573,18 @@ impl<'e, 'a> Tree<'e, 'a> {
         let b = self.engine.tree.get(id);
         let border = border_widths(&b.style);
         let padding = paddings(&b.style, self.nodes[index].layout.size.width);
-        for &c in &b.children {
+        let size = self.nodes[index].layout.size;
+        let content = (
+            size.width - border.left - border.right - padding.left - padding.right,
+            size.height - border.top - border.bottom - padding.top - padding.bottom,
+        );
+        let flex = matches!(b.kind, BoxKind::Flex);
+        let children = b.children.clone();
+        for c in children {
             if self.engine.is_absolute(c) {
+                if flex {
+                    self.engine.flex_static.insert(c, content);
+                }
                 out.push(Fragment {
                     id: c,
                     rect: Rect {
@@ -733,12 +748,15 @@ fn pieces(mut items: Vec<Fragment>, head: f32) -> (Vec<Piece>, f32) {
     let mut previous = head;
     let mut result = Vec::with_capacity(out.len());
     for (top, bottom, mut group) in out {
+        // Items above the previous piece's end (negative margins) overflow the piece
+        // upwards instead of moving the rest down.
+        let start = top.max(previous).min(bottom);
         for f in &mut group {
-            f.translate(0.0, -top);
+            f.translate(0.0, -start);
         }
         result.push(Piece {
-            gap_before: (top - previous).max(0.0),
-            height: bottom - top,
+            gap_before: (start - previous).max(0.0),
+            height: bottom - start,
             fragments: group,
             break_before: None,
             avoid_before: false,

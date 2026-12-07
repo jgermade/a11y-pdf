@@ -21,7 +21,7 @@ use super::{
     paddings,
 };
 use crate::boxes::{BoxId, BoxKind};
-use crate::style::properties::{BreakBetween, Position};
+use crate::style::properties::{BreakBetween, ContentAlign, FlexDirection, ItemAlign, Position};
 use crate::style::values::LengthPercentageAuto;
 use crate::text::LineItem;
 
@@ -841,12 +841,88 @@ impl Engine<'_> {
             fragment.rect.height = (cb.height - t - bm - margin_top - margin_bottom).max(0.0);
         }
         let height = fragment.rect.height;
+        let (x, static_y) = match self.flex_static.get(&id) {
+            Some(&area) => {
+                let (dx, dy) = self.flex_static_offset(
+                    id,
+                    area,
+                    (
+                        border_box + margin_left + margin_right,
+                        height + margin_top + margin_bottom,
+                    ),
+                );
+                (
+                    if left.is_none() && right.is_none() {
+                        x + dx
+                    } else {
+                        x
+                    },
+                    static_pos.1 + dy,
+                )
+            }
+            None => (x, static_pos.1),
+        };
         let y = match (top, bottom) {
             (Some(t), _) => cb.y + t + margin_top,
             (None, Some(bm)) => cb.y + cb.height - bm - margin_bottom - height,
-            (None, None) => static_pos.1 + margin_top,
+            (None, None) => static_y + margin_top,
         };
         fragment.translate(x - fragment.rect.x, y - fragment.rect.y);
         fragment
+    }
+
+    /// The offset of the static position of an absolutely positioned child of a flex
+    /// container whose content box is `area`, for its margin box `outer`: aligned as
+    /// if it were the sole flex item (CSS Flexbox 1, section 4.1).
+    fn flex_static_offset(&self, id: BoxId, area: (f32, f32), outer: (f32, f32)) -> (f32, f32) {
+        let Some(parent) = self.tree.get(id).parent else {
+            return (0.0, 0.0);
+        };
+        let ps = &self.tree.get(parent).style;
+        let s = &self.tree.get(id).style;
+        let column = matches!(
+            ps.flex_direction,
+            FlexDirection::Column | FlexDirection::ColumnReverse
+        );
+        let reverse = matches!(
+            ps.flex_direction,
+            FlexDirection::RowReverse | FlexDirection::ColumnReverse
+        );
+        let (main_area, cross_area, main_outer, cross_outer) = if column {
+            (area.1, area.0, outer.1, outer.0)
+        } else {
+            (area.0, area.1, outer.0, outer.1)
+        };
+        let main_free = main_area - main_outer;
+        let main = match ps.justify_content {
+            ContentAlign::End => {
+                if reverse {
+                    0.0
+                } else {
+                    main_free
+                }
+            }
+            ContentAlign::Center | ContentAlign::SpaceAround | ContentAlign::SpaceEvenly => {
+                main_free / 2.0
+            }
+            _ => {
+                if reverse {
+                    main_free
+                } else {
+                    0.0
+                }
+            }
+        };
+        let align = match s.align_self {
+            ItemAlign::Normal => ps.align_items,
+            a => a,
+        };
+        let cross_free = cross_area - cross_outer;
+        let cross = match align {
+            ItemAlign::End => cross_free,
+            ItemAlign::Center => cross_free / 2.0,
+            _ => 0.0,
+        };
+        if column { (cross, main) } else { (main, cross) }
     }
 }

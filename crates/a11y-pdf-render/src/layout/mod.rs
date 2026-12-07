@@ -185,6 +185,7 @@ pub fn layout_document(
         forced_width: HashMap::new(),
         forced_basis: HashMap::new(),
         positioned_basis: HashMap::new(),
+        flex_static: HashMap::new(),
         slices: HashMap::new(),
         pending_marker: None,
         slice_used: HashMap::new(),
@@ -1222,6 +1223,10 @@ struct Engine<'a> {
     /// The height of the containing block of absolutely positioned boxes being placed,
     /// for their percentage heights.
     positioned_basis: HashMap<BoxId, f32>,
+    /// The content box size of the flex container of each absolutely positioned child,
+    /// to align its static position as if it were the sole flex item (CSS Flexbox 1,
+    /// section 4.1).
+    flex_static: HashMap<BoxId, (f32, f32)>,
     /// Boxes split around spanners, in the column set being laid out.
     slices: HashMap<BoxId, multicol::Slice>,
     /// An outside list marker with no line of its own (its list item starts with a
