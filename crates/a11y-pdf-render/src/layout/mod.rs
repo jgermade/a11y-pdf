@@ -185,6 +185,7 @@ pub fn layout_document(
         forced_width: HashMap::new(),
         forced_basis: HashMap::new(),
         positioned_basis: HashMap::new(),
+        stashed_regions: HashMap::new(),
         flex_static: HashMap::new(),
         slices: HashMap::new(),
         pending_marker: None,
@@ -247,6 +248,25 @@ pub fn layout_document(
         running: Vec::new(),
         footnote_calls,
     };
+    // The columns of containers laid out apart, where the containers are now.
+    let stashed = std::mem::take(&mut engine.stashed_regions);
+    let mut stashed: Vec<_> = stashed.into_iter().collect();
+    stashed.sort_by_key(|(c, _)| *c);
+    for (container, (at, list)) in stashed {
+        if regions.iter().any(|g| g.container == container) {
+            continue;
+        }
+        let Some((page, rect)) = positioned::find_fragment(&layout, container) else {
+            continue;
+        };
+        let (dx, dy) = (rect.x - at.x, rect.y - at.y);
+        regions.extend(list.into_iter().map(|mut g| {
+            g.page = page;
+            g.rect.x += dx;
+            g.rect.y += dy;
+            g
+        }));
+    }
     engine.place_positioned(&mut layout, &regions);
     number_pages(doc, tree, &mut layout);
     layout
@@ -1366,6 +1386,10 @@ struct Engine<'a> {
     /// The height of the containing block of absolutely positioned boxes being placed,
     /// for their percentage heights.
     positioned_basis: HashMap<BoxId, f32>,
+    /// The column boxes of multi-column containers laid out apart from the page flow
+    /// (in flex items, table cells, inline blocks), by container: with the container's
+    /// border box there, to move them to where the container ends up.
+    stashed_regions: HashMap<BoxId, (Rect, Vec<multicol::Region>)>,
     /// The content box size of the flex container of each absolutely positioned child,
     /// to align its static position as if it were the sole flex item (CSS Flexbox 1,
     /// section 4.1).
@@ -2069,6 +2093,33 @@ impl Engine<'_> {
         }
         flow.y += h;
         flow.placed = true;
+    }
+
+    /// Keeps the column boxes of the multi-column containers in `fragments`, laid out
+    /// apart from the page flow (see `stashed_regions`).
+    pub(super) fn stash_regions(&mut self, regions: Vec<multicol::Region>, fragments: &[Fragment]) {
+        fn find(f: &Fragment, id: BoxId) -> Option<Rect> {
+            if f.id == id && matches!(f.kind, FragmentKind::Box) {
+                return Some(f.rect);
+            }
+            f.children.iter().find_map(|c| find(c, id))
+        }
+        let mut by_container: HashMap<BoxId, (Rect, Vec<multicol::Region>)> = HashMap::new();
+        for g in regions {
+            // (Only those of containers in a single, unfragmented flow.)
+            if g.page != 0 {
+                continue;
+            }
+            let Some(at) = fragments.iter().find_map(|f| find(f, g.container)) else {
+                continue;
+            };
+            by_container
+                .entry(g.container)
+                .or_insert((at, Vec::new()))
+                .1
+                .push(g);
+        }
+        self.stashed_regions.extend(by_container);
     }
 
     /// The border-box height of a block laid out without breaks.
