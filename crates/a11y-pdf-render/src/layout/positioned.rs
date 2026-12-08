@@ -1191,10 +1191,40 @@ impl Engine<'_> {
 
         self.forced_width.insert(id, border_box);
         self.positioned_basis.insert(id, cb.height);
+        // Stretched between the offsets, its height is definite: percentages inside
+        // resolve against it.
+        let stretched = match (top, bottom) {
+            (Some(t), Some(bm)) if definite_height(&s.height).is_none() && !replaced => {
+                let (b, p) = (border_widths(&s), paddings(&s, cb_w));
+                Some(
+                    (cb.height
+                        - t
+                        - bm
+                        - margin_top
+                        - margin_bottom
+                        - b.top
+                        - b.bottom
+                        - p.top
+                        - p.bottom)
+                        .max(0.0),
+                )
+            }
+            _ => None,
+        };
+        let forced = stretched.map(|h| self.forced_basis.insert(id, h));
         let mut flow = Flow::unfragmented();
         self.layout_block(&mut flow, id, 0.0, cb_w, true, None);
         self.forced_width.remove(&id);
         self.positioned_basis.remove(&id);
+        match forced {
+            Some(Some(old)) => {
+                self.forced_basis.insert(id, old);
+            }
+            Some(None) => {
+                self.forced_basis.remove(&id);
+            }
+            None => {}
+        }
         let mut fragment = flow
             .finish()
             .into_iter()

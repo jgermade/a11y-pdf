@@ -3,8 +3,9 @@
 //! They are generated once pagination is done, when the page count is known: for every
 //! page, the declarations of the margin boxes of the `@page` rules that match it (by name
 //! and pseudo-class) are cascaded, and each box whose `content` is not `none` or `normal`
-//! becomes a detached block box with one text box (strings, `counter(page)` and
-//! `counter(pages)`, `string(name)` for named strings set by `string-set`), or with a copy
+//! becomes a detached block box with one text box (strings, `counter(page)`,
+//! `counter(pages)` and the other counters of the page context, `string(name)` for named
+//! strings set by `string-set`, quotes, images), or with a copy
 //! of a running element for `element(name)` (CSS GCPM 3).
 //! The boxes are laid out with the normal block layout, sized and placed in the page
 //! margins (section 5.3, with max-content widths as the flex basis), and their fragments
@@ -12,7 +13,10 @@
 //! (header, footer). The one exception is the first copy of a running element, which
 //! carries its content: it is tagged, at the element's place in the structure tree.
 //!
-//! Not supported: other counters (they read 0), `attr()`, quotes and images in `content`,
+//! The page context starts with the counters of the root element; a page's
+//! `counter-reset` hides them for that page only, its increments carry over.
+//!
+//! Not supported: `attr()` in `content`, nested counters in `counters()` (one value),
 //! and `var()` in margin box declarations.
 
 use std::collections::{HashMap, HashSet};
@@ -98,7 +102,38 @@ pub fn layout_margin_boxes(
     let mut tagged: HashSet<BoxId> = HashSet::new();
     // The style of each page's page context, the parent of its margin boxes.
     let mut page_styles: HashMap<usize, ComputedStyle> = HashMap::new();
+    // The counters of the page context: those of the root element, then each page's
+    // `counter-reset`, `counter-increment` and `counter-set` (the `page` counter is
+    // kept apart).
+    let mut counters: HashMap<String, i32> = HashMap::new();
+    if let Some(root) = &root_style {
+        apply_counters(&mut counters, root);
+    }
     for (index, page) in layout.pages.iter().enumerate() {
+        let page_style = page_styles.entry(index).or_insert_with(|| {
+            super::page_context(
+                &doc.page_rules,
+                index,
+                page.blank,
+                page.name.as_deref(),
+                root_style.as_ref(),
+            )
+            .1
+        });
+        // A page's `counter-reset` makes a counter of its own, which hides the
+        // document's for this page only; increments and sets of the counters it does
+        // not reset carry over to the next pages.
+        let page_counters = {
+            let mut own = counters.clone();
+            apply_counters(&mut own, page_style);
+            for (name, v) in &own {
+                if !page_style.counter_reset.iter().any(|(n, _)| n == name) {
+                    counters.insert(name.clone(), *v);
+                }
+            }
+            own
+        };
+        let page_style = &*page_style;
         for name in MARGIN_BOXES {
             let mut matching: Vec<(bool, _, usize, usize, &Declaration)> = Vec::new();
             for (order, rule) in doc.page_rules.iter().enumerate() {
@@ -119,16 +154,6 @@ pub fn layout_margin_boxes(
             matching.sort_by_key(|&(important, spec, order, i, _)| (important, spec, order, i));
             let decls: Vec<&Declaration> = matching.into_iter().map(|m| m.4).collect();
             let g = &page.geometry;
-            let page_style = page_styles.entry(index).or_insert_with(|| {
-                super::page_context(
-                    &doc.page_rules,
-                    index,
-                    page.blank,
-                    page.name.as_deref(),
-                    root_style.as_ref(),
-                )
-                .1
-            });
             let style = margin_box_style(page_style, name, &decls, g.width, g.height);
             let element = match &style.content {
                 Content::Items(items, _) => items.iter().find_map(|item| match item {
@@ -149,6 +174,12 @@ pub fn layout_margin_boxes(
                     &quote_marks(doc, &style.quotes),
                     page.number,
                     pages,
+                    &{
+                        // A margin box's own counter properties apply to it alone.
+                        let mut own = page_counters.clone();
+                        apply_counters(&mut own, &style);
+                        own
+                    },
                     &|n, p| string_value(&strings, n, p, index).to_owned(),
                 ) {
                     Some(text) => (text, None),
@@ -609,6 +640,26 @@ pub fn targets(
     }
 }
 
+/// Applies the `counter-reset`, `counter-increment` and `counter-set` of `style`, in
+/// that order, to `counters` (but not to the `page` counter, which is kept apart).
+fn apply_counters(counters: &mut HashMap<String, i32>, style: &ComputedStyle) {
+    for (name, v) in &style.counter_reset {
+        if name != "page" {
+            counters.insert(name.clone(), *v);
+        }
+    }
+    for (name, v) in &style.counter_increment {
+        if name != "page" {
+            *counters.entry(name.clone()).or_insert(0) += v;
+        }
+    }
+    for (name, v) in &style.counter_set {
+        if name != "page" {
+            counters.insert(name.clone(), *v);
+        }
+    }
+}
+
 /// A part of a margin box's content.
 #[derive(Debug, Clone, PartialEq)]
 enum Piece {
@@ -624,6 +675,7 @@ fn content_text(
     quotes: &[(String, String)],
     page: i32,
     pages: usize,
+    counters: &HashMap<String, i32>,
     string: &dyn Fn(&str, Option<&str>) -> String,
 ) -> Option<Vec<Piece>> {
     let Content::Items(items, _) = content else {
@@ -646,7 +698,7 @@ fn content_text(
                 let value = match name.as_str() {
                     "page" => page,
                     "pages" => i32::try_from(pages).unwrap_or(i32::MAX),
-                    _ => 0,
+                    _ => counters.get(name).copied().unwrap_or(0),
                 };
                 out += &counter_style::format(value, style.as_deref().unwrap_or("decimal"));
             }
@@ -900,18 +952,19 @@ impl Engine<'_> {
             return (a, (avail - a - b).max(0.0), false);
         };
         let free = avail - size;
-        let start = match (a, b) {
-            (None, None) => free / 2.0,
-            (None, Some(b)) => free - b,
-            (Some(a), None) => a,
-            (Some(a), Some(b)) => {
-                if outer_start {
-                    free - b
-                } else {
-                    a
-                }
-            }
+        // `auto` margins take the free space, but never become negative: then they are
+        // 0 and the box is over-constrained, which the margin facing away from the page
+        // area absorbs.
+        let (a, b) = match (a, b) {
+            (None, None) => (Some((free / 2.0).max(0.0)), Some((free / 2.0).max(0.0))),
+            (None, Some(b)) if free - b >= 0.0 => (Some(free - b), Some(b)),
+            (None, Some(b)) => (Some(0.0), Some(b)),
+            (Some(a), None) if free - a >= 0.0 => (Some(a), Some(free - a)),
+            (Some(a), None) => (Some(a), Some(0.0)),
+            margins => margins,
         };
+        let (a, b) = (a.unwrap_or(0.0), b.unwrap_or(0.0));
+        let start = if outer_start { free - b } else { a };
         (start, size, true)
     }
 
@@ -1024,15 +1077,19 @@ mod tests {
             None,
         );
         assert_eq!(
-            content_text(&content, &[], 2, 4, &|_, _| String::new()),
+            content_text(&content, &[], 2, 4, &HashMap::new(), &|_, _| String::new()),
             Some(vec![Piece::Text("Page 2 of IV".into())])
         );
         assert_eq!(
-            content_text(&Content::None, &[], 1, 1, &|_, _| String::new()),
+            content_text(&Content::None, &[], 1, 1, &HashMap::new(), &|_, _| {
+                String::new()
+            }),
             None
         );
         assert_eq!(
-            content_text(&Content::Normal, &[], 1, 1, &|_, _| String::new()),
+            content_text(&Content::Normal, &[], 1, 1, &HashMap::new(), &|_, _| {
+                String::new()
+            }),
             None
         );
     }
