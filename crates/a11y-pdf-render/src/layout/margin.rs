@@ -477,11 +477,12 @@ fn distribute(avail: f32, sizes: [Option<(f32, f32)>; 3], fixed: [bool; 3]) -> [
             // twice as wide as each side box, and takes the smaller of the two (the
             // wider double side box wins).
             let three = a.is_some() && c.is_some();
-            let (a, c) = (a.unwrap_or_default(), c.unwrap_or_default());
             let double = |s: (f32, f32)| (2.0 * s.0, 2.0 * s.1);
+            // (A side box that is not generated leaves the center box all the space.)
+            let limit = |s: Option<(f32, f32)>| s.map_or(avail, |s| share(b, double(s), avail));
             // Three empty boxes get a third each.
-            let wb = if !three || b.1 + a.1 + c.1 > 0.0 {
-                share(b, double(a), avail).min(share(b, double(c), avail))
+            let wb = if !three || b.1 + a.map_or(0.0, |a| a.1) + c.map_or(0.0, |c| c.1) > 0.0 {
+                limit(a).min(limit(c))
             } else {
                 avail / 3.0
             };
