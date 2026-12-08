@@ -172,6 +172,7 @@ fn write(
         applied: Vec::new(),
         clippers: HashMap::new(),
         applied_clips: Vec::new(),
+        outlines: Vec::new(),
     };
     let (canvas, canvas_image, canvas_box) = canvas_background(doc, tree);
     painter.canvas_box = canvas_box;
@@ -316,6 +317,9 @@ fn paint_page_box(
         Rgba::TRANSPARENT
     };
     let has_border = area && g.visible && g.border.iter().any(|b| b.width > 0.0 && b.color.a > 0.0);
+    let outline = g
+        .outline
+        .filter(|(o, _)| area && g.visible && o.width > 0.0 && o.color.a > 0.0);
     let page_image = g
         .background_image
         .as_ref()
@@ -328,6 +332,7 @@ fn paint_page_box(
         && !has_border
         && page_image.is_none()
         && canvas_image.is_none()
+        && outline.is_none()
     {
         return;
     }
@@ -377,6 +382,15 @@ fn paint_page_box(
         if has_border && b.width > 0.0 && b.color.a > 0.0 {
             stroke_line(surface, from, to, b.width, b.color, b.style);
         }
+    }
+    if let Some((o, offset)) = outline {
+        let r = crate::layout::Rect {
+            x,
+            y,
+            width: w,
+            height: h,
+        };
+        paint_outline(surface, r, o.width, o.style, o.color, offset);
     }
     surface.end_tagged();
 }
@@ -780,6 +794,8 @@ struct Painter<'a, 't> {
     clippers: HashMap<BoxId, Vec<Fragment>>,
     /// The boxes whose clip is applied to what is being painted.
     applied_clips: Vec<BoxId>,
+    /// Outlines to paint over the rest of the page: boxes and their border boxes.
+    outlines: Vec<(BoxId, crate::layout::Rect)>,
 }
 
 /// The clip of a fragment of a box that clips its overflow (`overflow` other than
@@ -1048,6 +1064,15 @@ impl Painter<'_, '_> {
             }
         }
         self.paint_layers(surface, &layers, false);
+        // Outlines go over everything else (CSS 2.1 appendix E, step 10).
+        let outlines = std::mem::take(&mut self.outlines);
+        if !outlines.is_empty() {
+            Tagger::start_artifact(surface);
+            for (id, r) in outlines {
+                paint_box_outline(surface, &self.tree.get(id).style, r);
+            }
+            surface.end_tagged();
+        }
     }
 
     /// The box whose padding box is the containing block of layer box `id` (its parent
@@ -1502,6 +1527,21 @@ impl Painter<'_, '_> {
         if clip.is_some() {
             surface.pop();
             self.applied_clips.pop();
+        }
+        // The outline (each fragment gets one): over the rest of the page, unless it
+        // is transformed or clipped here.
+        if matches!(f.kind, FragmentKind::Box)
+            && visible
+            && s.outline_width > 0.0
+            && !matches!(s.outline_style, BorderStyle::None | BorderStyle::Hidden)
+        {
+            if self.applied.is_empty() && self.applied_clips.is_empty() && opacity >= 1.0 {
+                self.outlines.push((f.id, f.rect));
+            } else {
+                self.start_artifact(surface);
+                paint_box_outline(surface, s, f.rect);
+                surface.end_tagged();
+            }
         }
         if matches!(f.kind, FragmentKind::Box)
             && !self.artifact
@@ -2166,6 +2206,46 @@ fn cloned(s: &ComputedStyle, f: &Fragment) -> bool {
 
 /// Paints the borders of a box with style `s` around border box `r`, with these widths
 /// (top, right, bottom, left; zero where a fragment has no border).
+/// An outline (CSS UI 4, section 4): `width` wide, `offset` outside the border box
+/// `r`.
+fn paint_outline(
+    surface: &mut Surface,
+    r: crate::layout::Rect,
+    width: f32,
+    style: BorderStyle,
+    color: Rgba,
+    offset: f32,
+) {
+    if width <= 0.0 || color.a <= 0.0 || matches!(style, BorderStyle::None | BorderStyle::Hidden) {
+        return;
+    }
+    let d = offset + width;
+    let (x0, y0) = (r.x - d, r.y - d);
+    let (x1, y1) = (r.x + r.width + d, r.y + r.height + d);
+    let h = width / 2.0;
+    for (from, to) in [
+        ((x0, y0 + h), (x1, y0 + h)),
+        ((x1 - h, y0), (x1 - h, y1)),
+        ((x0, y1 - h), (x1, y1 - h)),
+        ((x0 + h, y0), (x0 + h, y1)),
+    ] {
+        stroke_line(surface, from, to, width, color, style);
+    }
+}
+
+/// The outline of a box with style `s` around its border box `r`.
+fn paint_box_outline(surface: &mut Surface, s: &ComputedStyle, r: crate::layout::Rect) {
+    let color = s.outline_color.unwrap_or(s.color);
+    paint_outline(
+        surface,
+        r,
+        s.outline_width,
+        s.outline_style,
+        color,
+        s.outline_offset,
+    );
+}
+
 fn paint_border_sides(
     surface: &mut Surface,
     s: &ComputedStyle,

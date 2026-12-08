@@ -87,6 +87,8 @@ pub struct PageGeometry {
     pub border: [PageBorder; 4],
     /// Padding of the page box: top, right, bottom, left.
     pub padding: [f32; 4],
+    /// The outline around the page box (its border box) and its offset.
+    pub outline: Option<(PageBorder, f32)>,
     /// Background color of the page box (painted over the whole page).
     pub background: Rgba,
     /// Background image of the page box (positioned in, and painted over, the whole page).
@@ -113,6 +115,7 @@ impl Default for PageGeometry {
             margin_left: margin,
             border: [PageBorder::default(); 4],
             padding: [0.0; 4],
+            outline: None,
             background: Rgba::TRANSPARENT,
             background_image: None,
             visible: true,
@@ -394,6 +397,15 @@ pub fn page_context(
         style.padding_bottom.resolve(geometry.height),
         padding.left,
     ];
+    geometry.outline = Some((
+        side(
+            style.outline_width,
+            style.outline_style,
+            style.outline_color,
+        ),
+        style.outline_offset,
+    ))
+    .filter(|(o, _)| !matches!(o.style, BorderStyle::None | BorderStyle::Hidden));
     geometry.background = style.background_color;
     geometry.background_image = style.background_layer();
     geometry.visible = style.visibility == Visibility::Visible;

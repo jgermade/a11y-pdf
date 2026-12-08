@@ -184,6 +184,23 @@ pub fn style_document(document: Document, options: &StyleOptions) -> StyledDocum
         .flat_map(|s| s.page_rules.iter().cloned())
         .collect();
     substitute_page_vars(&mut page_rules, &custom);
+    // In a right-to-left document the first page is a left page (CSS Paged Media 3,
+    // section 4.3.2): `:left` and `:right` trade places.
+    if document
+        .document_element()
+        .and_then(|r| styles[r.0].as_ref())
+        .is_some_and(|s| s.direction == properties::Direction::Rtl)
+    {
+        for selector in page_rules.iter_mut().flat_map(|r| r.selectors.iter_mut()) {
+            for p in &mut selector.pseudo_classes {
+                *p = match p.as_str() {
+                    "left" => "right".into(),
+                    "right" => "left".into(),
+                    _ => std::mem::take(p),
+                };
+            }
+        }
+    }
     let font_faces = author
         .iter()
         .flat_map(|s| s.font_faces.iter().cloned())

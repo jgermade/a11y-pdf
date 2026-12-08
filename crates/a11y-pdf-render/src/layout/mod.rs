@@ -1555,7 +1555,15 @@ impl Engine<'_> {
                 }
                 (None, Some(r)) => margin_left = Some(free - r),
                 (Some(l), None) => margin_right = Some(free - l),
-                // Over-constrained: the end margin gives way (left-to-right).
+                // Over-constrained: the end margin gives way, the left one in a
+                // right-to-left containing block.
+                (Some(_), Some(r))
+                    if self.tree.get(id).parent.is_some_and(|p| {
+                        self.tree.get(p).style.direction == crate::style::properties::Direction::Rtl
+                    }) =>
+                {
+                    margin_left = Some(free - r)
+                }
                 (Some(l), Some(_)) => margin_right = Some(free - l),
             }
         } else if width.is_none() && !shrink {

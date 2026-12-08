@@ -2247,6 +2247,18 @@ longhands! {
     "column-fill" => column_fill: ColumnFill = ColumnFill::Balance, false, ColumnFill::parse;
     "column-span" => column_span: ColumnSpan = ColumnSpan::None, false, ColumnSpan::parse;
     "box-decoration-break" => box_decoration_break: BoxDecorationBreak = BoxDecorationBreak::Slice, false, BoxDecorationBreak::parse;
+    "outline-width" => outline_width: f32 = 3.0, false, border_width;
+    "outline-style" => outline_style: BorderStyle = BorderStyle::None, false, |i: &mut Parser, _c: &ComputeContext| {
+        // (`auto` is drawn as a solid line.)
+        if i.try_parse(|i| i.expect_ident_matching("auto")).is_ok() { Ok(BorderStyle::Solid) } else { BorderStyle::parse(i, _c) }
+    };
+    "outline-color" => outline_color: Option<Rgba> = None, false, |i: &mut Parser, c: &ComputeContext| {
+        if i.try_parse(|i| i.expect_ident_matching("currentcolor")).is_ok() { Ok(None) } else { rgba(i, c).map(Some) }
+    };
+    "outline-offset" => outline_offset: f32 = 0.0, false, |i: &mut Parser, c: &ComputeContext| {
+        let v = lp(i, c)?;
+        if v.has_percentage() { err() } else { Ok(v.px) }
+    };
     "column-rule-width" => column_rule_width: f32 = 3.0, false, border_width;
     "column-rule-style" => column_rule_style: BorderStyle = BorderStyle::None, false, BorderStyle::parse;
     "column-rule-color" => column_rule_color: Option<Rgba> = None, false, |i: &mut Parser, c: &ComputeContext| {
