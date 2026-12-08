@@ -168,6 +168,10 @@ fn pseudo_matches(pseudo: &str, index: usize, blank: bool) -> bool {
 /// Page selector specificity per CSS Paged Media 3: (name, :first/:blank, :left/:right).
 type Specificity = (u32, u32, u32);
 
+/// The cascade rank of a page rule after importance: its layer ([`PageRule::layer_key`])
+/// and its specificity.
+type Rank = (i64, Specificity);
+
 /// The specificity of the most specific selector of a rule that matches the page;
 /// `name` is the page's name (the `page` property of its content), if any.
 pub(super) fn rule_applies(
@@ -230,11 +234,11 @@ pub fn page_context(
     name: Option<&str>,
     root: Option<&ComputedStyle>,
 ) -> (PageGeometry, ComputedStyle) {
-    let mut matching: Vec<(bool, Specificity, usize, &Declaration)> = Vec::new();
+    let mut matching: Vec<(bool, Rank, usize, &Declaration)> = Vec::new();
     for (order, rule) in rules.iter().enumerate() {
         if let Some(spec) = rule_applies(rule, index, blank, name) {
             for d in &rule.declarations {
-                matching.push((d.important, spec, order, d));
+                matching.push((d.important, (rule.layer_key(d.important), spec), order, d));
             }
         }
     }
@@ -513,7 +517,7 @@ fn footnote_area(
     page: &ComputedStyle,
     geometry: &PageGeometry,
 ) -> FootnoteArea {
-    let mut matching: Vec<(bool, Specificity, usize, usize, &Declaration)> = Vec::new();
+    let mut matching: Vec<(bool, Rank, usize, usize, &Declaration)> = Vec::new();
     for (order, rule) in rules.iter().enumerate() {
         let Some(spec) = rule_applies(rule, index, blank, name) else {
             continue;
@@ -521,7 +525,13 @@ fn footnote_area(
         for (box_name, decls) in &rule.margin_boxes {
             if box_name == "footnote" {
                 for (i, d) in decls.iter().enumerate() {
-                    matching.push((d.important, spec, order, i, d));
+                    matching.push((
+                        d.important,
+                        (rule.layer_key(d.important), spec),
+                        order,
+                        i,
+                        d,
+                    ));
                 }
             }
         }
@@ -618,7 +628,7 @@ pub(crate) fn page_counter(
     property: &str,
     counter: &str,
 ) -> Option<i32> {
-    let mut best: Option<((bool, Specificity, usize), &Declaration)> = None;
+    let mut best: Option<((bool, Rank, usize), &Declaration)> = None;
     for (order, rule) in rules.iter().enumerate() {
         let Some(spec) = rule_applies(rule, index, blank, name) else {
             continue;
@@ -627,7 +637,7 @@ pub(crate) fn page_counter(
             if !d.name.eq_ignore_ascii_case(property) {
                 continue;
             }
-            let key = (d.important, spec, order);
+            let key = (d.important, (rule.layer_key(d.important), spec), order);
             if best.as_ref().is_none_or(|(k, _)| key >= *k) {
                 best = Some((key, d));
             }

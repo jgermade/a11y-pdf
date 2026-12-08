@@ -556,12 +556,13 @@ fn select_pages<T>(pages: Vec<T>, list: &str) -> Vec<T> {
 }
 
 /// The WPT page: the print reftest page, or the size of the viewport of the other tests.
-/// It comes first, so the test's own `@page` rules win.
+/// It comes first, in an anonymous cascade layer, so the test's own `@page` rules win,
+/// layered or not.
 fn with_page_style(html: &str, print: bool) -> String {
     let css = if print {
-        "@page { size: 5in 3in; margin: 0.5in }"
+        "@layer { @page { size: 5in 3in; margin: 0.5in } }"
     } else {
-        "@page { size: 800px 600px; margin: 0 }"
+        "@layer { @page { size: 800px 600px; margin: 0 } }"
     };
     let lower = html.to_ascii_lowercase();
     let at = lower
@@ -853,9 +854,9 @@ mod tests {
     fn page_style_goes_after_the_doctype() {
         assert_eq!(
             with_page_style("<!DOCTYPE html><p>x", false),
-            "<!DOCTYPE html><style>@page { size: 800px 600px; margin: 0 }</style><p>x"
+            "<!DOCTYPE html><style>@layer { @page { size: 800px 600px; margin: 0 } }</style><p>x"
         );
-        assert!(with_page_style("<p>x", true).starts_with("<style>@page { size: 5in 3in"));
+        assert!(with_page_style("<p>x", true).starts_with("<style>@layer { @page { size: 5in 3in"));
     }
 
     #[test]

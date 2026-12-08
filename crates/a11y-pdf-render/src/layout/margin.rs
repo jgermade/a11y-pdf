@@ -143,7 +143,13 @@ pub fn layout_margin_boxes(
                 for (n, decls) in &rule.margin_boxes {
                     if n.eq_ignore_ascii_case(name) {
                         for (i, d) in decls.iter().enumerate() {
-                            matching.push((d.important, spec, order, i, d));
+                            matching.push((
+                                d.important,
+                                (rule.layer_key(d.important), spec),
+                                order,
+                                i,
+                                d,
+                            ));
                         }
                     }
                 }
