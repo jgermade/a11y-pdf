@@ -98,15 +98,25 @@ struct IndexedRule<'s> {
     origin: Origin,
     order: usize,
     declarations: &'s [Declaration],
+    /// The place of its cascade layer ([`crate::css::layer_ranks`]).
+    layer: i64,
 }
 
-/// Cascade priority of a declaration: origin and importance, then specificity, then
-/// order of appearance.
+/// Cascade priority of a declaration: origin and importance, then whether it is in a
+/// `style` attribute, then its cascade layer, specificity and order of appearance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct Priority {
     rank: u8,
+    attached: bool,
+    layer: i64,
     specificity: u32,
     order: usize,
+}
+
+/// The cascade layer part of a priority: later layers win for normal declarations,
+/// earlier ones for important declarations.
+fn layer_priority(layer: i64, important: bool) -> i64 {
+    if important { -layer } else { layer }
 }
 
 fn rank(origin: Origin, important: bool) -> u8 {
@@ -126,10 +136,7 @@ pub fn style_document(document: Document, options: &StyleOptions) -> StyledDocum
     // section 5.1, and Values 4: the initial containing block is the first page's page
     // area). With `@page` rules, that is the area they give the first page; the style
     // sheets are read again if it changes which of their `@media` rules apply.
-    let page_rules: Vec<PageRule> = author
-        .iter()
-        .flat_map(|s| s.page_rules.iter().cloned())
-        .collect();
+    let page_rules = page_rules_of(&author);
     let mut media = options.media;
     if !page_rules.is_empty() {
         let first = crate::layout::page_geometry(&page_rules, 0, false);
@@ -179,11 +186,25 @@ pub fn style_document(document: Document, options: &StyleOptions) -> StyledDocum
         }
     }
 
-    let mut page_rules: Vec<PageRule> = author
-        .iter()
-        .flat_map(|s| s.page_rules.iter().cloned())
-        .collect();
+    let mut page_rules = page_rules_of(&author);
     substitute_page_vars(&mut page_rules, &custom);
+    // In a right-to-left document the first page is a left page (CSS Paged Media 3,
+    // section 4.3.2): `:left` and `:right` trade places.
+    if document
+        .document_element()
+        .and_then(|r| styles[r.0].as_ref())
+        .is_some_and(|s| s.direction == properties::Direction::Rtl)
+    {
+        for selector in page_rules.iter_mut().flat_map(|r| r.selectors.iter_mut()) {
+            for p in &mut selector.pseudo_classes {
+                *p = match p.as_str() {
+                    "left" => "right".into(),
+                    "right" => "left".into(),
+                    _ => std::mem::take(p),
+                };
+            }
+        }
+    }
     let font_faces = author
         .iter()
         .flat_map(|s| s.font_faces.iter().cloned())
@@ -196,6 +217,20 @@ pub fn style_document(document: Document, options: &StyleOptions) -> StyledDocum
         font_faces,
         diagnostics,
     }
+}
+
+/// The `@page` rules of the author style sheets, in order, with the places of their
+/// cascade layers.
+fn page_rules_of(author: &[Stylesheet]) -> Vec<PageRule> {
+    let rank = crate::css::layer_ranks(author);
+    author
+        .iter()
+        .flat_map(|s| s.page_rules.iter().cloned())
+        .map(|mut r| {
+            r.layer_rank = rank(&r.layer);
+            r
+        })
+        .collect()
 }
 
 /// Resolves `var()` in `@page` rules and their margin boxes against the custom
@@ -260,6 +295,7 @@ fn cascade(
 ) {
     let ua = Stylesheet::parse(USER_AGENT_CSS, &media);
 
+    let layer_rank = crate::css::layer_ranks(author);
     let mut rules = Vec::new();
     let mut order = 0;
     for (origin, sheet) in
@@ -273,6 +309,7 @@ fn cascade(
                     origin,
                     order,
                     declarations: &rule.declarations,
+                    layer: layer_rank(&rule.layer),
                 });
                 order += 1;
             }
@@ -433,6 +470,8 @@ impl Styler<'_, '_> {
                 target.push(Matched {
                     priority: Priority {
                         rank: rank(rule.origin, d.important),
+                        attached: false,
+                        layer: layer_priority(rule.layer, d.important),
                         specificity: rule.specificity,
                         order: rule.order,
                     },
@@ -448,6 +487,9 @@ impl Styler<'_, '_> {
             normal.push(Matched {
                 priority: Priority {
                     rank: rank(Origin::Author, false),
+                    attached: false,
+                    // (Presentational hints come before every author rule.)
+                    layer: i64::MIN,
                     specificity: 0,
                     order: 0,
                 },
@@ -463,6 +505,8 @@ impl Styler<'_, '_> {
             normal.push(Matched {
                 priority: Priority {
                     rank: rank(Origin::Author, d.important),
+                    attached: true,
+                    layer: 0,
                     specificity: u32::MAX,
                     order: usize::MAX,
                 },

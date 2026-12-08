@@ -29,9 +29,8 @@ pub fn expand(name: &str, value: &str) -> Option<Vec<(String, String)>> {
             }
             out
         }
-        "border-top" | "border-right" | "border-bottom" | "border-left" | "column-rule" => {
-            border_side(name, &parts, global, value)?
-        }
+        "border-top" | "border-right" | "border-bottom" | "border-left" | "column-rule"
+        | "outline" => border_side(name, &parts, global, value)?,
         "columns" => columns(&parts, global, value)?,
         "overflow" => match parts.as_slice() {
             _ if global => vec![
@@ -289,7 +288,10 @@ fn border_side(
             && (matches!(lower.as_str(), "thin" | "medium" | "thick") || is_length(p))
         {
             width = Some(p.clone());
-        } else if style.is_none() && BorderStyle::from_ident(&lower).is_some() {
+        } else if style.is_none()
+            && (BorderStyle::from_ident(&lower).is_some()
+                || (prefix == "outline" && lower == "auto"))
+        {
             style = Some(p.clone());
         } else if col.is_none() && is_color(p) {
             col = Some(p.clone());

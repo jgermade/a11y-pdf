@@ -185,6 +185,7 @@ pub fn layout_document(
         forced_width: HashMap::new(),
         forced_basis: HashMap::new(),
         positioned_basis: HashMap::new(),
+        stashed_regions: HashMap::new(),
         flex_static: HashMap::new(),
         slices: HashMap::new(),
         pending_marker: None,
@@ -247,6 +248,25 @@ pub fn layout_document(
         running: Vec::new(),
         footnote_calls,
     };
+    // The columns of containers laid out apart, where the containers are now.
+    let stashed = std::mem::take(&mut engine.stashed_regions);
+    let mut stashed: Vec<_> = stashed.into_iter().collect();
+    stashed.sort_by_key(|(c, _)| *c);
+    for (container, (at, list)) in stashed {
+        if regions.iter().any(|g| g.container == container) {
+            continue;
+        }
+        let Some((page, rect)) = positioned::find_fragment(&layout, container) else {
+            continue;
+        };
+        let (dx, dy) = (rect.x - at.x, rect.y - at.y);
+        regions.extend(list.into_iter().map(|mut g| {
+            g.page = page;
+            g.rect.x += dx;
+            g.rect.y += dy;
+            g
+        }));
+    }
     engine.place_positioned(&mut layout, &regions);
     number_pages(doc, tree, &mut layout);
     layout
@@ -514,6 +534,10 @@ struct Flow<'t> {
     placed: bool,
     /// A forced break waiting for the next content.
     pending_break: Option<BreakBetween>,
+    /// In an unfragmented trial of a box laid out in one piece across fragmentainers:
+    /// where the first fragmentainer ends, the height of the next ones, and whether
+    /// they are columns. Forced breaks move the content to the next of them.
+    trial_breaks: Option<(f32, f32, bool)>,
     /// Floats on the current page.
     floats: Vec<PlacedFloat>,
     /// The parts of floats that continue on the next page (or column).
@@ -618,6 +642,7 @@ impl Flow<'_> {
             roots: Vec::new(),
             placed: false,
             pending_break: None,
+            trial_breaks: None,
             floats: Vec::new(),
             float_rests: Vec::new(),
             bfc: 0,
@@ -887,7 +912,10 @@ impl Flow<'_> {
         if self.fragmentable
             && let Some(open) = self.stack.last_mut()
             && let Some(start) = open.start
-            && open.children.is_empty()
+            && open
+                .children
+                .iter()
+                .all(|c| c.rect.height <= 0.01 && c.children.is_empty())
             && !open.continues_before
             && open.clone.is_none()
             && start > area_top + 0.01
@@ -1032,6 +1060,8 @@ impl Flow<'_> {
         }
         self.release_fitting();
         // Floats split at the break continue at the top of the new fragmentainer.
+        // (Those placed here: the depth of their container, their sides and bottom.)
+        let mut placed_rests: Vec<(usize, f32, f32, f32)> = Vec::new();
         for mut rest in std::mem::take(&mut self.float_rests) {
             let Some(mut part) = rest.parts.pop_front() else {
                 continue;
@@ -1048,7 +1078,10 @@ impl Flow<'_> {
             };
             // A part that does not fit breaks: its rest goes on in the next one.
             let room = self.limit - top;
-            if rest.split
+            // (One that avoids breaks inside breaks all the same when it is taller than
+            // a whole fragmentainer.)
+            let too_tall = pieces::bottom_of(&part) > self.geometry.content_height() + 0.01;
+            if (rest.split || too_tall)
                 && let Some(tree) = self.tree
                 && self.fragmentable
                 && room > 0.0
@@ -1079,6 +1112,9 @@ impl Flow<'_> {
             }
             let bottom = pieces::bottom_of(&part).max(top);
             if rest.exclusion {
+                placed_rests.push((rest.depth, rest.x0, rest.x1, bottom));
+            }
+            if rest.exclusion {
                 self.floats.push(PlacedFloat {
                     left: rest.left,
                     x0: rest.x0,
@@ -1100,6 +1136,40 @@ impl Flow<'_> {
             if !rest.parts.is_empty() {
                 rest.pushed = false;
                 self.float_rests.push(rest);
+            }
+        }
+        // A block formatting context root that continues here does not overlap the
+        // floats of the context it is in: it goes on below them (and past this
+        // fragmentainer when they fill it).
+        if !placed_rests.is_empty()
+            && let Some(tree) = self.tree
+        {
+            let below = self.stack.iter().enumerate().find_map(|(j, open)| {
+                open.start?;
+                if !is_bfc_root(tree.get(open.id)) {
+                    return None;
+                }
+                placed_rests
+                    .iter()
+                    .filter(|&&(depth, x0, x1, _)| {
+                        j >= depth && x0 < open.x + open.width - 0.01 && x1 > open.x + 0.01
+                    })
+                    .map(|r| r.3)
+                    .reduce(f32::max)
+                    .map(|b| (j, b))
+            });
+            if let Some((j, bottom)) = below
+                && bottom > self.y
+            {
+                self.y = bottom;
+                for open in &mut self.stack[j..] {
+                    if open.start.is_some() {
+                        open.start = Some(bottom);
+                    }
+                }
+                if self.fragmentable && self.y >= self.limit - 0.01 {
+                    self.page_break(page_rules);
+                }
             }
         }
     }
@@ -1169,7 +1239,9 @@ impl Flow<'_> {
             | BreakBetween::Right
             | BreakBetween::Recto
             | BreakBetween::Verso => true,
-            BreakBetween::Column => self.columns.is_some(),
+            BreakBetween::Column => {
+                self.columns.is_some() || self.trial_breaks.is_some_and(|(_, _, c)| c)
+            }
             _ => false,
         }
     }
@@ -1180,6 +1252,17 @@ impl Flow<'_> {
             return;
         };
         if !self.fragmentable {
+            if let Some((first, page, _)) = self.trial_breaks
+                && self.placed
+                && page > 0.0
+            {
+                let mut boundary = first;
+                while boundary < self.y - 0.01 {
+                    boundary += page;
+                }
+                self.margin = Margin::default();
+                self.y = boundary;
+            }
             return;
         }
         if self.placed {
@@ -1366,6 +1449,10 @@ struct Engine<'a> {
     /// The height of the containing block of absolutely positioned boxes being placed,
     /// for their percentage heights.
     positioned_basis: HashMap<BoxId, f32>,
+    /// The column boxes of multi-column containers laid out apart from the page flow
+    /// (in flex items, table cells, inline blocks), by container: with the container's
+    /// border box there, to move them to where the container ends up.
+    stashed_regions: HashMap<BoxId, (Rect, Vec<multicol::Region>)>,
     /// The content box size of the flex container of each absolutely positioned child,
     /// to align its static position as if it were the sole flex item (CSS Flexbox 1,
     /// section 4.1).
@@ -1399,6 +1486,34 @@ impl Engine<'_> {
             self.measure_height(n, cb_width)
         } else {
             ns.line_height_px()
+        }
+    }
+
+    /// Whether block `id` passes an avoided break after it on to its last child, with
+    /// a break between siblings somewhere in the chain of last children.
+    fn break_inside_before_end(&self, id: BoxId, cb_width: f32) -> bool {
+        let b = self.tree.get(id);
+        let s = &b.style;
+        if b.kind != BoxKind::Block
+            || s.monolithic()
+            || !matches!(s.break_inside, BreakInside::Auto)
+            || is_bfc_root(b)
+            || !matches!(s.height, LengthPercentageAuto::Auto)
+            || border_widths(s).bottom + s.padding_bottom.resolve(cb_width) > 0.0
+            || self.has_inline_content(id)
+        {
+            return false;
+        }
+        let children: Vec<BoxId> = b
+            .children
+            .iter()
+            .copied()
+            .filter(|&c| !self.tree.get(c).is_out_of_flow())
+            .collect();
+        match children.as_slice() {
+            [] => false,
+            [only] => self.break_inside_before_end(*only, cb_width),
+            _ => true,
         }
     }
 
@@ -1555,7 +1670,15 @@ impl Engine<'_> {
                 }
                 (None, Some(r)) => margin_left = Some(free - r),
                 (Some(l), None) => margin_right = Some(free - l),
-                // Over-constrained: the end margin gives way (left-to-right).
+                // Over-constrained: the end margin gives way, the left one in a
+                // right-to-left containing block.
+                (Some(_), Some(r))
+                    if self.tree.get(id).parent.is_some_and(|p| {
+                        self.tree.get(p).style.direction == crate::style::properties::Direction::Rtl
+                    }) =>
+                {
+                    margin_left = Some(free - r)
+                }
                 (Some(l), Some(_)) => margin_right = Some(free - l),
             }
         } else if width.is_none() && !shrink {
@@ -2063,6 +2186,33 @@ impl Engine<'_> {
         flow.placed = true;
     }
 
+    /// Keeps the column boxes of the multi-column containers in `fragments`, laid out
+    /// apart from the page flow (see `stashed_regions`).
+    pub(super) fn stash_regions(&mut self, regions: Vec<multicol::Region>, fragments: &[Fragment]) {
+        fn find(f: &Fragment, id: BoxId) -> Option<Rect> {
+            if f.id == id && matches!(f.kind, FragmentKind::Box) {
+                return Some(f.rect);
+            }
+            f.children.iter().find_map(|c| find(c, id))
+        }
+        let mut by_container: HashMap<BoxId, (Rect, Vec<multicol::Region>)> = HashMap::new();
+        for g in regions {
+            // (Only those of containers in a single, unfragmented flow.)
+            if g.page != 0 {
+                continue;
+            }
+            let Some(at) = fragments.iter().find_map(|f| find(f, g.container)) else {
+                continue;
+            };
+            by_container
+                .entry(g.container)
+                .or_insert((at, Vec::new()))
+                .1
+                .push(g);
+        }
+        self.stashed_regions.extend(by_container);
+    }
+
     /// The border-box height of a block laid out without breaks.
     fn measure_height(&mut self, id: BoxId, cb_width: f32) -> f32 {
         let mut flow = Flow::unfragmented();
@@ -2122,14 +2272,39 @@ impl Engine<'_> {
         bfc_root: bool,
         cap: f32,
         h: &Horizontal,
+        next: Option<BoxId>,
     ) -> bool {
         let edges = h.border.top + h.padding.top + h.border.bottom + h.padding.bottom;
         let top = flow.y + flow.margin.collapsed();
         // (Lines break with `orphans` and `widows` in the flow.)
-        if top + cap + edges > flow.limit + 0.01 || self.has_inline_content(id) {
+        if self.has_inline_content(id) {
+            return false;
+        }
+        let page = flow.next_page_height(self.page_rules);
+        // The fragmentainer the box ends in, and its end's offset in it.
+        let end_in = |end: f32| {
+            let (mut index, mut from) = (0, top);
+            let mut boundary = flow.limit;
+            while end > boundary + 0.01 && page > 0.0 && index < MAX_FRAGMENTAINERS {
+                index += 1;
+                from = boundary;
+                boundary += page;
+            }
+            (index, end - from)
+        };
+        let (last, offset) = end_in(top + cap + edges);
+        // (A box that ends past this fragmentainer only takes this way for the content
+        // after it, which runs in parallel with its overflow.)
+        if last > 0 && next.is_none() {
             return false;
         }
         let mut trial = Flow::unfragmented();
+        if self.forced_break_inside(flow, id) {
+            let s = &self.tree.get(id).style;
+            let margin = lpa(&s.margin_top, cb_width).unwrap_or(0.0);
+            let page = flow.next_page_height(self.page_rules);
+            trial.trial_breaks = Some((margin + flow.limit - top, page, flow.columns.is_some()));
+        }
         self.layout_block(&mut trial, id, 0.0, cb_width, bfc_root, None);
         let Some(mut fragment) = trial
             .finish()
@@ -2140,15 +2315,26 @@ impl Engine<'_> {
             return false;
         };
         let reach = pieces::extent(&fragment) - fragment.rect.y;
-        if (fragment.rect.height - cap - edges).abs() > 0.01 || top + reach <= flow.limit + 0.01 {
+        if (fragment.rect.height - cap - edges).abs() > 0.01 || end_in(top + reach).0 <= last {
             return false;
         }
         flow.resolve_margin();
         let top = flow.y;
         fragment.translate(x - fragment.rect.x, top - fragment.rect.y);
         self.push_overflowing(flow, vec![fragment], x);
-        flow.y = top + cap + edges;
         flow.placed = true;
+        if last == 0 {
+            flow.y = top + cap + edges;
+        } else {
+            // (The parts of the box in the fragmentainers up to the one it ends in are
+            // placed with the page breaks.)
+            for _ in 0..last {
+                flow.page_break(self.page_rules);
+            }
+            flow.resolve_margin();
+            flow.y += offset;
+            flow.placed = true;
+        }
         let s = self.tree.get(id).style.clone();
         flow.margin
             .add(lpa(&s.margin_bottom, cb_width).unwrap_or(0.0));
@@ -2380,7 +2566,11 @@ impl Engine<'_> {
         let short_column = |flow: &Flow| flow.taller_row().is_some();
         if flow.fragmentable && (flow.placed || short_column(flow)) && slice.is_none() {
             let avoid_inside = !matches!(s.break_inside, BreakInside::Auto);
-            let avoid_after = next.is_some_and(|n| self.avoids_break_between(id, n));
+            // (A block that passes the avoided break on to its last child leaves the
+            // choice of a break to its children: the last break before it, the deepest
+            // one, is better than one before the whole block.)
+            let passed_on = !avoid_inside && self.break_inside_before_end(id, cb_width);
+            let avoid_after = !passed_on && next.is_some_and(|n| self.avoids_break_between(id, n));
             if avoid_inside || avoid_after {
                 let mut needed = self.measure_height(id, cb_width);
                 if avoid_after && let Some(n) = next {
@@ -2531,7 +2721,7 @@ impl Engine<'_> {
             && first
             && slice.is_none()
             && flow.limit.is_finite()
-            && self.overflows_past_break(flow, id, x, cb_width, bfc_root, cap, &h)
+            && self.overflows_past_break(flow, id, x, cb_width, bfc_root, cap, &h, next)
         {
             return;
         }
@@ -2940,6 +3130,24 @@ impl Engine<'_> {
         None
     }
 
+    /// Whether a forced break separates in-flow block-level descendants of `id`.
+    fn forced_break_inside(&self, flow: &Flow, id: BoxId) -> bool {
+        let mut stack = vec![id];
+        while let Some(i) = stack.pop() {
+            for &c in &self.tree.get(i).children {
+                let k = self.tree.get(c);
+                if k.is_out_of_flow() || k.is_inline_level() {
+                    continue;
+                }
+                if flow.forces(k.style.break_before) || flow.forces(k.style.break_after) {
+                    return true;
+                }
+                stack.push(c);
+            }
+        }
+        false
+    }
+
     fn after_break(&self, flow: &mut Flow, s: &ComputedStyle) {
         if flow.forces(s.break_after) {
             flow.pending_break = Some(s.break_after);
@@ -2993,18 +3201,19 @@ impl Engine<'_> {
     /// Lays out the inline content of a block container as line boxes.
     fn layout_lines(&mut self, flow: &mut Flow, id: BoxId, x: f32, width: f32) {
         flow.apply_pending_break(self.page_rules);
-        // Floats among the inline content are placed before the lines (at the top of
-        // the paragraph rather than of the line they occur in).
+        // Floats among the inline content are placed with the lines: at the top of the
+        // line they start, or below the line they occur in (`float_slot`).
         let out_of_flow = self.inline_out_of_flow(id);
         // (Except one that ends the content right after a forced line break: it goes
         // below that line, after the lines.)
         let mut late = Vec::new();
+        let mut inline_floats = Vec::new();
         for &c in &out_of_flow {
             if !matches!(self.tree.get(c).style.float, Float::None | Float::Footnote) {
                 if self.ends_after_line_break(id, c) {
                     late.push(c);
                 } else {
-                    self.layout_float(flow, c, x, width);
+                    inline_floats.push(c);
                 }
             }
         }
@@ -3020,6 +3229,7 @@ impl Engine<'_> {
             let bands = &mut bands;
             let mut space = |top: f32, height: f32| {
                 // No room at all: go below the floats, band after band.
+                let asked = top;
                 let mut top = top;
                 let band = loop {
                     let (left, right, next) = flow_ref.band(origin + top, height, x, x + width);
@@ -3034,7 +3244,7 @@ impl Engine<'_> {
                         _ => break band,
                     }
                 };
-                bands.push((top, band));
+                bands.push((asked, band));
                 band
             };
             let floats = flow.floats_below(origin);
@@ -3061,6 +3271,19 @@ impl Engine<'_> {
             .filter(|&(_, c)| self.tree.get(c).style.float == Float::None)
             .collect();
         anchors.reverse();
+
+        // (With their outer widths.)
+        let mut floats_at: Vec<(usize, BoxId, f32)> = paragraph
+            .out_of_flow
+            .iter()
+            .copied()
+            .filter(|(_, c)| inline_floats.contains(c))
+            .map(|(at, c)| (at, c, self.layout_atomic(c, width).0.width))
+            .collect();
+        // (Lines are laid out again from the line before which floats are placed, and
+        // on each fragmentainer the paragraph's floats reach.)
+        let mut with_floats = flow.floats_below(origin) || !floats_at.is_empty();
+        let mut prev_bottom = 0.0;
 
         let mut lines = paragraph.lines;
         // Lines with nothing on them but collapsible white space and inline boxes
@@ -3159,30 +3382,73 @@ impl Engine<'_> {
             if !flow.fragmentable {
                 flow.resolve_margin();
             }
-            // On a page of another width, the lines still to place are laid out again at
-            // its width.
+            // Floats placed before this line.
+            let mut relayout = false;
+            if !floats_at.is_empty() {
+                let due: Vec<BoxId> = floats_at
+                    .iter()
+                    .filter(|&&(at, _, w)| {
+                        float_slot(at, w, lines.clone(), &paragraph.text, &bands, current.1) == 0
+                    })
+                    .map(|&(_, c, _)| c)
+                    .collect();
+                if !due.is_empty() {
+                    // (They are content of the box: it starts here, with them.)
+                    flow.resolve_margin();
+                    floats_at.retain(|(_, c, _)| !due.contains(c));
+                    for c in due {
+                        self.layout_float(flow, c, x + current.0, current.1);
+                    }
+                    relayout = true;
+                }
+            }
+            // On a new fragmentainer, the lines still to place are laid out again beside
+            // its floats, and at its width when it is a page of another width.
+            let mut new_band = None;
             if fresh {
                 self.refresh_widths(flow);
-                let band = flow
+                new_band = flow
                     .stack
                     .last()
                     .filter(|o| o.id == id)
                     .and_then(|o| o.resize)
-                    .map(|r| (r.content_x - x, r.content_width));
-                if let Some(band) = band
-                    && band != current
-                    && let Some(next) = lines.peek()
-                {
-                    let from = next.top;
-                    let start = next.text_range.start;
+                    .map(|r| (r.content_x - x, r.content_width))
+                    .filter(|&band| band != current);
+                relayout |= with_floats || flow.floats_below(flow.y);
+            }
+            let mut relaid = false;
+            if (relayout || new_band.is_some())
+                && let Some(next) = lines.peek()
+            {
+                with_floats = true;
+                let from = prev_bottom;
+                let start = next.text_range.start;
+                if let Some(band) = new_band {
                     segments.push((from, band.0, band.1));
-                    let again = self.paragraph_in_segments(id, width, &sizes, &bands, &segments);
+                }
+                let pos = flow.y + flow.margin.collapsed();
+                bands.retain(|&(asked, _)| asked < from - 0.01);
+                let again = self.paragraph_again(
+                    flow,
+                    id,
+                    x,
+                    width,
+                    &sizes,
+                    &mut bands,
+                    &segments,
+                    from,
+                    pos - from,
+                );
+                {
                     if again
                         .lines
                         .get(i)
                         .is_some_and(|l| l.text_range.start == start)
                     {
-                        current = band;
+                        relaid = true;
+                        if let Some(band) = new_band {
+                            current = band;
+                        }
                         let mut all = again.lines;
                         gaps = gaps_of(&all);
                         let rest = all.split_off(i);
@@ -3200,15 +3466,25 @@ impl Engine<'_> {
                         note_heights = heights_of(&line_notes);
                         lines = rest.into_iter().peekable();
                         paragraph.text = again.text;
-                    } else {
+                    } else if new_band.is_some() {
                         segments.pop();
                     }
                 }
             }
+            // (A line laid out again on a new fragmentainer keeps the gap above it: it is
+            // the room taken by the floats there.)
+            let fresh_gap = fresh && !relaid;
             let heights: Vec<f32> = lines
                 .clone()
                 .enumerate()
-                .map(|(k, l)| l.height + if k == 0 && fresh { 0.0 } else { gaps[i + k] })
+                .map(|(k, l)| {
+                    l.height
+                        + if k == 0 && fresh_gap {
+                            0.0
+                        } else {
+                            gaps[i + k]
+                        }
+                })
                 .collect();
             let mut count = n - i;
             if flow.fragmentable {
@@ -3225,6 +3501,30 @@ impl Engine<'_> {
                     }
                     used += h;
                     fit += 1;
+                }
+                // The end edges of the box (and of the ancestors it ends) follow its last
+                // line with no break between: when they do not fit after it, the last
+                // line moves on with them.
+                if fit == n - i && fit > 0 {
+                    // (A multi-column container's edges are outside its columns.)
+                    let own = if matches!(s.height, LengthPercentageAuto::Auto)
+                        && !multicol::is_multicol(&s)
+                    {
+                        border_widths(&s).bottom + s.padding_bottom.resolve(width)
+                    } else {
+                        0.0
+                    };
+                    let trailing = if own > 0.0 {
+                        own + self.trailing_edges(id, width)
+                    } else {
+                        0.0
+                    };
+                    if trailing > 0.0
+                        && used + trailing > available + 0.01
+                        && heights[fit - 1] + trailing <= flow.geometry.content_height() + 0.01
+                    {
+                        fit -= 1;
+                    }
                 }
                 if fit < n - i {
                     let mut take = fit;
@@ -3269,6 +3569,20 @@ impl Engine<'_> {
                     count = take;
                 }
             }
+            // The lines up to floats placed below one of them go first.
+            let mut float_stop = false;
+            if let Some(slot) = floats_at
+                .iter()
+                .map(|&(at, _, w)| {
+                    float_slot(at, w, lines.clone(), &paragraph.text, &bands, current.1)
+                })
+                .min()
+                && slot > 0
+                && slot <= count
+            {
+                count = slot;
+                float_stop = true;
+            }
             if count == 0 {
                 flow.page_break(self.page_rules);
                 fresh = true;
@@ -3277,7 +3591,7 @@ impl Engine<'_> {
             flow.resolve_margin();
             for k in 0..count {
                 let Some(mut line) = lines.next() else { break };
-                if !(k == 0 && fresh) {
+                if !(k == 0 && fresh_gap) {
                     flow.y += gaps[i + k];
                 }
                 for (_, (fragments, h)) in std::mem::take(&mut line_notes[i + k]) {
@@ -3285,6 +3599,7 @@ impl Engine<'_> {
                 }
                 let y = flow.y;
                 let dy = line.top;
+                prev_bottom = dy + line.height;
                 line.top = 0.0;
                 line.baseline -= dy;
                 for b in &mut line.inline_boxes {
@@ -3364,7 +3679,7 @@ impl Engine<'_> {
             }
             i += count;
             fresh = false;
-            if i < n && std::mem::take(&mut sliced) {
+            if i < n && (std::mem::take(&mut sliced) || float_stop) {
                 continue;
             }
             if i < n {
@@ -3378,6 +3693,9 @@ impl Engine<'_> {
         }
         for c in in_place {
             self.layout_out_of_flow(flow, c, x, width);
+        }
+        for (_, c, _) in floats_at {
+            self.layout_float(flow, c, x + current.0, current.1);
         }
         for c in late {
             self.layout_float(flow, c, x, width);
@@ -3395,38 +3713,60 @@ impl Engine<'_> {
         }
     }
 
-    /// The inline content of `id` laid out again with lines in `segments`: from each
-    /// segment's top (in paragraph coordinates), lines get its left edge and width.
-    /// Above the first segment, lines get the `bands` of the first layout (beside
-    /// floats), or the full `width`, so they break as before.
-    fn paragraph_in_segments(
+    /// The inline content of `id` laid out again from `from` (in paragraph
+    /// coordinates, `delta` above the flow's): above it, lines get the `bands` of the
+    /// earlier layouts (or the full `width`), so they break as before; from it, the band
+    /// beside the flow's floats, within the last of `segments` (top, left edge, width)
+    /// that starts above the line (on pages of another width), or the full width.
+    #[allow(clippy::too_many_arguments)]
+    fn paragraph_again(
         &mut self,
+        flow: &Flow,
         id: BoxId,
+        x: f32,
         width: f32,
         sizes: &HashMap<BoxId, AtomicSize>,
-        bands: &[(f32, LineBand)],
+        bands: &mut Vec<(f32, LineBand)>,
         segments: &[(f32, f32, f32)],
+        from: f32,
+        delta: f32,
     ) -> crate::text::Paragraph {
         let widest = segments.iter().map(|s| s.2).fold(width, f32::max);
-        let mut space = |top: f32, _height: f32| {
-            if let Some(&(_, x, w)) = segments.iter().rev().find(|s| top >= s.0 - 0.01) {
+        let mut space = |asked: f32, height: f32| {
+            let segment = segments
+                .iter()
+                .rev()
+                .find(|s| asked >= s.0 - 0.01)
+                .map(|&(_, sx, w)| (sx, w));
+            if asked < from - 0.01 {
+                if let Some(&(_, band)) = bands.iter().find(|(a, _)| (a - asked).abs() < 0.01) {
+                    return band;
+                }
+                let (sx, w) = segment.unwrap_or((0.0, width));
                 return LineBand {
-                    x,
+                    x: sx,
                     width: w,
-                    top,
+                    top: asked,
                     next: None,
                 };
             }
-            bands
-                .iter()
-                .find(|(asked, _)| (asked - top).abs() < 0.01)
-                .map(|&(_, band)| band)
-                .unwrap_or(LineBand {
-                    x: 0.0,
-                    width,
+            let (sx, w) = segment.unwrap_or((0.0, width));
+            let mut top = asked;
+            let band = loop {
+                let (left, right, next) = flow.band(delta + top, height, x + sx, x + sx + w);
+                let band = LineBand {
+                    x: left - x,
+                    width: right - left,
                     top,
-                    next: None,
-                })
+                    next: next.map(|n| n - delta),
+                };
+                match band.next {
+                    Some(next) if band.width < 1.0 && next > top => top = next,
+                    _ => break band,
+                }
+            };
+            bands.push((asked, band));
+            band
         };
         layout_paragraph_in(
             self.text,
@@ -3582,4 +3922,58 @@ fn dump_fragment(
     for c in &f.children {
         dump_fragment(doc, tree, c, depth + 1, out);
     }
+}
+
+/// Where a float at text offset `at` of a paragraph, `w` wide, goes among the `lines`
+/// still to place: before the line it occurs in when it starts the line or fits beside
+/// its content (in the band the line was given, in `bands`, or `width`), else after
+/// that line; after them all when it is past their end.
+fn float_slot(
+    at: usize,
+    w: f32,
+    lines: impl Iterator<Item = Line>,
+    text: &str,
+    bands: &[(f32, LineBand)],
+    width: f32,
+) -> usize {
+    let lines: Vec<Line> = lines.collect();
+    let count = lines.len();
+    for (k, l) in lines.iter().enumerate() {
+        // (A float at the end of the last line occurs in it.)
+        if at < l.text_range.end || k + 1 == count && at <= l.text_range.end {
+            let before = text.get(l.text_range.start.min(at)..at).unwrap_or_default();
+            let start = before.chars().all(|c| c.is_whitespace() || c == '\u{2060}');
+            let room = bands
+                .iter()
+                .rev()
+                .find(|(_, b)| (b.top - l.top).abs() < 0.01)
+                .map_or(width, |(_, b)| b.width);
+            return if start || width_before(l, at) + w <= room + 0.01 {
+                k
+            } else {
+                k + 1
+            };
+        }
+    }
+    count
+}
+
+/// The advance of the content of line `l` before text offset `at` of its paragraph (in
+/// visual order: atomic inlines before the first glyph at `at` count).
+fn width_before(l: &Line, at: usize) -> f32 {
+    let mut width = 0.0;
+    for item in &l.items {
+        match item {
+            LineItem::Glyphs(run) => {
+                for g in &run.glyphs {
+                    if run.text_range.start + g.cluster.start >= at {
+                        return width;
+                    }
+                    width += g.advance;
+                }
+            }
+            LineItem::Atomic { width: w, .. } => width += w,
+        }
+    }
+    width
 }

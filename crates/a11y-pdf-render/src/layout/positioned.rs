@@ -21,7 +21,9 @@ use super::{
     paddings,
 };
 use crate::boxes::{BoxId, BoxKind};
-use crate::style::properties::{BreakBetween, ContentAlign, FlexDirection, ItemAlign, Position};
+use crate::style::properties::{
+    BreakBetween, ContentAlign, FlexDirection, Float, ItemAlign, Position,
+};
 use crate::style::values::LengthPercentageAuto;
 use crate::text::LineItem;
 
@@ -64,7 +66,7 @@ fn take_placeholders(
 }
 
 /// The first fragment of a box: its page and border box.
-fn find_fragment(layout: &PagedLayout, id: BoxId) -> Option<(usize, Rect)> {
+pub(super) fn find_fragment(layout: &PagedLayout, id: BoxId) -> Option<(usize, Rect)> {
     fn walk(f: &Fragment, id: BoxId) -> Option<Rect> {
         if f.id == id && matches!(f.kind, FragmentKind::Box) {
             return Some(f.rect);
@@ -313,20 +315,20 @@ impl Engine<'_> {
             }
             take_placeholders(&mut page.fragments, index, None, &mut pending);
         }
-        let mut regions = regions.to_vec();
+        let mut all = regions.to_vec();
         for (c, before) in containers.iter().zip(before) {
             if let (Some((_, a)), Some((_, b))) = (before, find_fragment(layout, *c))
                 && (a.x != b.x || a.y != b.y)
             {
-                for g in regions.iter_mut().filter(|g| g.container == *c) {
+                for g in all.iter_mut().filter(|g| g.container == *c) {
                     g.rect.x += b.x - a.x;
                     g.rect.y += b.y - a.y;
                 }
             }
         }
-        let regions = &regions[..];
         let mut queue: VecDeque<Pending> = pending.into();
         while let Some(p) = queue.pop_front() {
+            let regions = &all[..];
             // A fixed box inside a transform or containment is positioned like an
             // absolutely positioned one.
             let fixed =
@@ -407,12 +409,49 @@ impl Engine<'_> {
                 for c in &mut f.children {
                     self.offset_relative(c, w, h);
                 }
+                // The columns of multi-column containers inside it, where it is.
+                self.unstash_regions(&f, index, &mut all);
                 let mut nested = Vec::new();
                 let repeated = f.repeated.then_some(p.repeated.unwrap_or(f.id));
                 let mut one = vec![f];
                 take_placeholders(&mut one[0].children, index, repeated, &mut nested);
                 queue.extend(nested);
                 page.fragments.extend(one);
+            }
+        }
+    }
+
+    /// Adds the stashed column boxes ([`Engine::stash_regions`]) of the multi-column
+    /// containers in `f`, on page `page`, to `regions`.
+    fn unstash_regions(&mut self, f: &Fragment, page: usize, regions: &mut Vec<Region>) {
+        if self.stashed_regions.is_empty() {
+            return;
+        }
+        fn walk(f: &Fragment, out: &mut Vec<(BoxId, Rect)>) {
+            if matches!(f.kind, FragmentKind::Box) {
+                out.push((f.id, f.rect));
+            }
+            for c in &f.children {
+                walk(c, out);
+            }
+        }
+        let mut boxes = Vec::new();
+        walk(f, &mut boxes);
+        for (id, rect) in boxes {
+            if regions.iter().any(|g| g.container == id) {
+                continue;
+            }
+            if let Some((at, list)) = self.stashed_regions.get(&id) {
+                let (dx, dy) = (rect.x - at.x, rect.y - at.y);
+                regions.extend(list.iter().map(|g| Region {
+                    page,
+                    rect: Rect {
+                        x: g.rect.x + dx,
+                        y: g.rect.y + dy,
+                        ..g.rect
+                    },
+                    ..*g
+                }));
             }
         }
     }
@@ -433,6 +472,23 @@ impl Engine<'_> {
                         .or_else(|| lpa(&s.bottom, cb_height).map(|b| -b))
                         .unwrap_or(0.0);
                 }
+            }
+            // So does a float among the inline content of relatively positioned inline
+            // boxes.
+            let b = self.tree.get(f.id);
+            if b.style.float != Float::None
+                && let Some(p) = b.parent
+                && self.tree.get(p).kind == BoxKind::Inline
+            {
+                let mut block = p;
+                while self.tree.get(block).kind == BoxKind::Inline
+                    && let Some(a) = self.tree.get(block).parent
+                {
+                    block = a;
+                }
+                let (ix, iy) = self.inline_offset(p, block, cb_width, cb_height);
+                dx += ix;
+                dy += iy;
             }
             if dx != 0.0 || dy != 0.0 {
                 f.translate(dx, dy);
@@ -1191,14 +1247,49 @@ impl Engine<'_> {
 
         self.forced_width.insert(id, border_box);
         self.positioned_basis.insert(id, cb.height);
+        // Stretched between the offsets, its height is definite: percentages inside
+        // resolve against it.
+        let stretched = match (top, bottom) {
+            (Some(t), Some(bm)) if definite_height(&s.height).is_none() && !replaced => {
+                let (b, p) = (border_widths(&s), paddings(&s, cb_w));
+                Some(
+                    (cb.height
+                        - t
+                        - bm
+                        - margin_top
+                        - margin_bottom
+                        - b.top
+                        - b.bottom
+                        - p.top
+                        - p.bottom)
+                        .max(0.0),
+                )
+            }
+            _ => None,
+        };
+        let forced = stretched.map(|h| self.forced_basis.insert(id, h));
         let mut flow = Flow::unfragmented();
         self.layout_block(&mut flow, id, 0.0, cb_w, true, None);
         self.forced_width.remove(&id);
         self.positioned_basis.remove(&id);
-        let mut fragment = flow
+        match forced {
+            Some(Some(old)) => {
+                self.forced_basis.insert(id, old);
+            }
+            Some(None) => {
+                self.forced_basis.remove(&id);
+            }
+            None => {}
+        }
+        let regions = std::mem::take(&mut flow.regions);
+        let fragments: Vec<Fragment> = flow
             .finish()
             .into_iter()
             .flat_map(|p| p.fragments)
+            .collect();
+        self.stash_regions(regions, &fragments);
+        let mut fragment = fragments
+            .into_iter()
             .find(|f| f.id == id)
             .unwrap_or_else(|| Fragment {
                 id,

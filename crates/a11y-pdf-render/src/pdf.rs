@@ -172,6 +172,7 @@ fn write(
         applied: Vec::new(),
         clippers: HashMap::new(),
         applied_clips: Vec::new(),
+        outlines: Vec::new(),
     };
     let (canvas, canvas_image, canvas_box) = canvas_background(doc, tree);
     painter.canvas_box = canvas_box;
@@ -217,17 +218,22 @@ fn write(
         surface.push_transform(&rotation);
         surface.push_transform(&Transform::from_scale(PT_PER_PX, PT_PER_PX));
         // A document whose root generates no box prints blank pages.
-        if tree.root.is_some() {
-            let canvas_image = canvas_image.as_ref().map(|layer| {
-                let before: f32 = canvas_heights[..index].iter().sum();
-                (layer, before, canvas_heights.iter().sum::<f32>())
-            });
-            paint_page_box(&mut surface, g, canvas, canvas_image, options.images);
+        let canvas_image = canvas_image.as_ref().map(|layer| {
+            let before: f32 = canvas_heights[..index].iter().sum();
+            (layer, before, canvas_heights.iter().sum::<f32>())
+        });
+        let has_root = tree.root.is_some();
+        if has_root {
+            paint_page_box(&mut surface, g, canvas, canvas_image, options.images, false);
         }
-        if let Some(area) = page.footnote_area {
-            paint_footnote_area(&mut surface, area, &g.footnote);
-        }
-        painter.paint_page(&mut surface, &page.fragments, g.width);
+        painter.paint_page(&mut surface, &page.fragments, g.width, |surface| {
+            if has_root {
+                paint_page_box(surface, g, canvas, canvas_image, options.images, true);
+            }
+            if let Some(area) = page.footnote_area {
+                paint_footnote_area(surface, area, &g.footnote);
+            }
+        });
         surface.pop();
         surface.pop();
         surface.finish();
@@ -283,31 +289,41 @@ fn paint_footnote_area(
     surface.end_tagged();
 }
 
-/// The page box (CSS Paged Media 3, section 3.1): its background over the whole page, the
-/// document canvas over its border box, then its border. All artifacts.
+/// The page box (CSS Paged Media 3, section 3.1): its background over the whole page
+/// (without `area`), or the document canvas over its border box, then its border (with
+/// `area`; margin boxes with a negative z-index come between the two). All artifacts.
 fn paint_page_box(
     surface: &mut Surface,
     g: &crate::layout::PageGeometry,
     canvas: Option<Rgba>,
     canvas_image: Option<(&BackgroundLayer, f32, f32)>,
     images: Option<&HashMap<String, LoadedImage>>,
+    area: bool,
 ) {
     let [top, right, bottom, left] = g.border;
     let (x, y) = (g.margin_left, g.margin_top);
     let w = g.width - g.margin_left - g.margin_right;
     let h = g.height - g.margin_top - g.margin_bottom;
+    let (canvas, canvas_image) = if area {
+        (canvas, canvas_image)
+    } else {
+        (None, None)
+    };
     // `visibility: hidden` on the page hides its own background and border, not the
     // document's.
-    let background = if g.visible {
+    let background = if g.visible && !area {
         g.background
     } else {
         Rgba::TRANSPARENT
     };
-    let has_border = g.visible && g.border.iter().any(|b| b.width > 0.0 && b.color.a > 0.0);
+    let has_border = area && g.visible && g.border.iter().any(|b| b.width > 0.0 && b.color.a > 0.0);
+    let outline = g
+        .outline
+        .filter(|(o, _)| area && g.visible && o.width > 0.0 && o.color.a > 0.0);
     let page_image = g
         .background_image
         .as_ref()
-        .filter(|_| g.visible)
+        .filter(|_| g.visible && !area)
         .and_then(|l| Some((l, background_source(l, images)?)));
     let canvas_image = canvas_image
         .and_then(|(l, before, total)| Some((l, background_source(l, images)?, before, total)));
@@ -316,6 +332,7 @@ fn paint_page_box(
         && !has_border
         && page_image.is_none()
         && canvas_image.is_none()
+        && outline.is_none()
     {
         return;
     }
@@ -365,6 +382,15 @@ fn paint_page_box(
         if has_border && b.width > 0.0 && b.color.a > 0.0 {
             stroke_line(surface, from, to, b.width, b.color, b.style);
         }
+    }
+    if let Some((o, offset)) = outline {
+        let r = crate::layout::Rect {
+            x,
+            y,
+            width: w,
+            height: h,
+        };
+        paint_outline(surface, r, o.width, o.style, o.color, offset);
     }
     surface.end_tagged();
 }
@@ -768,6 +794,8 @@ struct Painter<'a, 't> {
     clippers: HashMap<BoxId, Vec<Fragment>>,
     /// The boxes whose clip is applied to what is being painted.
     applied_clips: Vec<BoxId>,
+    /// Outlines to paint over the rest of the page: boxes and their border boxes.
+    outlines: Vec<(BoxId, crate::layout::Rect)>,
 }
 
 /// The clip of a fragment of a box that clips its overflow (`overflow` other than
@@ -913,7 +941,14 @@ impl Painter<'_, '_> {
             return None;
         }
         let b = self.tree.get(f.id);
-        if b.style.position != Position::Static {
+        // Flex and grid items, and page-margin boxes, take a z-index without being
+        // positioned (CSS Flexbox 1 section 4.3, CSS Grid 1 section 9.1).
+        let item = b.style.z_index.is_some()
+            && (b
+                .parent
+                .is_some_and(|p| matches!(self.tree.get(p).kind, BoxKind::Flex | BoxKind::Grid))
+                || self.tree.margin_box(f.id).is_some());
+        if b.style.position != Position::Static || item {
             Some(Some(b.style.z_index.unwrap_or(0)))
         } else if b.style.float != Float::None && b.is_out_of_flow() {
             Some(None)
@@ -959,10 +994,17 @@ impl Painter<'_, '_> {
         }
     }
 
-    /// Paints the fragments of a page in painting order: positioned layers with a
-    /// negative z-index, the normal flow, floats, then the other positioned layers by
-    /// z-index (tree order among equals).
-    fn paint_page(&mut self, surface: &mut Surface, fragments: &[Fragment], cb_width: f32) {
+    /// Paints the fragments of a page in painting order: margin boxes with a negative
+    /// z-index, the page area (`area`), positioned layers with a negative z-index, the
+    /// normal flow, floats, then the other positioned layers by z-index (tree order
+    /// among equals).
+    fn paint_page(
+        &mut self,
+        surface: &mut Surface,
+        fragments: &[Fragment],
+        cb_width: f32,
+        area: impl FnOnce(&mut Surface),
+    ) {
         fn find(tree: &BoxTree, f: &Fragment, out: &mut HashMap<BoxId, Vec<crate::layout::Rect>>) {
             if matches!(f.kind, FragmentKind::Box)
                 && paint_transform(&tree.get(f.id).style, f.rect).is_some()
@@ -1010,6 +1052,11 @@ impl Painter<'_, '_> {
                 None => self.collect_layers(f, false, &mut layers),
             }
         }
+        let (below, layers): (Vec<Layer>, Vec<Layer>) = layers.into_iter().partition(|l| {
+            l.z.is_some_and(|z| z < 0) && self.tree.margin_box(l.fragment.id).is_some()
+        });
+        self.paint_layers(surface, &below, true);
+        area(surface);
         self.paint_layers(surface, &layers, true);
         for f in fragments {
             if self.layer(f).is_none() {
@@ -1017,6 +1064,15 @@ impl Painter<'_, '_> {
             }
         }
         self.paint_layers(surface, &layers, false);
+        // Outlines go over everything else (CSS 2.1 appendix E, step 10).
+        let outlines = std::mem::take(&mut self.outlines);
+        if !outlines.is_empty() {
+            Tagger::start_artifact(surface);
+            for (id, r) in outlines {
+                paint_box_outline(surface, &self.tree.get(id).style, r);
+            }
+            surface.end_tagged();
+        }
     }
 
     /// The box whose padding box is the containing block of layer box `id` (its parent
@@ -1471,6 +1527,21 @@ impl Painter<'_, '_> {
         if clip.is_some() {
             surface.pop();
             self.applied_clips.pop();
+        }
+        // The outline (each fragment gets one): over the rest of the page, unless it
+        // is transformed or clipped here.
+        if matches!(f.kind, FragmentKind::Box)
+            && visible
+            && s.outline_width > 0.0
+            && !matches!(s.outline_style, BorderStyle::None | BorderStyle::Hidden)
+        {
+            if self.applied.is_empty() && self.applied_clips.is_empty() && opacity >= 1.0 {
+                self.outlines.push((f.id, f.rect));
+            } else {
+                self.start_artifact(surface);
+                paint_box_outline(surface, s, f.rect);
+                surface.end_tagged();
+            }
         }
         if matches!(f.kind, FragmentKind::Box)
             && !self.artifact
@@ -2135,6 +2206,46 @@ fn cloned(s: &ComputedStyle, f: &Fragment) -> bool {
 
 /// Paints the borders of a box with style `s` around border box `r`, with these widths
 /// (top, right, bottom, left; zero where a fragment has no border).
+/// An outline (CSS UI 4, section 4): `width` wide, `offset` outside the border box
+/// `r`.
+fn paint_outline(
+    surface: &mut Surface,
+    r: crate::layout::Rect,
+    width: f32,
+    style: BorderStyle,
+    color: Rgba,
+    offset: f32,
+) {
+    if width <= 0.0 || color.a <= 0.0 || matches!(style, BorderStyle::None | BorderStyle::Hidden) {
+        return;
+    }
+    let d = offset + width;
+    let (x0, y0) = (r.x - d, r.y - d);
+    let (x1, y1) = (r.x + r.width + d, r.y + r.height + d);
+    let h = width / 2.0;
+    for (from, to) in [
+        ((x0, y0 + h), (x1, y0 + h)),
+        ((x1 - h, y0), (x1 - h, y1)),
+        ((x0, y1 - h), (x1, y1 - h)),
+        ((x0 + h, y0), (x0 + h, y1)),
+    ] {
+        stroke_line(surface, from, to, width, color, style);
+    }
+}
+
+/// The outline of a box with style `s` around its border box `r`.
+fn paint_box_outline(surface: &mut Surface, s: &ComputedStyle, r: crate::layout::Rect) {
+    let color = s.outline_color.unwrap_or(s.color);
+    paint_outline(
+        surface,
+        r,
+        s.outline_width,
+        s.outline_style,
+        color,
+        s.outline_offset,
+    );
+}
+
 fn paint_border_sides(
     surface: &mut Surface,
     s: &ComputedStyle,

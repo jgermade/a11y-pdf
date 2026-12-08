@@ -433,20 +433,22 @@ impl Engine<'_> {
         let mut flow = Flow::unfragmented();
         self.layout_block(&mut flow, cell, 0.0, width, true, None);
         self.forced_width.remove(&cell);
-        let mut f = flow
+        let regions = std::mem::take(&mut flow.regions);
+        let fragments: Vec<Fragment> = flow
             .finish()
             .into_iter()
             .flat_map(|p| p.fragments)
-            .next()
-            .unwrap_or_else(|| Fragment {
-                id: cell,
-                rect: Rect::default(),
-                kind: FragmentKind::Box,
-                children: Vec::new(),
-                continues_before: false,
-                continues_after: false,
-                repeated: false,
-            });
+            .collect();
+        self.stash_regions(regions, &fragments);
+        let mut f = fragments.into_iter().next().unwrap_or_else(|| Fragment {
+            id: cell,
+            rect: Rect::default(),
+            kind: FragmentKind::Box,
+            children: Vec::new(),
+            continues_before: false,
+            continues_after: false,
+            repeated: false,
+        });
         f.translate(-f.rect.x, -f.rect.y);
         f
     }

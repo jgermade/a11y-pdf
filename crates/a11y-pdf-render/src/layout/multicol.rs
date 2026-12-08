@@ -359,6 +359,9 @@ impl Engine<'_> {
             && !b.is_out_of_flow()
             && !b.is_inline_level()
             && !super::is_bfc_root(b)
+            // (Nor inside a containing block for fixed-position boxes: a transform or a
+            // filter.)
+            && !b.style.contains_fixed()
             && !self.has_inline_content(c)
             && b.children
                 .iter()

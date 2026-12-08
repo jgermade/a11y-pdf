@@ -559,3 +559,25 @@ fn transform_functions_and_origin() {
     let d = styled("<p id=t style='transform: none'>x</p>");
     assert!(!style(&d, "t").transform.is_some());
 }
+
+#[test]
+fn cascade_layers() {
+    let s = styled(
+        "<style>\
+         @layer base, utilities;\
+         @layer utilities { #a { width: 3px } #b { width: 3px !important } }\
+         @layer base { #a { width: 2px } #b { width: 2px !important } #c { width: 9px } }\
+         @layer base.reset { #c { width: 8px } }\
+         #a { width: 1px } #b { width: 1px }\
+         @layer { #d { width: 5px } }\
+         #d { width: 4px }\
+         </style><p id=a><p id=b><p id=c><p id=d>",
+    );
+    // Normal declarations: unlayered beats layered, later layers beat earlier ones.
+    assert_eq!(style(&s, "a").width, px(1.0));
+    // Important ones: earlier layers win.
+    assert_eq!(style(&s, "b").width, px(2.0));
+    // A layer's own rules beat those of its sublayers.
+    assert_eq!(style(&s, "c").width, px(9.0));
+    assert_eq!(style(&s, "d").width, px(4.0));
+}

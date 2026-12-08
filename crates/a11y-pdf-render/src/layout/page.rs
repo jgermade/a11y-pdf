@@ -87,6 +87,8 @@ pub struct PageGeometry {
     pub border: [PageBorder; 4],
     /// Padding of the page box: top, right, bottom, left.
     pub padding: [f32; 4],
+    /// The outline around the page box (its border box) and its offset.
+    pub outline: Option<(PageBorder, f32)>,
     /// Background color of the page box (painted over the whole page).
     pub background: Rgba,
     /// Background image of the page box (positioned in, and painted over, the whole page).
@@ -113,6 +115,7 @@ impl Default for PageGeometry {
             margin_left: margin,
             border: [PageBorder::default(); 4],
             padding: [0.0; 4],
+            outline: None,
             background: Rgba::TRANSPARENT,
             background_image: None,
             visible: true,
@@ -164,6 +167,10 @@ fn pseudo_matches(pseudo: &str, index: usize, blank: bool) -> bool {
 
 /// Page selector specificity per CSS Paged Media 3: (name, :first/:blank, :left/:right).
 type Specificity = (u32, u32, u32);
+
+/// The cascade rank of a page rule after importance: its layer ([`PageRule::layer_key`])
+/// and its specificity.
+type Rank = (i64, Specificity);
 
 /// The specificity of the most specific selector of a rule that matches the page;
 /// `name` is the page's name (the `page` property of its content), if any.
@@ -227,11 +234,11 @@ pub fn page_context(
     name: Option<&str>,
     root: Option<&ComputedStyle>,
 ) -> (PageGeometry, ComputedStyle) {
-    let mut matching: Vec<(bool, Specificity, usize, &Declaration)> = Vec::new();
+    let mut matching: Vec<(bool, Rank, usize, &Declaration)> = Vec::new();
     for (order, rule) in rules.iter().enumerate() {
         if let Some(spec) = rule_applies(rule, index, blank, name) {
             for d in &rule.declarations {
-                matching.push((d.important, spec, order, d));
+                matching.push((d.important, (rule.layer_key(d.important), spec), order, d));
             }
         }
     }
@@ -261,7 +268,7 @@ pub fn page_context(
     for (at, (_, _, _, d)) in matching.into_iter().enumerate() {
         let name = d.name.to_ascii_lowercase();
         if name == "size" {
-            if let Some((w, h)) = parse_size(&d.value) {
+            if let Some((w, h)) = parse_size(&d.value, (geometry.width, geometry.height)) {
                 geometry.width = w;
                 geometry.height = h;
                 size_at = (!d.value.trim().eq_ignore_ascii_case("auto")).then_some(at);
@@ -357,10 +364,23 @@ pub fn page_context(
             }
         })
     });
-    geometry.margin_top = resolve(&margins[0], geometry.height, m);
-    geometry.margin_right = resolve(&margins[1], geometry.width, m);
-    geometry.margin_bottom = resolve(&margins[2], geometry.height, m);
-    geometry.margin_left = resolve(&margins[3], geometry.width, m);
+    // `inherit` takes the root element's margin.
+    let inherited = [
+        &parent.margin_top,
+        &parent.margin_right,
+        &parent.margin_bottom,
+        &parent.margin_left,
+    ];
+    let resolve = |i: usize, reference: f32| match margins[i].as_deref() {
+        Some(v) if v.trim().eq_ignore_ascii_case("inherit") => {
+            super::lpa(inherited[i], reference).unwrap_or(0.0)
+        }
+        _ => resolve(&margins[i], reference, m),
+    };
+    geometry.margin_top = resolve(0, geometry.height);
+    geometry.margin_right = resolve(1, geometry.width);
+    geometry.margin_bottom = resolve(2, geometry.height);
+    geometry.margin_left = resolve(3, geometry.width);
 
     let widths = super::border_widths(&style);
     let side = |width: f32, style_: BorderStyle, color: Option<Rgba>| PageBorder {
@@ -394,6 +414,15 @@ pub fn page_context(
         style.padding_bottom.resolve(geometry.height),
         padding.left,
     ];
+    geometry.outline = Some((
+        side(
+            style.outline_width,
+            style.outline_style,
+            style.outline_color,
+        ),
+        style.outline_offset,
+    ))
+    .filter(|(o, _)| !matches!(o.style, BorderStyle::None | BorderStyle::Hidden));
     geometry.background = style.background_color;
     geometry.background_image = style.background_layer();
     geometry.visible = style.visibility == Visibility::Visible;
@@ -488,7 +517,7 @@ fn footnote_area(
     page: &ComputedStyle,
     geometry: &PageGeometry,
 ) -> FootnoteArea {
-    let mut matching: Vec<(bool, Specificity, usize, usize, &Declaration)> = Vec::new();
+    let mut matching: Vec<(bool, Rank, usize, usize, &Declaration)> = Vec::new();
     for (order, rule) in rules.iter().enumerate() {
         let Some(spec) = rule_applies(rule, index, blank, name) else {
             continue;
@@ -496,7 +525,13 @@ fn footnote_area(
         for (box_name, decls) in &rule.margin_boxes {
             if box_name == "footnote" {
                 for (i, d) in decls.iter().enumerate() {
-                    matching.push((d.important, spec, order, i, d));
+                    matching.push((
+                        d.important,
+                        (rule.layer_key(d.important), spec),
+                        order,
+                        i,
+                        d,
+                    ));
                 }
             }
         }
@@ -593,7 +628,7 @@ pub(crate) fn page_counter(
     property: &str,
     counter: &str,
 ) -> Option<i32> {
-    let mut best: Option<((bool, Specificity, usize), &Declaration)> = None;
+    let mut best: Option<((bool, Rank, usize), &Declaration)> = None;
     for (order, rule) in rules.iter().enumerate() {
         let Some(spec) = rule_applies(rule, index, blank, name) else {
             continue;
@@ -602,7 +637,7 @@ pub(crate) fn page_counter(
             if !d.name.eq_ignore_ascii_case(property) {
                 continue;
             }
-            let key = (d.important, spec, order);
+            let key = (d.important, (rule.layer_key(d.important), spec), order);
             if best.as_ref().is_none_or(|(k, _)| key >= *k) {
                 best = Some((key, d));
             }
@@ -637,7 +672,7 @@ pub(crate) fn page_counter(
 
 /// The `size` descriptor: `auto`, a page size name, one or two lengths, and an
 /// orientation.
-fn parse_size(value: &str) -> Option<(f32, f32)> {
+fn parse_size(value: &str, current: (f32, f32)) -> Option<(f32, f32)> {
     let ctx = LengthContext {
         em: 16.0,
         rem: 16.0,
@@ -665,7 +700,8 @@ fn parse_size(value: &str) -> Option<(f32, f32)> {
     }
     let (w, h) = match (lengths.as_slice(), named) {
         ([], Some(size)) => size,
-        ([], None) => named_size("a4")?,
+        // An orientation alone turns the size the page has so far.
+        ([], None) => current,
         ([s], None) => (*s, *s),
         ([w, h], None) => (*w, *h),
         _ => return None,
@@ -725,7 +761,7 @@ mod tests {
         let rules = pages("@page { size: 100px 200px } @page { size: a5 landscape }");
         let g = page_geometry(&rules, 0, false);
         assert!((g.width - 793.7).abs() < 0.1 && (g.height - 559.4).abs() < 0.1);
-        assert_eq!(parse_size("100px"), Some((100.0, 100.0)));
+        assert_eq!(parse_size("100px", (1.0, 2.0)), Some((100.0, 100.0)));
     }
 
     #[test]
@@ -773,6 +809,6 @@ mod tests {
         let rules = pages("@page { size: 400px 300px; margin: 0 } @page { width: 10px }");
         let g = page_geometry(&rules, 0, false);
         assert_eq!((g.width, g.height), (10.0, 300.0));
-        assert_eq!(parse_size("10%"), None);
+        assert_eq!(parse_size("10%", (1.0, 2.0)), None);
     }
 }
