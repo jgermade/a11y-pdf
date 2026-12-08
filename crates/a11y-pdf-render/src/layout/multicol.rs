@@ -10,7 +10,7 @@ use super::{BoxId, Engine, Flow, Fragment, FragmentKind, Page, PageGeometry, Rec
 use crate::boxes::BoxKind;
 use crate::style::ComputedStyle;
 use crate::style::properties::{
-    BorderStyle, BoxSizing, ColumnFill, ColumnSpan, ColumnWrap, Display,
+    BorderStyle, BoxSizing, BreakBetween, ColumnFill, ColumnSpan, ColumnWrap, Display,
 };
 use crate::style::values::Rgba;
 
@@ -24,6 +24,10 @@ pub(super) struct Columns {
     pub rest: f32,
     /// The height of the columns from this index on (a balanced last row).
     pub last: Option<(usize, f32)>,
+    /// Whether the first row starts below the top of the enclosing fragmentainer: the
+    /// tops of its columns are not the start of a fragmentainer for content that
+    /// would rather move to the next one (as Blink has it).
+    pub inset: bool,
 }
 
 impl Columns {
@@ -74,6 +78,9 @@ struct ColumnFlow {
     violations: u32,
     /// The column boxes of nested multi-column containers, by column.
     regions: Vec<Region>,
+    /// Where the content ends in the last column, with the bottom margin of its last
+    /// box (not truncated: no break follows it).
+    end: f32,
 }
 
 /// Whether a style makes a block container a multi-column container.
@@ -81,7 +88,11 @@ pub(super) fn is_multicol(s: &ComputedStyle) -> bool {
     (s.column_count.is_some() || s.column_width.is_some() || s.column_height.is_some())
         && matches!(
             s.display,
-            Display::Block | Display::FlowRoot | Display::ListItem | Display::InlineBlock
+            Display::Block
+                | Display::FlowRoot
+                | Display::ListItem
+                | Display::InlineBlock
+                | Display::TableCell
         )
 }
 
@@ -213,6 +224,13 @@ impl Engine<'_> {
         let limit = fixed
             .map_or(max, |f| Some(max.map_or(f, |m| f.min(m))))
             .map(|l| min.map_or(l, |m| l.max(m)));
+        // (A table cell's height is a minimum, and `max-height` does not apply to it:
+        // its columns take the height of their content.)
+        let (fixed, limit) = if s.display == Display::TableCell {
+            (None, None)
+        } else {
+            (fixed, limit)
+        };
         let rule = (s.column_rule_style != BorderStyle::None
             && s.column_rule_style != BorderStyle::Hidden
             && s.column_rule_width > 0.0)
@@ -508,12 +526,19 @@ impl Engine<'_> {
             first,
             rest: page,
             last: None,
+            inset: flow.fragmentable
+                && flow.limit.is_finite()
+                && column_height.is_none()
+                && first < page - 0.01
+                && flow.y > flow.geometry.area_top() + 0.01,
         };
         let ColumnFlow {
             mut pages,
             violations,
             mut regions,
+            mut end,
         } = self.column_pages(id, content, columns);
+
         // Not even the content of the first column fits in the room left here (it
         // cannot break): the columns start in the next fragmentainer.
         if flow.fragmentable
@@ -521,11 +546,34 @@ impl Engine<'_> {
             && column_height.is_none()
             && first < page - 0.01
             && flow.y > flow.geometry.area_top() + 0.01
-            && pages
+            && (pages
                 .first()
                 .is_some_and(|p| content_bottom(std::slice::from_ref(p)) > first + 0.01)
+                // Nothing at all in the first row: its content was all pushed on.
+                || pages.len() > count
+                    && pages[..count].iter().all(|p| content_bottom(std::slice::from_ref(p)) <= 0.01)
+                // Breaking inside here goes against `orphans`, `widows` or
+                // `break-inside: avoid` more than in a whole fragmentainer: the break
+                // before the container is the better one.
+                || violations > 0
+                    && !matches!(
+                        self.tree.get(id).style.break_before,
+                        BreakBetween::Avoid | BreakBetween::AvoidColumn | BreakBetween::AvoidPage
+                    )
+                    && self
+                        .column_pages(
+                            id,
+                            content,
+                            Columns {
+                                first: page,
+                                inset: false,
+                                ..columns
+                            },
+                        )
+                        .violations
+                        < violations)
         {
-            flow.y = flow.limit;
+            // (The container, with nothing placed yet, starts there too.)
             flow.page_break(self.page_rules);
             return self.column_set(flow, set, content, balance, start);
         }
@@ -538,7 +586,7 @@ impl Engine<'_> {
                 ..columns
             };
             let laid = self.column_pages(id, content, tall);
-            let h = content_bottom(&laid.pages);
+            let h = content_bottom(&laid.pages).max(laid.end);
             if laid.pages.len() > count && h <= first + 0.01 {
                 one_row = true;
                 columns = Columns {
@@ -548,6 +596,7 @@ impl Engine<'_> {
                 };
                 pages = laid.pages;
                 regions = laid.regions;
+                end = laid.end;
             }
         }
         // How far down the balanced columns the absolutely positioned boxes in them go.
@@ -572,12 +621,19 @@ impl Engine<'_> {
                     ..columns
                 };
                 let laid = self.column_pages(id, content, one);
-                content_bottom(&laid.pages).max(self.oof_end(id, &laid.pages, f32::INFINITY))
+                content_bottom(&laid.pages).max(laid.end).max(self.oof_end(
+                    id,
+                    &laid.pages,
+                    f32::INFINITY,
+                ))
             };
             let with = |h: f32| {
                 if k == 0 {
                     Columns {
                         first: h,
+                        // (Balanced columns shorter than the room left are not cut
+                        // short by the outer fragmentainer.)
+                        inset: columns.inset && h >= columns.first - 0.01,
                         ..columns
                     }
                 } else {
@@ -626,8 +682,26 @@ impl Engine<'_> {
             }
             pages = laid.pages;
             regions = laid.regions;
+            end = laid.end;
         }
 
+        // The columns absolutely positioned boxes in the content reach into: column
+        // rules are drawn between them too.
+        // (With how far down the columns of the last row they go, for the rules' height.)
+        let (oof_columns, oof_rule) = match rule {
+            Some(_) if column_height.is_none() => {
+                let h = columns.geometry(1).height;
+                if h.is_finite() && h > 0.0 {
+                    let end = self.oof_end(id, &pages, h);
+                    let n = (end / h - 0.01).ceil().max(0.0) as usize;
+                    let rows_before = n.saturating_sub(1) / count.max(1);
+                    (n, (end - (rows_before * count) as f32 * h).clamp(0.0, h))
+                } else {
+                    (0, 0.0)
+                }
+            }
+            _ => (0, 0.0),
+        };
         let rows: Vec<Vec<Page>> = if one_row {
             vec![pages]
         } else {
@@ -663,8 +737,17 @@ impl Engine<'_> {
             // With a `column-height`, every row has it.
             let height = if let Some(h) = column_height {
                 h
+            } else if r == last
+                && (balance || row.len() < 2 || !columns.geometry(r * count).height.is_finite())
+            {
+                content_bottom(&row)
+                    .max(end)
+                    .max(if r == 0 { oof } else { 0.0 })
             } else if r == last {
-                content_bottom(&row).max(if r == 0 { oof } else { 0.0 })
+                // (Filled in turn, content that went on past the first column filled
+                // it: the row is as tall as its columns.)
+                let h = columns.geometry(r * count).height;
+                content_bottom(&row).max(end).max(h)
             } else {
                 columns.geometry(r * count).height
             };
@@ -679,7 +762,20 @@ impl Engine<'_> {
             } else {
                 rule_height
             };
-            let used = row.len();
+            let used = row
+                .len()
+                .max(oof_columns.saturating_sub(r * count).min(count));
+            // (The rules of a row the boxes reach past its content go as far as they do.)
+            let rule_height = if oof_columns > r * count {
+                let reach = if oof_columns > (r + 1) * count {
+                    columns.geometry(r * count).height
+                } else {
+                    oof_rule
+                };
+                rule_height.max(reach)
+            } else {
+                rule_height
+            };
             let page_index = flow.pages.len();
             for (i, column) in row.into_iter().enumerate() {
                 let x = content_x + i as f32 * (width + gap);
@@ -830,6 +926,7 @@ impl Engine<'_> {
 
     fn column_pages(&mut self, id: BoxId, content: Content, columns: Columns) -> ColumnFlow {
         let mut flow = Flow::new(columns.geometry(0), true);
+        flow.tree = Some(self.tree);
         flow.columns = Some(columns);
         let width = columns.width;
         match content {
@@ -859,9 +956,16 @@ impl Engine<'_> {
             guard += 1;
             flow.page_break(&[]);
         }
-        let violations = flow.violations;
+        let mut violations = flow.violations;
         let regions = std::mem::take(&mut flow.regions);
+        let (end, end_page) = (flow.y, flow.pages.len());
         let mut pages = flow.finish();
+        // Breaks inside boxes that avoid them count against the balanced height too.
+        violations += pages
+            .iter()
+            .flat_map(|p| &p.fragments)
+            .map(|f| avoided(self.tree, f))
+            .sum::<u32>();
         // Content that overflows a box that clips it, past the end of the box, takes no
         // columns: the box ended in an earlier one.
         for p in &mut pages {
@@ -870,12 +974,33 @@ impl Engine<'_> {
         while pages.len() > 1 && pages.last().is_some_and(|p| p.fragments.is_empty()) {
             pages.pop();
         }
+        // (Not in the parts of a container with spanners: the margins next to a spanner
+        // go with it.)
+        let end = if pages.len() == end_page + 1 && self.slices.is_empty() {
+            end
+        } else {
+            0.0
+        };
         ColumnFlow {
             pages,
             violations,
             regions,
+            end,
         }
     }
+}
+
+/// The breaks inside boxes that avoid them, in `f` and its descendants.
+pub(super) fn avoided(tree: &crate::boxes::BoxTree, f: &Fragment) -> u32 {
+    let own = u32::from(
+        matches!(f.kind, FragmentKind::Box)
+            && f.continues_after
+            && !matches!(
+                tree.get(f.id).style.break_inside,
+                crate::style::properties::BreakInside::Auto
+            ),
+    );
+    own + f.children.iter().map(|c| avoided(tree, c)).sum::<u32>()
 }
 
 /// Removes the fragments of boxes that clip their overflow in the block direction

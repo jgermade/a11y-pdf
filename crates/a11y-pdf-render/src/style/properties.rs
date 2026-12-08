@@ -2,7 +2,9 @@
 
 use cssparser::{ParseError, Parser, Token};
 
-use super::grid::{self, GridAreas, GridAutoFlow, GridLine, TrackList, TrackSize};
+use super::grid::{
+    self, GridAreas, GridAutoFlow, GridLanesDirection, GridLine, TrackList, TrackSize,
+};
 use super::values::{
     LengthContext, LengthPercentage, LengthPercentageAuto, MaxSize, Rgba, color, length_percentage,
     number,
@@ -1498,7 +1500,8 @@ fn border_width<'i>(input: &mut Parser<'i>, ctx: &ComputeContext) -> PResult<f32
 }
 
 keywords! {
-    /// `background-origin`: the box the background image is positioned in.
+    /// `background-origin` and `background-clip`: the box the background image is
+    /// positioned in, or the background is painted in.
     BackgroundOrigin {
         /// `padding-box`.
         PaddingBox = "padding-box",
@@ -1914,6 +1917,19 @@ fn non_negative_number<'i>(input: &mut Parser<'i>, ctx: &ComputeContext) -> PRes
     if n < 0.0 { err() } else { Ok(n) }
 }
 
+/// `filter`: whether there is one (`none` or not). Filters are not applied; they
+/// only make containing blocks.
+fn filter<'i>(input: &mut Parser<'i>, _ctx: &ComputeContext) -> PResult<bool> {
+    if input.try_parse(|i| i.expect_ident_matching("none")).is_ok() {
+        return Ok(false);
+    }
+    let mut any = false;
+    while input.next().is_ok() {
+        any = true;
+    }
+    if any { Ok(true) } else { err() }
+}
+
 fn page_name<'i>(input: &mut Parser<'i>, _ctx: &ComputeContext) -> PResult<Option<String>> {
     let name = input.expect_ident()?.as_ref().to_owned();
     Ok((!name.eq_ignore_ascii_case("auto")).then_some(name))
@@ -1979,6 +1995,17 @@ fn column_width<'i>(input: &mut Parser<'i>, ctx: &ComputeContext) -> PResult<Opt
     }
 }
 
+/// `fit-tolerance` (CSS Grid Layout 3): `normal` (1em, resolved at layout) or a length.
+fn fit_tolerance<'i>(input: &mut Parser<'i>, ctx: &ComputeContext) -> PResult<Option<f32>> {
+    if input
+        .try_parse(|i| i.expect_ident_matching("normal"))
+        .is_ok()
+    {
+        return Ok(None);
+    }
+    column_width(input, ctx)
+}
+
 /// `justify-items`: `legacy` behaves as `normal` (it only matters for `text-align`
 /// values this engine does not have).
 fn justify_items<'i>(input: &mut Parser<'i>, ctx: &ComputeContext) -> PResult<ItemAlign> {
@@ -1991,14 +2018,23 @@ fn justify_items<'i>(input: &mut Parser<'i>, ctx: &ComputeContext) -> PResult<It
     ItemAlign::parse(input, ctx)
 }
 
-fn flex_basis<'i>(input: &mut Parser<'i>, ctx: &ComputeContext) -> PResult<LengthPercentageAuto> {
+/// `flex-basis`: `content`, or a size (`auto` uses the item's main size).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum FlexBasis {
+    /// `content`: the size of the item's content, whatever its main size.
+    Content,
+    /// `auto` or a length or percentage.
+    Size(LengthPercentageAuto),
+}
+
+fn flex_basis<'i>(input: &mut Parser<'i>, ctx: &ComputeContext) -> PResult<FlexBasis> {
     if input
         .try_parse(|i| i.expect_ident_matching("content"))
         .is_ok()
     {
-        return Ok(LengthPercentageAuto::Auto);
+        return Ok(FlexBasis::Content);
     }
-    size(input, ctx)
+    size(input, ctx).map(FlexBasis::Size)
 }
 
 /// Declares the longhand properties: the [`ComputedStyle`] struct, initial values,
@@ -2096,9 +2132,19 @@ longhands! {
         if !i.is_exhausted() { i.expect_comma()?; rest_of_layers(i); }
         Ok(v)
     };
+    // (The color is clipped by the final layer's box.)
+    "background-clip" => background_clip: BackgroundOrigin = BackgroundOrigin::BorderBox, false, |i: &mut Parser, c| {
+        let mut v = BackgroundOrigin::parse(i, c)?;
+        while !i.is_exhausted() {
+            i.expect_comma()?;
+            v = BackgroundOrigin::parse(i, c)?;
+        }
+        Ok(v)
+    };
     "background-size" => background_size: BackgroundSize = BackgroundSize::Explicit(None, None), false, background_size;
     "opacity" => opacity: f32 = 1.0, false, opacity;
     "transform" => transform: Transform = Transform::default(), false, transform;
+    "filter" => filter: bool = false, false, filter;
     "visibility" => visibility: Visibility = Visibility::Visible, true, Visibility::parse;
     "font-family" => font_family: Vec<String> = vec!["serif".to_owned()], true, font_family;
     "font-size" => font_size: f32 = 16.0, true, font_size;
@@ -2186,7 +2232,7 @@ longhands! {
     "flex-wrap" => flex_wrap: FlexWrap = FlexWrap::Nowrap, false, FlexWrap::parse;
     "flex-grow" => flex_grow: f32 = 0.0, false, non_negative_number;
     "flex-shrink" => flex_shrink: f32 = 1.0, false, non_negative_number;
-    "flex-basis" => flex_basis: LengthPercentageAuto = LengthPercentageAuto::Auto, false, flex_basis;
+    "flex-basis" => flex_basis: FlexBasis = FlexBasis::Size(LengthPercentageAuto::Auto), false, flex_basis;
     "order" => order: i32 = 0, false, integer;
     "justify-content" => justify_content: ContentAlign = ContentAlign::Normal, false, ContentAlign::parse;
     "align-content" => align_content: ContentAlign = ContentAlign::Normal, false, ContentAlign::parse;
@@ -2213,7 +2259,17 @@ longhands! {
     "grid-template-areas" => grid_template_areas: Option<GridAreas> = None, false, grid::template_areas;
     "grid-auto-columns" => grid_auto_columns: Vec<TrackSize> = Vec::new(), false, grid::auto_tracks;
     "grid-auto-rows" => grid_auto_rows: Vec<TrackSize> = Vec::new(), false, grid::auto_tracks;
+    "grid-lanes-direction" => grid_lanes_direction: GridLanesDirection = GridLanesDirection::default(), false, grid::lanes_direction;
     "grid-auto-flow" => grid_auto_flow: GridAutoFlow = GridAutoFlow::default(), false, grid::auto_flow;
+    "grid-lanes-pack" => grid_lanes_dense: bool = false, false, |i: &mut Parser, _c: &ComputeContext| {
+        if i.try_parse(|i| i.expect_ident_matching("dense")).is_ok() {
+            Ok(true)
+        } else {
+            i.expect_ident_matching("normal")?;
+            Ok(false)
+        }
+    };
+    "fit-tolerance" => fit_tolerance: Option<f32> = None, false, fit_tolerance;
     "grid-row-start" => grid_row_start: GridLine = GridLine::Auto, false, grid::grid_line;
     "grid-row-end" => grid_row_end: GridLine = GridLine::Auto, false, grid::grid_line;
     "grid-column-start" => grid_column_start: GridLine = GridLine::Auto, false, grid::grid_line;
@@ -2243,9 +2299,9 @@ impl ComputedStyle {
     }
 
     /// Whether the box is the containing block of its fixed positioned descendants: with
-    /// a transform or layout or paint containment.
+    /// a transform, a filter, or layout or paint containment.
     pub fn contains_fixed(&self) -> bool {
-        self.transform.is_some() || self.contain.layout || self.contain.paint
+        self.transform.is_some() || self.filter || self.contain.layout || self.contain.paint
     }
 
     /// Whether the box is monolithic in the block direction (CSS Fragmentation 3,

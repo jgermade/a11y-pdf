@@ -121,6 +121,17 @@ pub struct GridAutoFlow {
     pub dense: bool,
 }
 
+/// `grid-lanes-direction` (CSS Grid Layout 3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct GridLanesDirection {
+    /// `row` (`Some(true)`) or `column` (`Some(false)`); otherwise from the templates.
+    pub row: Option<bool>,
+    /// `fill-reverse`: items stack from the end of the stacking axis.
+    pub fill_reverse: bool,
+    /// `track-reverse`: lanes are filled from the end of the grid axis.
+    pub track_reverse: bool,
+}
+
 fn line_names<'i>(input: &mut Parser<'i>) -> Vec<String> {
     input
         .try_parse(|i| -> PResult<Vec<String>> {
@@ -367,6 +378,30 @@ pub(super) fn template_areas<'i>(
         Some(a) => Ok(Some(a)),
         None => err(),
     }
+}
+
+/// `grid-lanes-direction`: `[row | column] || fill-reverse || track-reverse`.
+pub(super) fn lanes_direction<'i>(
+    input: &mut Parser<'i>,
+    _ctx: &ComputeContext,
+) -> PResult<GridLanesDirection> {
+    let mut d = GridLanesDirection::default();
+    let mut any = false;
+    while !input.is_exhausted() {
+        match ident(input)?.as_str() {
+            "row" if d.row.is_none() => d.row = Some(true),
+            "column" if d.row.is_none() => d.row = Some(false),
+            "fill-reverse" if !d.fill_reverse => d.fill_reverse = true,
+            "track-reverse" if !d.track_reverse => d.track_reverse = true,
+            "normal" if !any => return Ok(d),
+            _ => return err(),
+        }
+        any = true;
+    }
+    if !any {
+        return err();
+    }
+    Ok(d)
 }
 
 /// `grid-auto-flow`.

@@ -861,6 +861,8 @@ impl Engine<'_> {
                     fragments,
                     break_before: None,
                     avoid_before,
+                    keep_gap: false,
+                    break_gap: None,
                 },
             ));
             r = end + 1;
@@ -954,6 +956,8 @@ impl Engine<'_> {
             breaks: 0,
             cap: None,
             top_edge: 0.0,
+            released: false,
+            clone_cap: None,
         });
         flow.resolve_margin();
         flow.y += head;
@@ -974,6 +978,10 @@ impl Engine<'_> {
                 head: page_head.max(head),
                 foot: 0.0,
                 grow: true,
+                keep_after: 0.0,
+                side_by_side: false,
+                fits_whole: false,
+                lanes: false,
             },
         );
         // A definite height with no rows to grow: the empty grid takes it, across

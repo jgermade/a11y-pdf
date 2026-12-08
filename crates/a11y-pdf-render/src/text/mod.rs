@@ -389,7 +389,12 @@ fn collect_box(
             let border = crate::layout::border_widths(s);
             let painted = s.background_color.a > 0.0
                 || border.top + border.right + border.bottom + border.left > 0.0;
-            if b.kind == BoxKind::Inline && (painted || start_edge != 0.0 || end_edge != 0.0) {
+            // (Positioned ones too: they are the containing blocks of absolutely
+            // positioned descendants.)
+            let positioned = !matches!(s.position, crate::style::properties::Position::Static);
+            if b.kind == BoxKind::Inline
+                && (painted || positioned || start_edge != 0.0 || end_edge != 0.0)
+            {
                 out.inlines.push((id, start..out.text.len()));
             }
         }
@@ -718,8 +723,22 @@ fn inline_fragments(
                 right = right.max(x + w);
             }
         }
-        let on_line = r.start < range.end && r.end > range.start
+        let mut on_line = r.start < range.end && r.end > range.start
             || r.start == r.end && r.start >= range.start && r.start <= range.end;
+        // A box that starts with an out-of-flow box right where the line ends (after
+        // its last break opportunity) starts on this line, with that box.
+        if !left.is_finite()
+            && r.start == range.end
+            && r.start < r.end
+            && collected
+                .out_of_flow
+                .iter()
+                .any(|&(at, c)| at == r.start && inside(c, *id))
+        {
+            left = line.offset + line.width;
+            right = left;
+            on_line = true;
+        }
         if !left.is_finite() || !on_line && !edges.iter().any(|e| e.0 == *id) {
             continue;
         }

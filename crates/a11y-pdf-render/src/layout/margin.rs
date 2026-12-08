@@ -231,6 +231,7 @@ pub fn layout_margin_boxes(
         forced_width: HashMap::new(),
         forced_basis: HashMap::new(),
         positioned_basis: HashMap::new(),
+        flex_static: HashMap::new(),
         slices: HashMap::new(),
         pending_marker: None,
         slice_used: HashMap::new(),

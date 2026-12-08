@@ -4,8 +4,8 @@ use a11y_pdf_render::css::selector::PseudoElement;
 use a11y_pdf_render::css::{MediaContext, Stylesheet};
 use a11y_pdf_render::dom::{Document, NodeData, NodeId};
 use a11y_pdf_render::style::properties::{
-    BreakBetween, Content, ContentItem, Display, FontStyle, LineHeight, ListStyleType, TextAlign,
-    WhiteSpace,
+    BreakBetween, Content, ContentItem, Display, FlexBasis, FontStyle, LineHeight, ListStyleType,
+    TextAlign, WhiteSpace,
 };
 use a11y_pdf_render::style::values::{LengthPercentage, LengthPercentageAuto, Rgba};
 use a11y_pdf_render::style::{ComputedStyle, StyleOptions, StyledDocument, style_document};
@@ -235,7 +235,7 @@ fn shorthands() {
     assert_eq!(x.flex_grow, 1.0);
     assert_eq!(
         x.flex_basis,
-        LengthPercentageAuto::Value(LengthPercentage::fraction(0.0)),
+        FlexBasis::Size(LengthPercentageAuto::Value(LengthPercentage::fraction(0.0))),
         "flex: 1 sets a basis of 0%"
     );
     assert_eq!(x.row_gap, LengthPercentage::px(4.0));

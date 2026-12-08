@@ -167,6 +167,8 @@ fn write(
         page_index: 0,
         slices: background_slices(tree, &layout.pages),
         transformed: HashMap::new(),
+        paged_transforms: paged_transforms(tree, &layout.pages),
+        page_tops: layout.pages.iter().map(|p| p.geometry.margin_top).collect(),
         applied: Vec::new(),
         clippers: HashMap::new(),
         applied_clips: Vec::new(),
@@ -418,6 +420,36 @@ fn canvas_background(
 
 /// For each box with a background image that is sliced across fragments (not cloned),
 /// its fragments in order: page index, x, y and height.
+/// The fragments on every page of each box with a transform to paint.
+fn paged_transforms(
+    tree: &BoxTree,
+    pages: &[crate::layout::Page],
+) -> HashMap<BoxId, Vec<(usize, crate::layout::Rect)>> {
+    fn walk(
+        tree: &BoxTree,
+        f: &Fragment,
+        page: usize,
+        out: &mut HashMap<BoxId, Vec<(usize, crate::layout::Rect)>>,
+    ) {
+        if matches!(f.kind, FragmentKind::Box)
+            && !f.repeated
+            && paint_transform(&tree.get(f.id).style, f.rect).is_some()
+        {
+            out.entry(f.id).or_default().push((page, f.rect));
+        }
+        for c in &f.children {
+            walk(tree, c, page, out);
+        }
+    }
+    let mut out = HashMap::new();
+    for (i, p) in pages.iter().enumerate() {
+        for f in &p.fragments {
+            walk(tree, f, i, &mut out);
+        }
+    }
+    out
+}
+
 fn background_slices(
     tree: &BoxTree,
     pages: &[crate::layout::Page],
@@ -725,6 +757,11 @@ struct Painter<'a, 't> {
     slices: HashMap<BoxId, Vec<(usize, f32, f32, f32)>>,
     /// The fragments on this page of each box with a transform to paint.
     transformed: HashMap<BoxId, Vec<crate::layout::Rect>>,
+    /// The fragments on every page (page index, rect) of each box with a transform
+    /// to paint.
+    paged_transforms: HashMap<BoxId, Vec<(usize, crate::layout::Rect)>>,
+    /// The top of the page area of each page.
+    page_tops: Vec<f32>,
     /// The boxes whose transform is applied to what is being painted.
     applied: Vec<BoxId>,
     /// The fragments (without children) on this page of each box that clips.
@@ -784,7 +821,11 @@ fn paint_transform(s: &ComputedStyle, r: crate::layout::Rect) -> Option<Transfor
         s.transform_origin.x.resolve(r.width),
         s.transform_origin.y.resolve(r.height),
     );
+    // (Rounding noise of quarter-turn rotations is dropped, so an axis-aligned
+    // result stays axis-aligned.)
+    let snap = |v: f32| if v.abs() < 1e-5 { 0.0 } else { v };
     let [a, b, c, d, e, g] = s.transform.matrix(r.width, r.height, origin);
+    let (a, b, c, d) = (snap(a), snap(b), snap(c), snap(d));
     Some(Transform::from_row(
         a,
         b,
@@ -881,6 +922,26 @@ impl Painter<'_, '_> {
         }
     }
 
+    /// The z-index of a positioned box placed at the page level, out of its
+    /// ancestors' fragments: with `auto`, it is painted in the stacking context of the
+    /// nearest positioned ancestor with a z-index.
+    fn hoisted_z(&self, id: BoxId, z: i32) -> i32 {
+        if self.tree.get(id).style.z_index.is_some() {
+            return z;
+        }
+        let mut cur = self.tree.get(id).parent;
+        while let Some(p) = cur {
+            let s = &self.tree.get(p).style;
+            if s.position != Position::Static
+                && let Some(z) = s.z_index
+            {
+                return z;
+            }
+            cur = self.tree.get(p).parent;
+        }
+        z
+    }
+
     /// The layers below `f` that are not inside another layer, in tree order;
     /// `artifact` tells whether `f` is inside a repeated copy.
     fn collect_layers<'f>(&self, f: &'f Fragment, artifact: bool, out: &mut Vec<Layer<'f>>) {
@@ -943,7 +1004,7 @@ impl Painter<'_, '_> {
                 Some(z) => layers.push(Layer {
                     fragment: f,
                     cb_width,
-                    z,
+                    z: z.map(|z| self.hoisted_z(f.id, z)),
                     artifact: f.repeated,
                 }),
                 None => self.collect_layers(f, false, &mut layers),
@@ -984,6 +1045,19 @@ impl Painter<'_, '_> {
         }
     }
 
+    /// Whether box `id` is inside a multi-column container.
+    fn in_columns(&self, id: BoxId) -> bool {
+        let mut cur = self.tree.get(id).parent;
+        while let Some(a) = cur {
+            let s = &self.tree.get(a).style;
+            if s.column_count.is_some() || s.column_width.is_some() {
+                return true;
+            }
+            cur = self.tree.get(a).parent;
+        }
+        false
+    }
+
     /// Paints the layers below (`negative`) or above the normal flow.
     fn paint_layers(&mut self, surface: &mut Surface, layers: &[Layer], negative: bool) {
         let mut order: Vec<&Layer> = layers
@@ -1001,10 +1075,11 @@ impl Painter<'_, '_> {
             // (The fragments of its ancestors in the same column: the nearest ones.)
             let at = l.fragment.rect;
             let near = |r: &crate::layout::Rect| {
-                let dx = if at.x + at.width < r.x {
-                    r.x - at.x - at.width
-                } else if at.x > r.x + r.width {
-                    at.x - r.x - r.width
+                // (A fragment that only touches it is farther than one it overlaps.)
+                let dx = if at.x + at.width <= r.x + 0.01 {
+                    r.x - at.x - at.width + 1.0
+                } else if at.x + 0.01 >= r.x + r.width {
+                    at.x - r.x - r.width + 1.0
                 } else {
                     0.0
                 };
@@ -1017,12 +1092,86 @@ impl Painter<'_, '_> {
                 };
                 dx * 1000.0 + dy
             };
+            // (Where the layer starts before its own translation.)
+            let start_y = at.y
+                - self
+                    .tree
+                    .get(l.fragment.id)
+                    .style
+                    .transform
+                    .translation()
+                    .map_or(0.0, |(_, ty)| ty.resolve(at.height));
             let mut cur = self.tree.get(l.fragment.id).parent;
             while let Some(a) = cur {
-                let rect = self
-                    .transformed
-                    .get(&a)
-                    .and_then(|v| v.iter().copied().min_by(|p, q| near(p).total_cmp(&near(q))));
+                // On a page where the box has no fragment, it has an empty one: at the
+                // top of the page area after the box, where the layer starts before it.
+                let elsewhere = || {
+                    let v = self.paged_transforms.get(&a)?;
+                    let page = self.page_index;
+                    let (p, r) = if v.iter().all(|(p, _)| *p < page) {
+                        let (p, r) = *v.last()?;
+                        (
+                            p,
+                            crate::layout::Rect {
+                                y: self.page_tops.get(page).copied().unwrap_or(r.y),
+                                height: 0.0,
+                                ..r
+                            },
+                        )
+                    } else if v.iter().all(|(p, _)| *p > page) {
+                        let (p, r) = *v.first()?;
+                        (
+                            p,
+                            crate::layout::Rect {
+                                y: start_y,
+                                height: 0.0,
+                                ..r
+                            },
+                        )
+                    } else {
+                        return None;
+                    };
+                    (p != page).then_some(r)
+                };
+                let rect = self.transformed.get(&a).and_then(|v| {
+                    let r = v
+                        .iter()
+                        .copied()
+                        .min_by(|p, q| near(p).total_cmp(&near(q)))?;
+                    // In a later column where the box has no fragment, it has an empty
+                    // one at the top of that column.
+                    let top = v.iter().map(|f| f.y).fold(f32::INFINITY, f32::min);
+                    // (The column step: between two of its fragments, else its width.)
+                    let step = {
+                        let mut xs: Vec<f32> = v.iter().map(|f| f.x).collect();
+                        xs.sort_by(f32::total_cmp);
+                        xs.windows(2)
+                            .map(|w| w[1] - w[0])
+                            .find(|d| *d > 0.01)
+                            .unwrap_or(r.width)
+                    };
+                    if step > 0.0 && at.x + 0.01 >= r.x + r.width && self.in_columns(a) {
+                        let n = ((at.x - r.x) / step).round().max(1.0);
+                        return Some(crate::layout::Rect {
+                            x: r.x + n * step,
+                            y: top,
+                            width: r.width,
+                            height: 0.0,
+                        });
+                    }
+                    // In an earlier column, it has an empty one where the layer starts.
+                    if step > 0.0 && at.x + at.width <= r.x + 0.01 && self.in_columns(a) {
+                        let n = ((r.x - at.x) / step).round().max(1.0);
+                        return Some(crate::layout::Rect {
+                            x: r.x - n * step,
+                            y: start_y,
+                            width: r.width,
+                            height: 0.0,
+                        });
+                    }
+                    Some(r)
+                });
+                let rect = rect.or_else(elsewhere);
                 if !self.applied.contains(&a)
                     && let Some(r) = rect
                     && let Some(t) = paint_transform(&self.tree.get(a).style, r)
@@ -1082,6 +1231,34 @@ impl Painter<'_, '_> {
 
     /// Paints a fragment and its descendants, except layers (painted on their own);
     /// `cb_width` is the containing block width (for percentage paddings).
+    /// How far down the border of fieldset fragment `f` starts: half the amount its
+    /// rendered legend is taller than its top border, on its first fragment.
+    fn legend_shift(&self, f: &Fragment) -> Option<f32> {
+        if f.continues_before {
+            return None;
+        }
+        let legend = self.tree.rendered_legend(f.id)?;
+        let l = f.children.iter().find(|c| c.id == legend)?;
+        let top = border_widths(&self.tree.get(f.id).style).top;
+        // (The legend's top edge is at the fragment's top when it is the taller.)
+        let height = l.rect.y + l.rect.height - f.rect.y;
+        // (Snapped to whole pixels, as browsers draw it.)
+        (height > top + 0.01).then(|| ((height - top) / 2.0).round())
+    }
+
+    /// The horizontal extent (x, width) of the rendered legend of fieldset fragment
+    /// `f`, whose border box is at `r`, on its first fragment with a top border.
+    fn legend_gap(&self, f: &Fragment, r: crate::layout::Rect) -> Option<(f32, f32)> {
+        if f.continues_before || border_widths(&self.tree.get(f.id).style).top <= 0.0 {
+            return None;
+        }
+        let legend = self.tree.rendered_legend(f.id)?;
+        let l = f.children.iter().find(|c| c.id == legend)?;
+        let x = l.rect.x.max(r.x);
+        let end = (l.rect.x + l.rect.width).min(r.x + r.width);
+        (end > x).then_some((x, end - x))
+    }
+
     fn paint(&mut self, surface: &mut Surface, f: &Fragment, cb_width: f32) {
         if matches!(f.kind, FragmentKind::Slice) {
             self.paint_slice(surface, f, cb_width);
@@ -1169,20 +1346,69 @@ impl Painter<'_, '_> {
                 }
             }
             FragmentKind::Box => {
-                let r = f.rect;
+                // A fieldset's border and background start lower, centered on its
+                // rendered legend when that is taller than the top border.
+                let shifted = self.legend_shift(f).map(|d| Fragment {
+                    id: f.id,
+                    rect: crate::layout::Rect {
+                        y: f.rect.y + d,
+                        height: (f.rect.height - d).max(0.0),
+                        ..f.rect
+                    },
+                    kind: FragmentKind::Box,
+                    children: Vec::new(),
+                    continues_before: f.continues_before,
+                    continues_after: f.continues_after,
+                    repeated: f.repeated,
+                });
+                let deco = shifted.as_ref().unwrap_or(f);
+                let r = deco.rect;
                 let is_root = self.tree.root == Some(f.id);
                 if visible && !(self.collapsed && table_part) {
                     self.start_artifact(surface);
                     if !is_root && self.canvas_box != Some(f.id) {
-                        fill_rect(surface, r.x, r.y, r.width, r.height, s.background_color);
-                        self.paint_box_image(surface, f, cb_width);
+                        let c = background_clip_rect(s, deco, cb_width);
+                        // (Edges snapped to whole pixels, as browsers paint them: boxes
+                        // that meet at a fraction of a pixel leave no seam.)
+                        // (Not under a transform: its pixels are not these.)
+                        let snap = |v: f32| {
+                            if self.applied.is_empty() {
+                                v.round()
+                            } else {
+                                v
+                            }
+                        };
+                        let (x0, y0) = (snap(c.x), snap(c.y));
+                        let (x1, y1) = (snap(c.x + c.width), snap(c.y + c.height));
+                        fill_rect(surface, x0, y0, x1 - x0, y1 - y0, s.background_color);
+                        self.paint_box_image(surface, deco, cb_width);
                     }
                     if b.kind == BoxKind::Table && s.border_collapse == BorderCollapse::Collapse {
                         // Collapsed borders go over every background of the table.
                         self.paint_table_parts(surface, f, false);
                         self.paint_table_parts(surface, f, true);
                     }
-                    self.paint_borders(surface, f);
+                    // The top border leaves a gap for the rendered legend.
+                    let gap = self.legend_gap(f, r).and_then(|(x, w)| {
+                        let top = border_widths(s).top;
+                        let far = 1.0e5;
+                        let mut pb = PathBuilder::new();
+                        pb.push_rect(KRect::from_xywh(
+                            r.x - far,
+                            r.y - far,
+                            2.0 * far,
+                            2.0 * far,
+                        )?);
+                        pb.push_rect(KRect::from_xywh(x, r.y, w.max(0.001), top.max(0.001))?);
+                        pb.finish()
+                    });
+                    if let Some(path) = &gap {
+                        surface.push_clip_path(path, &FillRule::EvenOdd);
+                    }
+                    self.paint_borders(surface, deco);
+                    if gap.is_some() {
+                        surface.pop();
+                    }
                     surface.end_tagged();
                 }
                 if b.kind == BoxKind::Table {
@@ -1867,6 +2093,42 @@ fn percent_decode(s: &str) -> Vec<u8> {
 
 /// Whether a fragment repeats its box's edges (`box-decoration-break: clone`); an
 /// empty continuation (overflow alone) has none.
+/// The area of box fragment `f` its background color is painted in
+/// (`background-clip`); `cb_width` resolves percentage padding.
+fn background_clip_rect(s: &ComputedStyle, f: &Fragment, cb_width: f32) -> crate::layout::Rect {
+    let r = f.rect;
+    if s.background_clip == BackgroundOrigin::BorderBox {
+        return r;
+    }
+    let b = border_widths(s);
+    let mut inset = [b.top, b.right, b.bottom, b.left];
+    if s.background_clip == BackgroundOrigin::ContentBox {
+        let p = [
+            s.padding_top.resolve(cb_width),
+            s.padding_right.resolve(cb_width),
+            s.padding_bottom.resolve(cb_width),
+            s.padding_left.resolve(cb_width),
+        ];
+        for (i, v) in p.into_iter().enumerate() {
+            inset[i] += v;
+        }
+    }
+    // (Not at the edges a fragment is broken at, unless they are cloned.)
+    let clone = cloned(s, f);
+    if f.continues_before && !clone {
+        inset[0] = 0.0;
+    }
+    if f.continues_after && !clone {
+        inset[2] = 0.0;
+    }
+    crate::layout::Rect {
+        x: r.x + inset[3],
+        y: r.y + inset[0],
+        width: (r.width - inset[1] - inset[3]).max(0.0),
+        height: (r.height - inset[0] - inset[2]).max(0.0),
+    }
+}
+
 fn cloned(s: &ComputedStyle, f: &Fragment) -> bool {
     s.box_decoration_break == BoxDecorationBreak::Clone && f.rect.height > 0.0
 }

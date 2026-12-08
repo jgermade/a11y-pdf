@@ -83,6 +83,43 @@ pub fn expand(name: &str, value: &str) -> Option<Vec<(String, String)>> {
                 (format!("{prop}-{}", sides[1]), b),
             ]
         }
+        "border-block-start" | "border-block-end" | "border-inline-start" | "border-inline-end" => {
+            border_side(
+                &format!("border-{}", logical_side(name)?),
+                &parts,
+                global,
+                value,
+            )?
+        }
+        _ if name.starts_with("border-")
+            && (name.starts_with("border-block-") || name.starts_with("border-inline-"))
+            && (name.ends_with("-width")
+                || name.ends_with("-style")
+                || name.ends_with("-color")) =>
+        {
+            let (side, part) = name.rsplit_once('-').expect("hyphenated name");
+            match logical_side(side) {
+                Some(physical) => vec![(format!("border-{physical}-{part}"), value.into())],
+                // `border-block-width` and the like: both sides.
+                None => {
+                    let sides = if side == "border-block" {
+                        ["top", "bottom"]
+                    } else if side == "border-inline" {
+                        ["left", "right"]
+                    } else {
+                        return None;
+                    };
+                    let (a, b) = match parts.as_slice() {
+                        [a, b] => (a.clone(), b.clone()),
+                        _ => (value.to_owned(), value.to_owned()),
+                    };
+                    vec![
+                        (format!("border-{}-{part}", sides[0]), a),
+                        (format!("border-{}-{part}", sides[1]), b),
+                    ]
+                }
+            }
+        }
         "margin-block-start" => vec![("margin-top".into(), value.into())],
         "margin-block-end" => vec![("margin-bottom".into(), value.into())],
         "margin-inline-start" => vec![("margin-left".into(), value.into())],
@@ -373,9 +410,10 @@ fn font(parts: &[String], global: bool, value: &str) -> Vec<(String, String)> {
 }
 
 fn background(parts: &[String], global: bool, value: &str) -> Vec<(String, String)> {
-    const NAMES: [&str; 6] = [
+    const NAMES: [&str; 7] = [
         "background-color",
         "background-origin",
+        "background-clip",
         "background-image",
         "background-repeat",
         "background-position",
@@ -409,6 +447,9 @@ fn background(parts: &[String], global: bool, value: &str) -> Vec<(String, Strin
     let (mut color, mut image) = ("transparent".to_owned(), "none".to_owned());
     let (mut repeat, mut position, mut size) = (Vec::new(), Vec::new(), Vec::new());
     let mut origin: Option<String> = None;
+    // The box keywords of the layer being read: the first is the origin and the clip,
+    // a second one the clip. The final layer's clip clips the color.
+    let mut boxes: Vec<String> = Vec::new();
     let mut in_size = false;
     let mut first_layer = true;
     for t in tokens {
@@ -435,8 +476,9 @@ fn background(parts: &[String], global: bool, value: &str) -> Vec<(String, Strin
         } else if matches!(lower.as_str(), "border-box" | "padding-box" | "content-box") {
             // The first box keyword is the origin, a second one the clip.
             if first_layer && origin.is_none() {
-                origin = Some(t);
+                origin = Some(t.clone());
             }
+            boxes.push(t);
         } else if matches!(lower.as_str(), "scroll" | "fixed" | "local" | "text") {
         } else if is_color(&t) {
             color = t;
@@ -450,6 +492,7 @@ fn background(parts: &[String], global: bool, value: &str) -> Vec<(String, Strin
         if ends_layer {
             first_layer = false;
             in_size = false;
+            boxes.clear();
         }
     }
     let or = |v: Vec<String>, d: &str| {
@@ -468,6 +511,10 @@ fn background(parts: &[String], global: bool, value: &str) -> Vec<(String, Strin
         (
             "background-origin".into(),
             origin.unwrap_or_else(|| "padding-box".into()),
+        ),
+        (
+            "background-clip".into(),
+            boxes.last().cloned().unwrap_or_else(|| "border-box".into()),
         ),
     ]
 }
@@ -727,4 +774,16 @@ fn grid_template(value: &str, global: bool) -> Vec<(String, String)> {
         (names[1].into(), columns.unwrap_or_else(|| "none".into())),
         (names[2].into(), strings.join(" ")),
     ]
+}
+
+/// The physical side of a logical border property name (`border-block-start` and the
+/// like) in a horizontal writing mode, left to right.
+fn logical_side(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "border-block-start" => "top",
+        "border-block-end" => "bottom",
+        "border-inline-start" => "left",
+        "border-inline-end" => "right",
+        _ => return None,
+    })
 }

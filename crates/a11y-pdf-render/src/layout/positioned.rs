@@ -21,7 +21,7 @@ use super::{
     paddings,
 };
 use crate::boxes::{BoxId, BoxKind};
-use crate::style::properties::{BreakBetween, Position};
+use crate::style::properties::{BreakBetween, ContentAlign, FlexDirection, ItemAlign, Position};
 use crate::style::values::LengthPercentageAuto;
 use crate::text::LineItem;
 
@@ -77,6 +77,203 @@ fn find_fragment(layout: &PagedLayout, id: BoxId) -> Option<(usize, Rect)> {
             .find_map(|f| walk(f, id))
             .map(|r| (i, r))
     })
+}
+/// The containing block formed by an inline box (CSS 2.1 section 10.1, for
+/// left-to-right text): from the start of the padding box of its first fragment to the
+/// end of that of its last one. A box split around blocks inside it counts all its
+/// parts, and a part on no line (a phantom line) is where its anonymous block is.
+/// Horizontal positions are taken from the block each fragment is in, so that the last
+/// one may be in another column; the height is the distance between them through the
+/// fragments of the block they are both in.
+fn inline_containing_block(
+    layout: &PagedLayout,
+    tree: &crate::boxes::BoxTree,
+    id: BoxId,
+    offset_of: &dyn Fn(BoxId, BoxId) -> (f32, f32),
+) -> Option<(usize, Rect)> {
+    let b = tree.get(id);
+    // The parts of the box, in order: those of the same element in the tree.
+    let parts: Vec<BoxId> = if b.node.is_some() {
+        let mut parts = Vec::new();
+        let mut stack: Vec<BoxId> = tree.root.into_iter().collect();
+        while let Some(c) = stack.pop() {
+            let x = tree.get(c);
+            if x.kind == BoxKind::Inline && x.node == b.node && x.pseudo == b.pseudo {
+                parts.push(c);
+            }
+            stack.extend(x.children.iter().rev().copied());
+        }
+        parts
+    } else {
+        vec![id]
+    };
+    // The block each part is in.
+    let block_of = |mut c: BoxId| {
+        while let Some(p) = tree.get(c).parent {
+            if tree.get(p).kind != BoxKind::Inline {
+                return p;
+            }
+            c = p;
+        }
+        c
+    };
+    // Every fragment of the parts: (page, rect, block fragment's x), in order.
+    fn walk(
+        f: &Fragment,
+        parts: &[BoxId],
+        blocks: &[(BoxId, (f32, f32))],
+        page: usize,
+        out: &mut Vec<(usize, Rect, f32)>,
+    ) {
+        if let FragmentKind::Line { line, .. } = &f.kind {
+            for b in line.inline_boxes.iter().filter(|b| parts.contains(&b.id)) {
+                out.push((
+                    page,
+                    Rect {
+                        x: f.rect.x + b.x,
+                        y: f.rect.y + b.y,
+                        width: b.width,
+                        height: b.height,
+                    },
+                    f.rect.x,
+                ));
+            }
+            return;
+        }
+        if matches!(f.kind, FragmentKind::Box)
+            && let Some(&(_, (dx, dy))) = blocks.iter().find(|b| b.0 == f.id)
+            && !f
+                .children
+                .iter()
+                .any(|c| matches!(c.kind, FragmentKind::Line { .. }))
+        {
+            // A phantom line: the part is where the block is, moved by the relative
+            // offsets of the inline boxes.
+            out.push((
+                page,
+                Rect {
+                    x: f.rect.x + dx,
+                    y: f.rect.y + dy,
+                    height: 0.0,
+                    width: 0.0,
+                },
+                f.rect.x,
+            ));
+        }
+        for c in &f.children {
+            walk(c, parts, blocks, page, out);
+        }
+    }
+    let blocks: Vec<(BoxId, (f32, f32))> = parts
+        .iter()
+        .map(|&p| (block_of(p), p))
+        .map(|(k, p)| (k, offset_of(p, k)))
+        .collect();
+    let mut found = Vec::new();
+    for (i, page) in layout.pages.iter().enumerate() {
+        for f in &page.fragments {
+            walk(f, &parts, &blocks, i, &mut found);
+        }
+    }
+    let &(page, first, first_block) = found.first()?;
+    let &(last_page, last, last_block) = found.last()?;
+    let s = &b.style;
+    let border = border_widths(s);
+    let start = first.x + border.left - first_block;
+    let end = last.x + last.width - border.right - last_block;
+    let (left, right) = if end >= start {
+        (start, end)
+    } else {
+        (end, start)
+    };
+    // The distance from the first fragment's top to the last one's bottom, through
+    // the fragments of the block around all the parts.
+    let mut container = block_of(parts[0]);
+    if tree.get(container).anonymous
+        && let Some(p) = tree.get(container).parent
+    {
+        container = p;
+    }
+    let mut frames: Vec<(usize, Rect)> = Vec::new();
+    fn frames_of(f: &Fragment, id: BoxId, page: usize, out: &mut Vec<(usize, Rect)>) {
+        if f.id == id && matches!(f.kind, FragmentKind::Box) {
+            out.push((page, f.rect));
+            return;
+        }
+        for c in &f.children {
+            frames_of(c, id, page, out);
+        }
+    }
+    for (i, p) in layout.pages.iter().enumerate() {
+        for f in &p.fragments {
+            frames_of(f, container, i, &mut frames);
+        }
+    }
+    let offset = |page: usize, x: f32, y: f32| -> Option<f32> {
+        let mut before = 0.0;
+        for &(p, r) in &frames {
+            if p == page
+                && x >= r.x - 0.01
+                && x <= r.x + r.width + 0.01
+                && y >= r.y - 0.01
+                && y <= r.y + r.height + 0.01
+            {
+                return Some(before + y - r.y);
+            }
+            before += r.height;
+        }
+        None
+    };
+    let height = match (
+        offset(page, first.x, first.y),
+        offset(last_page, last.x, last.y + last.height),
+    ) {
+        (Some(a), Some(b)) => b - a,
+        _ => last.y + last.height - first.y,
+    };
+    Some((
+        page,
+        Rect {
+            x: first_block + left,
+            y: first.y + border.top,
+            width: (right - left).max(0.0),
+            height: (height - border.top - border.bottom).max(0.0),
+        },
+    ))
+}
+
+/// Where an absolutely positioned box is placed from: the page and rectangle of its
+/// containing block, its static position (page, x, y), and the last fragment of the box
+/// that clips it in the block direction, if any.
+#[derive(Clone, Copy)]
+struct Anchor {
+    page: usize,
+    cb: Rect,
+    static_pos: (usize, f32, f32),
+    clip: Option<(usize, Rect)>,
+}
+
+/// The last fragment of a box, with its page.
+fn last_fragment(layout: &PagedLayout, id: BoxId) -> Option<(usize, Rect)> {
+    fn walk(f: &Fragment, id: BoxId, out: &mut Option<Rect>) {
+        if f.id == id && matches!(f.kind, FragmentKind::Box) {
+            *out = Some(f.rect);
+        }
+        for c in &f.children {
+            walk(c, id, out);
+        }
+    }
+    let mut found = None;
+    for (i, page) in layout.pages.iter().enumerate() {
+        let mut r = None;
+        for f in &page.fragments {
+            walk(f, id, &mut r);
+        }
+        if let Some(r) = r {
+            found = Some((i, r));
+        }
+    }
+    found
 }
 
 /// The total height of the fragments of a box.
@@ -181,7 +378,16 @@ impl Engine<'_> {
                 let page = if vertical_static { p.page } else { page };
                 let mut f = self.place_absolute(p.id, cb, (p.x, p.y));
                 f.repeated = p.repeated.is_some();
-                self.through_columns(regions, p.id, page, cb, (p.page, p.x, p.y), f)
+                let clip = self
+                    .block_clipper(p.id)
+                    .and_then(|c| last_fragment(layout, c));
+                let at = Anchor {
+                    page,
+                    cb,
+                    static_pos: (p.page, p.x, p.y),
+                    clip,
+                };
+                self.through_columns(regions, p.id, at, f)
                     .into_iter()
                     .flat_map(|(page, f)| self.through_pages(layout, page, f))
                     .collect()
@@ -191,6 +397,13 @@ impl Engine<'_> {
                     continue;
                 };
                 let (w, h) = (f.rect.width, f.rect.height);
+                // Its own translation moves each fragment, by percentages of its size.
+                if let Some((tx, ty)) = self.tree.get(f.id).style.transform.translation() {
+                    let (dx, dy) = (tx.resolve(w), ty.resolve(h));
+                    if dx != 0.0 || dy != 0.0 {
+                        f.translate(dx, dy);
+                    }
+                }
                 for c in &mut f.children {
                     self.offset_relative(c, w, h);
                 }
@@ -208,6 +421,22 @@ impl Engine<'_> {
     /// `cb_height` are the size of the containing block of `f`.
     fn offset_relative(&self, f: &mut Fragment, cb_width: f32, cb_height: f32) {
         if matches!(f.kind, FragmentKind::Box) {
+            // A block inside relatively positioned inline boxes moves with them.
+            let (mut dx, mut dy) = (0.0, 0.0);
+            for &w in self.tree.inline_wrappers(f.id) {
+                let s = &self.tree.get(w).style;
+                if matches!(s.position, Position::Relative | Position::Sticky) {
+                    dx += lpa(&s.left, cb_width)
+                        .or_else(|| lpa(&s.right, cb_width).map(|r| -r))
+                        .unwrap_or(0.0);
+                    dy += lpa(&s.top, cb_height)
+                        .or_else(|| lpa(&s.bottom, cb_height).map(|b| -b))
+                        .unwrap_or(0.0);
+                }
+            }
+            if dx != 0.0 || dy != 0.0 {
+                f.translate(dx, dy);
+            }
             let s = &self.tree.get(f.id).style;
             if matches!(s.position, Position::Relative | Position::Sticky) {
                 let dx = lpa(&s.left, cb_width)
@@ -225,6 +454,21 @@ impl Engine<'_> {
                 let (dx, dy) = (tx.resolve(f.rect.width), ty.resolve(f.rect.height));
                 if dx != 0.0 || dy != 0.0 {
                     f.translate(dx, dy);
+                }
+            }
+        }
+        // Placeholders on phantom lines (directly in the block) move with the relative
+        // offsets of the inline boxes they are in.
+        if matches!(f.kind, FragmentKind::Box) {
+            let block = f.id;
+            for c in &mut f.children {
+                if matches!(c.kind, FragmentKind::Placeholder)
+                    && let Some(p) = self.tree.get(c.id).parent
+                {
+                    let (dx, dy) = self.inline_offset(p, block, cb_width, cb_height);
+                    if dx != 0.0 || dy != 0.0 {
+                        c.translate(dx, dy);
+                    }
                 }
             }
         }
@@ -258,7 +502,15 @@ impl Engine<'_> {
                 }
             }
         }
-        let (w, h) = (f.rect.width, f.rect.height);
+        // (Percentages refer to the content box of the containing block.)
+        let (mut w, mut h) = (f.rect.width, f.rect.height);
+        if matches!(f.kind, FragmentKind::Box) {
+            let s = &self.tree.get(f.id).style;
+            let b = border_widths(s);
+            let p = paddings(s, w);
+            w = (w - b.left - b.right - p.left - p.right).max(0.0);
+            h = (h - b.top - b.bottom - p.top - p.bottom).max(0.0);
+        }
         for c in &mut f.children {
             self.offset_relative(c, w, h);
         }
@@ -295,11 +547,15 @@ impl Engine<'_> {
         &self,
         regions: &[Region],
         id: BoxId,
-        page: usize,
-        cb: Rect,
-        static_pos: (usize, f32, f32),
+        at: Anchor,
         f: Fragment,
     ) -> Vec<(usize, Fragment)> {
+        let Anchor {
+            page,
+            cb,
+            static_pos,
+            clip,
+        } = at;
         // Relative offsets of the boxes around it moved its containing block and static
         // position, but not the columns: it flows through them unmoved, then moves.
         let (mut dx, mut dy) = (0.0, 0.0);
@@ -308,19 +564,22 @@ impl Engine<'_> {
             if regions.iter().any(|g| g.container == a) {
                 break;
             }
-            let s = &self.tree.get(a).style;
-            if matches!(s.position, Position::Relative | Position::Sticky) {
-                dx += lpa(&s.left, cb.width)
-                    .or_else(|| lpa(&s.right, cb.width).map(|r| -r))
-                    .unwrap_or(0.0);
-                dy += lpa(&s.top, cb.height)
-                    .or_else(|| lpa(&s.bottom, cb.height).map(|b| -b))
-                    .unwrap_or(0.0);
+            // (With the inline boxes it was inside, for a block split out of them.)
+            for &w in std::iter::once(&a).chain(self.tree.inline_wrappers(a)) {
+                let s = &self.tree.get(w).style;
+                if matches!(s.position, Position::Relative | Position::Sticky) {
+                    dx += lpa(&s.left, cb.width)
+                        .or_else(|| lpa(&s.right, cb.width).map(|r| -r))
+                        .unwrap_or(0.0);
+                    dy += lpa(&s.top, cb.height)
+                        .or_else(|| lpa(&s.bottom, cb.height).map(|b| -b))
+                        .unwrap_or(0.0);
+                }
             }
             cur = self.tree.get(a).parent;
         }
         if cur.is_none() || (dx == 0.0 && dy == 0.0) {
-            return self.through_columns_at(regions, id, page, cb, static_pos, f);
+            return self.through_columns_at(regions, id, at, f);
         }
         let mut f = f;
         f.translate(-dx, -dy);
@@ -330,7 +589,23 @@ impl Engine<'_> {
             ..cb
         };
         let static_pos = (static_pos.0, static_pos.1 - dx, static_pos.2 - dy);
-        let mut out = self.through_columns_at(regions, id, page, cb, static_pos, f);
+        let clip = clip.map(|(p, r)| {
+            (
+                p,
+                Rect {
+                    x: r.x - dx,
+                    y: r.y - dy,
+                    ..r
+                },
+            )
+        });
+        let at = Anchor {
+            page,
+            cb,
+            static_pos,
+            clip,
+        };
+        let mut out = self.through_columns_at(regions, id, at, f);
         for (_, f) in &mut out {
             f.translate(dx, dy);
         }
@@ -342,15 +617,37 @@ impl Engine<'_> {
         &self,
         regions: &[Region],
         id: BoxId,
-        page: usize,
-        cb: Rect,
-        static_pos: (usize, f32, f32),
+        at: Anchor,
         f: Fragment,
     ) -> Vec<(usize, Fragment)> {
+        let Anchor {
+            page,
+            cb,
+            static_pos,
+            clip,
+        } = at;
         // The innermost multi-column container around the containing block (a box
         // whose containing block is the container itself is not in its columns).
         let cb_box = self.containing_box(id);
+        // (Inside a monolithic containing block nothing is fragmented.)
+        if cb_box.is_some_and(|c| self.tree.get(c).style.monolithic()) {
+            return vec![(page, f)];
+        }
         let mut cur = cb_box.and_then(|c| self.tree.get(c).parent);
+        // (The static block position of a flex child, though, aligned in its
+        // fragmented container, is in the columns of a multi-column containing block.)
+        // It is placed in its column, not split across the next ones.
+        let s = &self.tree.get(id).style;
+        let mut static_only = false;
+        if matches!(s.top, LengthPercentageAuto::Auto)
+            && matches!(s.bottom, LengthPercentageAuto::Auto)
+            && self.flex_static.contains_key(&id)
+            && let Some(c) = cb_box
+            && regions.iter().any(|g| g.container == c)
+        {
+            cur = Some(c);
+            static_only = true;
+        }
         let container = loop {
             let Some(c) = cur else {
                 return vec![(page, f)];
@@ -458,6 +755,27 @@ impl Engine<'_> {
             columns[j].rect.x - columns[k].rect.x,
             columns[j].rect.y + (top - columns[j].start) - f.rect.y,
         );
+        if static_only {
+            return vec![(columns[j].page, f)];
+        }
+        // Inside a box that clips in the block direction, nothing goes on past the end
+        // of its last fragment: no columns are made for what is clipped.
+        let clip_end = clip.and_then(|(p, r)| {
+            let bottom = r.y + r.height;
+            columns
+                .iter()
+                .find(|g| {
+                    g.page == p
+                        && r.x >= g.rect.x - 0.01
+                        && r.x < g.rect.x + g.rect.width - 0.01
+                        && bottom >= g.rect.y - 0.01
+                        && bottom <= g.rect.y + g.rect.height + 0.01
+                })
+                .map(|g| g.start + bottom - g.rect.y)
+        });
+        if clip_end.is_some_and(|e| top >= e - 0.01) {
+            return Vec::new();
+        }
         let mut out = Vec::new();
         let mut rest = vec![f];
         loop {
@@ -470,6 +788,9 @@ impl Engine<'_> {
             if end <= bottom + 0.01 || g.rect.height <= 0.0 {
                 break;
             }
+            if clip_end.is_some_and(|e| g.start + g.rect.height >= e - 0.01) {
+                break;
+            }
             if j + 1 == columns.len() {
                 if !last.overflows || columns.len() > n + 1000 {
                     break;
@@ -478,6 +799,7 @@ impl Engine<'_> {
             }
             let next = columns[j + 1];
             let splitter = Splitter {
+                lanes: false,
                 tree: self.tree,
                 page: g.rect.height,
                 full: g.rect.height,
@@ -516,6 +838,23 @@ impl Engine<'_> {
             cur = self.tree.get(a).parent;
         }
         let mut out = Vec::new();
+        let mut f = f;
+        let mut page = page;
+        // A box that starts above the page area starts on an earlier page.
+        while page > 0 {
+            let (Some(g), Some(prev)) = (
+                layout.pages.get(page).map(|p| p.geometry.clone()),
+                layout.pages.get(page - 1).map(|p| p.geometry.clone()),
+            ) else {
+                break;
+            };
+            if f.rect.y >= g.area_top() - 0.01 || prev.content_height() <= 0.0 {
+                break;
+            }
+            let dy = prev.area_top() + prev.content_height() - g.area_top();
+            f.translate(0.0, dy);
+            page -= 1;
+        }
         let mut rest = vec![f];
         let mut index = page;
         // A guard against content that never fits (a box that keeps growing).
@@ -537,6 +876,7 @@ impl Engine<'_> {
             let page_bottom = bottom;
             let bottom = forced.unwrap_or(bottom);
             let splitter = Splitter {
+                lanes: false,
                 tree: self.tree,
                 page: g.content_height(),
                 full: g.content_height(),
@@ -664,17 +1004,47 @@ impl Engine<'_> {
         }
     }
 
-    /// Whether fixed positioned box `id` has a containing block other than the page:
-    /// an ancestor with a transform or containment.
-    fn fixed_in_box(&self, id: BoxId) -> bool {
-        let mut cur = self.tree.get(id).parent;
+    /// The nearest box that clips positioned box `id` in the block direction (its
+    /// containing block or an ancestor of it), up to (not including) its multi-column
+    /// container.
+    fn block_clipper(&self, id: BoxId) -> Option<BoxId> {
+        let mut cur = self.containing_box(id);
         while let Some(a) = cur {
-            if self.tree.get(a).style.contains_fixed() {
-                return true;
+            let s = &self.tree.get(a).style;
+            if s.column_count.is_some() || s.column_width.is_some() {
+                return None;
+            }
+            if s.overflow_y.clips() {
+                return Some(a);
             }
             cur = self.tree.get(a).parent;
         }
-        false
+        None
+    }
+
+    /// Whether fixed positioned box `id` has a containing block other than the page:
+    /// an ancestor with a transform or containment.
+    fn fixed_in_box(&self, id: BoxId) -> bool {
+        self.ancestors(id)
+            .into_iter()
+            .any(|a| self.tree.get(a).style.contains_fixed())
+    }
+
+    /// The ancestors of a box, nearest first, with the inline boxes that blocks among
+    /// them were split out of (each before the block's parent).
+    fn ancestors(&self, id: BoxId) -> Vec<BoxId> {
+        let mut out = Vec::new();
+        let mut cur = id;
+        loop {
+            out.extend(self.tree.inline_wrappers(cur).iter().copied());
+            match self.tree.get(cur).parent {
+                Some(p) => {
+                    out.push(p);
+                    cur = p;
+                }
+                None => return out,
+            }
+        }
     }
 
     /// The containing block box of absolutely positioned box `id`: its nearest
@@ -713,13 +1083,20 @@ impl Engine<'_> {
     /// nearest positioned ancestor that has a fragment (from its first fragment, as tall
     /// as all of them), or the page area of the first page.
     fn containing_block(&self, layout: &PagedLayout, id: BoxId) -> (usize, Rect) {
-        let mut cur = self.tree.get(id).parent;
         let mut positioned = false;
-        while let Some(a) = cur {
+        for a in self.ancestors(id) {
             let b = self.tree.get(a);
             positioned |= self.makes_containing_block(id, &b.style);
-            // An inline ancestor has no fragment of its own: the block around it
-            // stands in for it.
+            // An inline ancestor: from its fragments on the lines.
+            if positioned
+                && b.kind == BoxKind::Inline
+                && let Some(cb) = inline_containing_block(layout, self.tree, a, &|p, k| {
+                    self.inline_offset(p, k, 0.0, 0.0)
+                })
+            {
+                return cb;
+            }
+            // (Without them, the block around it stands in for it.)
             if positioned
                 && b.kind != BoxKind::Inline
                 && let Some((page, r)) = find_fragment(layout, a)
@@ -741,7 +1118,6 @@ impl Engine<'_> {
                     },
                 );
             }
-            cur = b.parent;
         }
         let g = layout
             .pages
@@ -841,12 +1217,98 @@ impl Engine<'_> {
             fragment.rect.height = (cb.height - t - bm - margin_top - margin_bottom).max(0.0);
         }
         let height = fragment.rect.height;
+        let (x, static_y) = match self.flex_static.get(&id) {
+            Some(&area) => {
+                // A container that is the containing block is as tall as its fragments
+                // together: space consumed by breaks counts.
+                let mut area = area;
+                if let Some(parent) = self.tree.get(id).parent
+                    && self.tree.get(parent).style.position != Position::Static
+                {
+                    let ps = &self.tree.get(parent).style;
+                    let p = paddings(ps, cb_w);
+                    area.1 = area.1.max(cb.height - p.top - p.bottom);
+                }
+                let (dx, dy) = self.flex_static_offset(
+                    id,
+                    area,
+                    (
+                        border_box + margin_left + margin_right,
+                        height + margin_top + margin_bottom,
+                    ),
+                );
+                (
+                    if left.is_none() && right.is_none() {
+                        x + dx
+                    } else {
+                        x
+                    },
+                    static_pos.1 + dy,
+                )
+            }
+            None => (x, static_pos.1),
+        };
         let y = match (top, bottom) {
             (Some(t), _) => cb.y + t + margin_top,
             (None, Some(bm)) => cb.y + cb.height - bm - margin_bottom - height,
-            (None, None) => static_pos.1 + margin_top,
+            (None, None) => static_y + margin_top,
         };
         fragment.translate(x - fragment.rect.x, y - fragment.rect.y);
         fragment
+    }
+
+    /// The offset of the static position of an absolutely positioned child of a flex
+    /// container whose content box is `area`, for its margin box `outer`: aligned as
+    /// if it were the sole flex item (CSS Flexbox 1, section 4.1).
+    fn flex_static_offset(&self, id: BoxId, area: (f32, f32), outer: (f32, f32)) -> (f32, f32) {
+        let Some(parent) = self.tree.get(id).parent else {
+            return (0.0, 0.0);
+        };
+        let ps = &self.tree.get(parent).style;
+        let s = &self.tree.get(id).style;
+        let column = matches!(
+            ps.flex_direction,
+            FlexDirection::Column | FlexDirection::ColumnReverse
+        );
+        let reverse = matches!(
+            ps.flex_direction,
+            FlexDirection::RowReverse | FlexDirection::ColumnReverse
+        );
+        let (main_area, cross_area, main_outer, cross_outer) = if column {
+            (area.1, area.0, outer.1, outer.0)
+        } else {
+            (area.0, area.1, outer.0, outer.1)
+        };
+        let main_free = main_area - main_outer;
+        let main = match ps.justify_content {
+            ContentAlign::End => {
+                if reverse {
+                    0.0
+                } else {
+                    main_free
+                }
+            }
+            ContentAlign::Center | ContentAlign::SpaceAround | ContentAlign::SpaceEvenly => {
+                main_free / 2.0
+            }
+            _ => {
+                if reverse {
+                    main_free
+                } else {
+                    0.0
+                }
+            }
+        };
+        let align = match s.align_self {
+            ItemAlign::Normal => ps.align_items,
+            a => a,
+        };
+        let cross_free = cross_area - cross_outer;
+        let cross = match align {
+            ItemAlign::End => cross_free,
+            ItemAlign::Center => cross_free / 2.0,
+            _ => 0.0,
+        };
+        if column { (cross, main) } else { (main, cross) }
     }
 }
