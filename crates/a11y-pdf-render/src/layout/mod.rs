@@ -1052,6 +1052,8 @@ impl Flow<'_> {
         }
         self.release_fitting();
         // Floats split at the break continue at the top of the new fragmentainer.
+        // (Those placed here: the depth of their container, their sides and bottom.)
+        let mut placed_rests: Vec<(usize, f32, f32, f32)> = Vec::new();
         for mut rest in std::mem::take(&mut self.float_rests) {
             let Some(mut part) = rest.parts.pop_front() else {
                 continue;
@@ -1099,6 +1101,9 @@ impl Flow<'_> {
             }
             let bottom = pieces::bottom_of(&part).max(top);
             if rest.exclusion {
+                placed_rests.push((rest.depth, rest.x0, rest.x1, bottom));
+            }
+            if rest.exclusion {
                 self.floats.push(PlacedFloat {
                     left: rest.left,
                     x0: rest.x0,
@@ -1120,6 +1125,40 @@ impl Flow<'_> {
             if !rest.parts.is_empty() {
                 rest.pushed = false;
                 self.float_rests.push(rest);
+            }
+        }
+        // A block formatting context root that continues here does not overlap the
+        // floats of the context it is in: it goes on below them (and past this
+        // fragmentainer when they fill it).
+        if !placed_rests.is_empty()
+            && let Some(tree) = self.tree
+        {
+            let below = self.stack.iter().enumerate().find_map(|(j, open)| {
+                open.start?;
+                if !is_bfc_root(tree.get(open.id)) {
+                    return None;
+                }
+                placed_rests
+                    .iter()
+                    .filter(|&&(depth, x0, x1, _)| {
+                        j >= depth && x0 < open.x + open.width - 0.01 && x1 > open.x + 0.01
+                    })
+                    .map(|r| r.3)
+                    .reduce(f32::max)
+                    .map(|b| (j, b))
+            });
+            if let Some((j, bottom)) = below
+                && bottom > self.y
+            {
+                self.y = bottom;
+                for open in &mut self.stack[j..] {
+                    if open.start.is_some() {
+                        open.start = Some(bottom);
+                    }
+                }
+                if self.fragmentable && self.y >= self.limit - 0.01 {
+                    self.page_break(page_rules);
+                }
             }
         }
     }
