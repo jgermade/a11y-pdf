@@ -534,6 +534,10 @@ struct Flow<'t> {
     placed: bool,
     /// A forced break waiting for the next content.
     pending_break: Option<BreakBetween>,
+    /// In an unfragmented trial of a box laid out in one piece across fragmentainers:
+    /// where the first fragmentainer ends, the height of the next ones, and whether
+    /// they are columns. Forced breaks move the content to the next of them.
+    trial_breaks: Option<(f32, f32, bool)>,
     /// Floats on the current page.
     floats: Vec<PlacedFloat>,
     /// The parts of floats that continue on the next page (or column).
@@ -638,6 +642,7 @@ impl Flow<'_> {
             roots: Vec::new(),
             placed: false,
             pending_break: None,
+            trial_breaks: None,
             floats: Vec::new(),
             float_rests: Vec::new(),
             bfc: 0,
@@ -907,7 +912,10 @@ impl Flow<'_> {
         if self.fragmentable
             && let Some(open) = self.stack.last_mut()
             && let Some(start) = open.start
-            && open.children.is_empty()
+            && open
+                .children
+                .iter()
+                .all(|c| c.rect.height <= 0.01 && c.children.is_empty())
             && !open.continues_before
             && open.clone.is_none()
             && start > area_top + 0.01
@@ -1231,7 +1239,9 @@ impl Flow<'_> {
             | BreakBetween::Right
             | BreakBetween::Recto
             | BreakBetween::Verso => true,
-            BreakBetween::Column => self.columns.is_some(),
+            BreakBetween::Column => {
+                self.columns.is_some() || self.trial_breaks.is_some_and(|(_, _, c)| c)
+            }
             _ => false,
         }
     }
@@ -1242,6 +1252,17 @@ impl Flow<'_> {
             return;
         };
         if !self.fragmentable {
+            if let Some((first, page, _)) = self.trial_breaks
+                && self.placed
+                && page > 0.0
+            {
+                let mut boundary = first;
+                while boundary < self.y - 0.01 {
+                    boundary += page;
+                }
+                self.margin = Margin::default();
+                self.y = boundary;
+            }
             return;
         }
         if self.placed {
@@ -2251,14 +2272,39 @@ impl Engine<'_> {
         bfc_root: bool,
         cap: f32,
         h: &Horizontal,
+        next: Option<BoxId>,
     ) -> bool {
         let edges = h.border.top + h.padding.top + h.border.bottom + h.padding.bottom;
         let top = flow.y + flow.margin.collapsed();
         // (Lines break with `orphans` and `widows` in the flow.)
-        if top + cap + edges > flow.limit + 0.01 || self.has_inline_content(id) {
+        if self.has_inline_content(id) {
+            return false;
+        }
+        let page = flow.next_page_height(self.page_rules);
+        // The fragmentainer the box ends in, and its end's offset in it.
+        let end_in = |end: f32| {
+            let (mut index, mut from) = (0, top);
+            let mut boundary = flow.limit;
+            while end > boundary + 0.01 && page > 0.0 && index < MAX_FRAGMENTAINERS {
+                index += 1;
+                from = boundary;
+                boundary += page;
+            }
+            (index, end - from)
+        };
+        let (last, offset) = end_in(top + cap + edges);
+        // (A box that ends past this fragmentainer only takes this way for the content
+        // after it, which runs in parallel with its overflow.)
+        if last > 0 && next.is_none() {
             return false;
         }
         let mut trial = Flow::unfragmented();
+        if self.forced_break_inside(flow, id) {
+            let s = &self.tree.get(id).style;
+            let margin = lpa(&s.margin_top, cb_width).unwrap_or(0.0);
+            let page = flow.next_page_height(self.page_rules);
+            trial.trial_breaks = Some((margin + flow.limit - top, page, flow.columns.is_some()));
+        }
         self.layout_block(&mut trial, id, 0.0, cb_width, bfc_root, None);
         let Some(mut fragment) = trial
             .finish()
@@ -2269,15 +2315,26 @@ impl Engine<'_> {
             return false;
         };
         let reach = pieces::extent(&fragment) - fragment.rect.y;
-        if (fragment.rect.height - cap - edges).abs() > 0.01 || top + reach <= flow.limit + 0.01 {
+        if (fragment.rect.height - cap - edges).abs() > 0.01 || end_in(top + reach).0 <= last {
             return false;
         }
         flow.resolve_margin();
         let top = flow.y;
         fragment.translate(x - fragment.rect.x, top - fragment.rect.y);
         self.push_overflowing(flow, vec![fragment], x);
-        flow.y = top + cap + edges;
         flow.placed = true;
+        if last == 0 {
+            flow.y = top + cap + edges;
+        } else {
+            // (The parts of the box in the fragmentainers up to the one it ends in are
+            // placed with the page breaks.)
+            for _ in 0..last {
+                flow.page_break(self.page_rules);
+            }
+            flow.resolve_margin();
+            flow.y += offset;
+            flow.placed = true;
+        }
         let s = self.tree.get(id).style.clone();
         flow.margin
             .add(lpa(&s.margin_bottom, cb_width).unwrap_or(0.0));
@@ -2664,7 +2721,7 @@ impl Engine<'_> {
             && first
             && slice.is_none()
             && flow.limit.is_finite()
-            && self.overflows_past_break(flow, id, x, cb_width, bfc_root, cap, &h)
+            && self.overflows_past_break(flow, id, x, cb_width, bfc_root, cap, &h, next)
         {
             return;
         }
@@ -3071,6 +3128,24 @@ impl Engine<'_> {
             };
         }
         None
+    }
+
+    /// Whether a forced break separates in-flow block-level descendants of `id`.
+    fn forced_break_inside(&self, flow: &Flow, id: BoxId) -> bool {
+        let mut stack = vec![id];
+        while let Some(i) = stack.pop() {
+            for &c in &self.tree.get(i).children {
+                let k = self.tree.get(c);
+                if k.is_out_of_flow() || k.is_inline_level() {
+                    continue;
+                }
+                if flow.forces(k.style.break_before) || flow.forces(k.style.break_after) {
+                    return true;
+                }
+                stack.push(c);
+            }
+        }
+        false
     }
 
     fn after_break(&self, flow: &mut Flow, s: &ComputedStyle) {
