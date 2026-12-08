@@ -3201,18 +3201,19 @@ impl Engine<'_> {
     /// Lays out the inline content of a block container as line boxes.
     fn layout_lines(&mut self, flow: &mut Flow, id: BoxId, x: f32, width: f32) {
         flow.apply_pending_break(self.page_rules);
-        // Floats among the inline content are placed before the lines (at the top of
-        // the paragraph rather than of the line they occur in).
+        // Floats among the inline content are placed with the lines: at the top of the
+        // line they start, or below the line they occur in (`float_slot`).
         let out_of_flow = self.inline_out_of_flow(id);
         // (Except one that ends the content right after a forced line break: it goes
         // below that line, after the lines.)
         let mut late = Vec::new();
+        let mut inline_floats = Vec::new();
         for &c in &out_of_flow {
             if !matches!(self.tree.get(c).style.float, Float::None | Float::Footnote) {
                 if self.ends_after_line_break(id, c) {
                     late.push(c);
                 } else {
-                    self.layout_float(flow, c, x, width);
+                    inline_floats.push(c);
                 }
             }
         }
@@ -3228,6 +3229,7 @@ impl Engine<'_> {
             let bands = &mut bands;
             let mut space = |top: f32, height: f32| {
                 // No room at all: go below the floats, band after band.
+                let asked = top;
                 let mut top = top;
                 let band = loop {
                     let (left, right, next) = flow_ref.band(origin + top, height, x, x + width);
@@ -3242,7 +3244,7 @@ impl Engine<'_> {
                         _ => break band,
                     }
                 };
-                bands.push((top, band));
+                bands.push((asked, band));
                 band
             };
             let floats = flow.floats_below(origin);
@@ -3269,6 +3271,19 @@ impl Engine<'_> {
             .filter(|&(_, c)| self.tree.get(c).style.float == Float::None)
             .collect();
         anchors.reverse();
+
+        // (With their outer widths.)
+        let mut floats_at: Vec<(usize, BoxId, f32)> = paragraph
+            .out_of_flow
+            .iter()
+            .copied()
+            .filter(|(_, c)| inline_floats.contains(c))
+            .map(|(at, c)| (at, c, self.layout_atomic(c, width).0.width))
+            .collect();
+        // (Lines are laid out again from the line before which floats are placed, and
+        // on each fragmentainer the paragraph's floats reach.)
+        let mut with_floats = flow.floats_below(origin) || !floats_at.is_empty();
+        let mut prev_bottom = 0.0;
 
         let mut lines = paragraph.lines;
         // Lines with nothing on them but collapsible white space and inline boxes
@@ -3367,30 +3382,73 @@ impl Engine<'_> {
             if !flow.fragmentable {
                 flow.resolve_margin();
             }
-            // On a page of another width, the lines still to place are laid out again at
-            // its width.
+            // Floats placed before this line.
+            let mut relayout = false;
+            if !floats_at.is_empty() {
+                let due: Vec<BoxId> = floats_at
+                    .iter()
+                    .filter(|&&(at, _, w)| {
+                        float_slot(at, w, lines.clone(), &paragraph.text, &bands, current.1) == 0
+                    })
+                    .map(|&(_, c, _)| c)
+                    .collect();
+                if !due.is_empty() {
+                    // (They are content of the box: it starts here, with them.)
+                    flow.resolve_margin();
+                    floats_at.retain(|(_, c, _)| !due.contains(c));
+                    for c in due {
+                        self.layout_float(flow, c, x + current.0, current.1);
+                    }
+                    relayout = true;
+                }
+            }
+            // On a new fragmentainer, the lines still to place are laid out again beside
+            // its floats, and at its width when it is a page of another width.
+            let mut new_band = None;
             if fresh {
                 self.refresh_widths(flow);
-                let band = flow
+                new_band = flow
                     .stack
                     .last()
                     .filter(|o| o.id == id)
                     .and_then(|o| o.resize)
-                    .map(|r| (r.content_x - x, r.content_width));
-                if let Some(band) = band
-                    && band != current
-                    && let Some(next) = lines.peek()
-                {
-                    let from = next.top;
-                    let start = next.text_range.start;
+                    .map(|r| (r.content_x - x, r.content_width))
+                    .filter(|&band| band != current);
+                relayout |= with_floats || flow.floats_below(flow.y);
+            }
+            let mut relaid = false;
+            if (relayout || new_band.is_some())
+                && let Some(next) = lines.peek()
+            {
+                with_floats = true;
+                let from = prev_bottom;
+                let start = next.text_range.start;
+                if let Some(band) = new_band {
                     segments.push((from, band.0, band.1));
-                    let again = self.paragraph_in_segments(id, width, &sizes, &bands, &segments);
+                }
+                let pos = flow.y + flow.margin.collapsed();
+                bands.retain(|&(asked, _)| asked < from - 0.01);
+                let again = self.paragraph_again(
+                    flow,
+                    id,
+                    x,
+                    width,
+                    &sizes,
+                    &mut bands,
+                    &segments,
+                    from,
+                    pos - from,
+                );
+                {
                     if again
                         .lines
                         .get(i)
                         .is_some_and(|l| l.text_range.start == start)
                     {
-                        current = band;
+                        relaid = true;
+                        if let Some(band) = new_band {
+                            current = band;
+                        }
                         let mut all = again.lines;
                         gaps = gaps_of(&all);
                         let rest = all.split_off(i);
@@ -3408,15 +3466,25 @@ impl Engine<'_> {
                         note_heights = heights_of(&line_notes);
                         lines = rest.into_iter().peekable();
                         paragraph.text = again.text;
-                    } else {
+                    } else if new_band.is_some() {
                         segments.pop();
                     }
                 }
             }
+            // (A line laid out again on a new fragmentainer keeps the gap above it: it is
+            // the room taken by the floats there.)
+            let fresh_gap = fresh && !relaid;
             let heights: Vec<f32> = lines
                 .clone()
                 .enumerate()
-                .map(|(k, l)| l.height + if k == 0 && fresh { 0.0 } else { gaps[i + k] })
+                .map(|(k, l)| {
+                    l.height
+                        + if k == 0 && fresh_gap {
+                            0.0
+                        } else {
+                            gaps[i + k]
+                        }
+                })
                 .collect();
             let mut count = n - i;
             if flow.fragmentable {
@@ -3501,6 +3569,20 @@ impl Engine<'_> {
                     count = take;
                 }
             }
+            // The lines up to floats placed below one of them go first.
+            let mut float_stop = false;
+            if let Some(slot) = floats_at
+                .iter()
+                .map(|&(at, _, w)| {
+                    float_slot(at, w, lines.clone(), &paragraph.text, &bands, current.1)
+                })
+                .min()
+                && slot > 0
+                && slot <= count
+            {
+                count = slot;
+                float_stop = true;
+            }
             if count == 0 {
                 flow.page_break(self.page_rules);
                 fresh = true;
@@ -3509,7 +3591,7 @@ impl Engine<'_> {
             flow.resolve_margin();
             for k in 0..count {
                 let Some(mut line) = lines.next() else { break };
-                if !(k == 0 && fresh) {
+                if !(k == 0 && fresh_gap) {
                     flow.y += gaps[i + k];
                 }
                 for (_, (fragments, h)) in std::mem::take(&mut line_notes[i + k]) {
@@ -3517,6 +3599,7 @@ impl Engine<'_> {
                 }
                 let y = flow.y;
                 let dy = line.top;
+                prev_bottom = dy + line.height;
                 line.top = 0.0;
                 line.baseline -= dy;
                 for b in &mut line.inline_boxes {
@@ -3596,7 +3679,7 @@ impl Engine<'_> {
             }
             i += count;
             fresh = false;
-            if i < n && std::mem::take(&mut sliced) {
+            if i < n && (std::mem::take(&mut sliced) || float_stop) {
                 continue;
             }
             if i < n {
@@ -3610,6 +3693,9 @@ impl Engine<'_> {
         }
         for c in in_place {
             self.layout_out_of_flow(flow, c, x, width);
+        }
+        for (_, c, _) in floats_at {
+            self.layout_float(flow, c, x + current.0, current.1);
         }
         for c in late {
             self.layout_float(flow, c, x, width);
@@ -3627,38 +3713,60 @@ impl Engine<'_> {
         }
     }
 
-    /// The inline content of `id` laid out again with lines in `segments`: from each
-    /// segment's top (in paragraph coordinates), lines get its left edge and width.
-    /// Above the first segment, lines get the `bands` of the first layout (beside
-    /// floats), or the full `width`, so they break as before.
-    fn paragraph_in_segments(
+    /// The inline content of `id` laid out again from `from` (in paragraph
+    /// coordinates, `delta` above the flow's): above it, lines get the `bands` of the
+    /// earlier layouts (or the full `width`), so they break as before; from it, the band
+    /// beside the flow's floats, within the last of `segments` (top, left edge, width)
+    /// that starts above the line (on pages of another width), or the full width.
+    #[allow(clippy::too_many_arguments)]
+    fn paragraph_again(
         &mut self,
+        flow: &Flow,
         id: BoxId,
+        x: f32,
         width: f32,
         sizes: &HashMap<BoxId, AtomicSize>,
-        bands: &[(f32, LineBand)],
+        bands: &mut Vec<(f32, LineBand)>,
         segments: &[(f32, f32, f32)],
+        from: f32,
+        delta: f32,
     ) -> crate::text::Paragraph {
         let widest = segments.iter().map(|s| s.2).fold(width, f32::max);
-        let mut space = |top: f32, _height: f32| {
-            if let Some(&(_, x, w)) = segments.iter().rev().find(|s| top >= s.0 - 0.01) {
+        let mut space = |asked: f32, height: f32| {
+            let segment = segments
+                .iter()
+                .rev()
+                .find(|s| asked >= s.0 - 0.01)
+                .map(|&(_, sx, w)| (sx, w));
+            if asked < from - 0.01 {
+                if let Some(&(_, band)) = bands.iter().find(|(a, _)| (a - asked).abs() < 0.01) {
+                    return band;
+                }
+                let (sx, w) = segment.unwrap_or((0.0, width));
                 return LineBand {
-                    x,
+                    x: sx,
                     width: w,
-                    top,
+                    top: asked,
                     next: None,
                 };
             }
-            bands
-                .iter()
-                .find(|(asked, _)| (asked - top).abs() < 0.01)
-                .map(|&(_, band)| band)
-                .unwrap_or(LineBand {
-                    x: 0.0,
-                    width,
+            let (sx, w) = segment.unwrap_or((0.0, width));
+            let mut top = asked;
+            let band = loop {
+                let (left, right, next) = flow.band(delta + top, height, x + sx, x + sx + w);
+                let band = LineBand {
+                    x: left - x,
+                    width: right - left,
                     top,
-                    next: None,
-                })
+                    next: next.map(|n| n - delta),
+                };
+                match band.next {
+                    Some(next) if band.width < 1.0 && next > top => top = next,
+                    _ => break band,
+                }
+            };
+            bands.push((asked, band));
+            band
         };
         layout_paragraph_in(
             self.text,
@@ -3814,4 +3922,58 @@ fn dump_fragment(
     for c in &f.children {
         dump_fragment(doc, tree, c, depth + 1, out);
     }
+}
+
+/// Where a float at text offset `at` of a paragraph, `w` wide, goes among the `lines`
+/// still to place: before the line it occurs in when it starts the line or fits beside
+/// its content (in the band the line was given, in `bands`, or `width`), else after
+/// that line; after them all when it is past their end.
+fn float_slot(
+    at: usize,
+    w: f32,
+    lines: impl Iterator<Item = Line>,
+    text: &str,
+    bands: &[(f32, LineBand)],
+    width: f32,
+) -> usize {
+    let lines: Vec<Line> = lines.collect();
+    let count = lines.len();
+    for (k, l) in lines.iter().enumerate() {
+        // (A float at the end of the last line occurs in it.)
+        if at < l.text_range.end || k + 1 == count && at <= l.text_range.end {
+            let before = text.get(l.text_range.start.min(at)..at).unwrap_or_default();
+            let start = before.chars().all(|c| c.is_whitespace() || c == '\u{2060}');
+            let room = bands
+                .iter()
+                .rev()
+                .find(|(_, b)| (b.top - l.top).abs() < 0.01)
+                .map_or(width, |(_, b)| b.width);
+            return if start || width_before(l, at) + w <= room + 0.01 {
+                k
+            } else {
+                k + 1
+            };
+        }
+    }
+    count
+}
+
+/// The advance of the content of line `l` before text offset `at` of its paragraph (in
+/// visual order: atomic inlines before the first glyph at `at` count).
+fn width_before(l: &Line, at: usize) -> f32 {
+    let mut width = 0.0;
+    for item in &l.items {
+        match item {
+            LineItem::Glyphs(run) => {
+                for g in &run.glyphs {
+                    if run.text_range.start + g.cluster.start >= at {
+                        return width;
+                    }
+                    width += g.advance;
+                }
+            }
+            LineItem::Atomic { width: w, .. } => width += w,
+        }
+    }
+    width
 }

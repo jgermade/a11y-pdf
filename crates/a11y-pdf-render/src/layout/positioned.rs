@@ -21,7 +21,9 @@ use super::{
     paddings,
 };
 use crate::boxes::{BoxId, BoxKind};
-use crate::style::properties::{BreakBetween, ContentAlign, FlexDirection, ItemAlign, Position};
+use crate::style::properties::{
+    BreakBetween, ContentAlign, FlexDirection, Float, ItemAlign, Position,
+};
 use crate::style::values::LengthPercentageAuto;
 use crate::text::LineItem;
 
@@ -470,6 +472,23 @@ impl Engine<'_> {
                         .or_else(|| lpa(&s.bottom, cb_height).map(|b| -b))
                         .unwrap_or(0.0);
                 }
+            }
+            // So does a float among the inline content of relatively positioned inline
+            // boxes.
+            let b = self.tree.get(f.id);
+            if b.style.float != Float::None
+                && let Some(p) = b.parent
+                && self.tree.get(p).kind == BoxKind::Inline
+            {
+                let mut block = p;
+                while self.tree.get(block).kind == BoxKind::Inline
+                    && let Some(a) = self.tree.get(block).parent
+                {
+                    block = a;
+                }
+                let (ix, iy) = self.inline_offset(p, block, cb_width, cb_height);
+                dx += ix;
+                dy += iy;
             }
             if dx != 0.0 || dy != 0.0 {
                 f.translate(dx, dy);
