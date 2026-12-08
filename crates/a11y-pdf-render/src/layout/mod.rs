@@ -1070,7 +1070,10 @@ impl Flow<'_> {
             };
             // A part that does not fit breaks: its rest goes on in the next one.
             let room = self.limit - top;
-            if rest.split
+            // (One that avoids breaks inside breaks all the same when it is taller than
+            // a whole fragmentainer.)
+            let too_tall = pieces::bottom_of(&part) > self.geometry.content_height() + 0.01;
+            if (rest.split || too_tall)
                 && let Some(tree) = self.tree
                 && self.fragmentable
                 && room > 0.0
