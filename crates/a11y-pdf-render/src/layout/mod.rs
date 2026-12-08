@@ -1426,6 +1426,34 @@ impl Engine<'_> {
         }
     }
 
+    /// Whether block `id` passes an avoided break after it on to its last child, with
+    /// a break between siblings somewhere in the chain of last children.
+    fn break_inside_before_end(&self, id: BoxId, cb_width: f32) -> bool {
+        let b = self.tree.get(id);
+        let s = &b.style;
+        if b.kind != BoxKind::Block
+            || s.monolithic()
+            || !matches!(s.break_inside, BreakInside::Auto)
+            || is_bfc_root(b)
+            || !matches!(s.height, LengthPercentageAuto::Auto)
+            || border_widths(s).bottom + s.padding_bottom.resolve(cb_width) > 0.0
+            || self.has_inline_content(id)
+        {
+            return false;
+        }
+        let children: Vec<BoxId> = b
+            .children
+            .iter()
+            .copied()
+            .filter(|&c| !self.tree.get(c).is_out_of_flow())
+            .collect();
+        match children.as_slice() {
+            [] => false,
+            [only] => self.break_inside_before_end(*only, cb_width),
+            _ => true,
+        }
+    }
+
     fn avoids_break_between(&self, before: BoxId, after: BoxId) -> bool {
         let avoid = |v: BreakBetween| matches!(v, BreakBetween::Avoid | BreakBetween::AvoidPage);
         // A forced break on either side wins.
@@ -2439,7 +2467,11 @@ impl Engine<'_> {
         let short_column = |flow: &Flow| flow.taller_row().is_some();
         if flow.fragmentable && (flow.placed || short_column(flow)) && slice.is_none() {
             let avoid_inside = !matches!(s.break_inside, BreakInside::Auto);
-            let avoid_after = next.is_some_and(|n| self.avoids_break_between(id, n));
+            // (A block that passes the avoided break on to its last child leaves the
+            // choice of a break to its children: the last break before it, the deepest
+            // one, is better than one before the whole block.)
+            let passed_on = !avoid_inside && self.break_inside_before_end(id, cb_width);
+            let avoid_after = !passed_on && next.is_some_and(|n| self.avoids_break_between(id, n));
             if avoid_inside || avoid_after {
                 let mut needed = self.measure_height(id, cb_width);
                 if avoid_after && let Some(n) = next {
