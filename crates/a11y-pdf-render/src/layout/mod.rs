@@ -3285,6 +3285,30 @@ impl Engine<'_> {
                     used += h;
                     fit += 1;
                 }
+                // The end edges of the box (and of the ancestors it ends) follow its last
+                // line with no break between: when they do not fit after it, the last
+                // line moves on with them.
+                if fit == n - i && fit > 0 {
+                    // (A multi-column container's edges are outside its columns.)
+                    let own = if matches!(s.height, LengthPercentageAuto::Auto)
+                        && !multicol::is_multicol(&s)
+                    {
+                        border_widths(&s).bottom + s.padding_bottom.resolve(width)
+                    } else {
+                        0.0
+                    };
+                    let trailing = if own > 0.0 {
+                        own + self.trailing_edges(id, width)
+                    } else {
+                        0.0
+                    };
+                    if trailing > 0.0
+                        && used + trailing > available + 0.01
+                        && heights[fit - 1] + trailing <= flow.geometry.content_height() + 0.01
+                    {
+                        fit -= 1;
+                    }
+                }
                 if fit < n - i {
                     let mut take = fit;
                     if n - i - take < widows {
