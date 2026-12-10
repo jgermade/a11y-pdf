@@ -510,7 +510,7 @@ impl Engine<'_> {
                 let k = self.tree.get(c);
                 !k.is_out_of_flow() && !k.is_inline_level()
             });
-            if last { c.last() } else { c.next() }
+            if last { c.next_back() } else { c.next() }
         };
         let mut out = vec![row];
         for &cell in &self.tree.get(row).children {
@@ -1092,10 +1092,7 @@ impl Engine<'_> {
                     .and_then(|f| self.tree.get(f.id).parent)
                     .filter(|&g| self.tree.get(g).kind == BoxKind::TableRowGroup)
             };
-            let group = body
-                .first()
-                .filter(|p| group_avoids(p))
-                .and_then(|p| group_of(p));
+            let group = body.first().filter(|p| group_avoids(p)).and_then(group_of);
             let group_run: f32 = body
                 .iter()
                 .enumerate()
