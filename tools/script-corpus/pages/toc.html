@@ -1,0 +1,31 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Generated table of contents</title>
+</head>
+<body>
+<h1>Report</h1>
+<nav id="toc" aria-label="Contents"></nav>
+<h2>Introduction</h2>
+<p>Text.</p>
+<h2>Results</h2>
+<p>Text.</p>
+<h2>Conclusions</h2>
+<p>Text.</p>
+<script>
+  const list = document.createElement("ol");
+  document.querySelectorAll("h2").forEach((h, i) => {
+    h.id ||= "section-" + (i + 1);
+    const item = document.createElement("li");
+    const link = document.createElement("a");
+    link.href = "#" + h.id;
+    link.textContent = h.textContent;
+    item.append(link);
+    list.append(item);
+  });
+  document.getElementById("toc").append(list);
+  if (document.querySelectorAll("#toc a").length !== 3) console.error("the table of contents is incomplete");
+</script>
+</body>
+</html>

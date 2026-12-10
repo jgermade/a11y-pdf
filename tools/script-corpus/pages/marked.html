@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Markdown with marked</title>
+<script src="marked.umd.js"></script>
+</head>
+<body>
+<h1>Markdown with marked</h1>
+<div id="content"></div>
+<script type="text/markdown" id="source">
+## Section
+
+Some *emphasis*, some **strong** text and a [link](https://example.com).
+
+| Item | Price |
+| ---- | ----: |
+| Tea  | 2.50  |
+| Cake | 4.00  |
+</script>
+<script>
+  const md = document.getElementById("source").textContent;
+  document.getElementById("content").innerHTML = marked.parse(md);
+  if (!document.querySelector("#content table")) console.error("marked did not render the table");
+</script>
+</body>
+</html>

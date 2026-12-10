@@ -1,6 +1,8 @@
 [workspace]
 resolver = "3"
 members = ["crates/*", "tools/*"]
+# Scripts and pages, not a crate.
+exclude = ["tools/script-corpus"]
 
 [workspace.package]
 version = "0.2.1"

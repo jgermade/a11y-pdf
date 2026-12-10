@@ -97,3 +97,53 @@ gantt
 - **Accessibility**: scripts can produce inaccessible content (images without
   alternative text, empty headings). The checks run on the DOM after the scripts, so
   they are reported as for static documents.
+
+## Revision after S2 (same day)
+
+S2 is done ([RECORD s2](../../RECORD/2026-12-10.js-scripting.WIP.md)). Two of its
+items turned out to be phases of their own and move out of it:
+
+- **Shadow DOM (S6)** is a renderer feature, not a DOM one. Boxes, tagging and the
+  cascade must walk the flat tree (the host's shadow root, slots filled with the
+  host's children), and selectors must be scoped (`:host`, `::slotted()`, sheets of a
+  shadow root apply only inside it). Done well, it also gives declarative shadow DOM
+  (`<template shadowrootmode>`) without scripts. `attachShadow` still throws.
+- **Intl (S7)**: QuickJS has no `Intl`, and `toLocaleDateString('es-ES')` formats as
+  en-US (01/05/2026, which Spain reads as 1 May). For now, asking for another locale
+  is reported as a script error. A real `Intl` (ICU4X compiled data for the needed
+  locales, or a small CLDR subset) is a decision of its own: size against need.
+
+| Phase | State |
+| --- | --- |
+| S1 prototype | done |
+| S2 DOM coverage: namespaces, CSSOM, templates, events, traversal, ranges, parsers, observers, corpus of libraries | done |
+| S3 hardening: fuzzing, limits review, security notes in the docs | next |
+| S4 WASM build with scripts | planned |
+| S5 layout-dependent reads (two passes) | to decide |
+| S6 shadow DOM (flat tree, scoped styles, declarative shadow roots) | planned |
+| S7 Intl (number and date formatting by locale) | to decide |
+
+WPT with scripts: 1627 / 1987 (css-page 191, css-multicol 361). The corpus of real
+libraries (`tools/script-corpus`: KaTeX, highlight.js, marked, d3, a generated table
+of contents) runs without script errors.
+
+Layout issues found by the corpus, for the renderer track: KaTeX's vertical lists
+(`display: inline-table` with relative offsets) place exponents and fractions wrong,
+and its visually hidden MathML still needs glyphs; the `align` attribute of table
+cells (marked's aligned columns) is ignored.
+
+```mermaid
+gantt
+    title Scripting track (revised)
+    dateFormat YYYY-MM-DD
+    section Done
+    S1 rquickjs prototype, CLI, WPT      :done, s1, 2026-12-10, 1d
+    S2 DOM coverage                      :done, s2, 2026-12-10, 1d
+    section Next
+    S3 fuzzing, limits, docs             :s3, after s2, 3d
+    S6 shadow DOM                        :s6, after s3, 5d
+    S4 WASM build with scripts           :s4, after s6, 3d
+    section Decisions
+    S5 layout-dependent reads            :s5, after s4, 5d
+    S7 Intl                              :s7, after s4, 3d
+```

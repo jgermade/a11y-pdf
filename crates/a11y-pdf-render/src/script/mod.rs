@@ -12,12 +12,15 @@
 //! that run away.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use rquickjs::context::EvalOptions;
 use rquickjs::function::Func;
 use rquickjs::{CatchResultExt, Context, Ctx, Function, Object, Runtime, Value};
+
+use html5ever::Namespace;
 
 use crate::dom::{Document, NodeData, NodeId};
 
@@ -51,13 +54,17 @@ pub struct ScriptReport {
     pub errors: Vec<String>,
 }
 
-/// Loads the source of an external script by URL.
+/// Loads the source of an external script or style sheet by URL.
 pub type ScriptLoadFn<'a> = dyn Fn(&str) -> Option<String> + 'a;
 
 /// The source of each script of the document to run, in document order: classic
 /// scripts (a JavaScript type or none), inline or loaded with `load`. Scripts that
 /// cannot be loaded are reported.
-fn scripts(doc: &Document, load: Option<&ScriptLoadFn>, errors: &mut Vec<String>) -> Vec<String> {
+fn scripts(
+    doc: &Document,
+    load: Option<&ScriptLoadFn>,
+    errors: &mut Vec<String>,
+) -> Vec<(NodeId, String)> {
     let mut out = Vec::new();
     for id in doc.descendants(Document::ROOT) {
         let Some(e) = doc.element(id).filter(|e| e.is_html("script")) else {
@@ -74,12 +81,37 @@ fn scripts(doc: &Document, load: Option<&ScriptLoadFn>, errors: &mut Vec<String>
         }
         if let Some(src) = e.attr("src") {
             match load.and_then(|f| f(src.trim())) {
-                Some(source) => out.push(source),
+                Some(source) => out.push((id, source)),
                 None => errors.push(format!("external script not loaded: {src}")),
             }
             continue;
         }
-        out.push(doc.text_content(id));
+        out.push((id, doc.text_content(id)));
+    }
+    out
+}
+
+/// The text of the style sheets linked from the document (`<link rel=stylesheet>`),
+/// by `href`, for the CSSOM: host functions cannot call the loader.
+fn linked_sheets(doc: &Document, load: Option<&ScriptLoadFn>) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    let Some(load) = load else {
+        return out;
+    };
+    for id in doc.descendants(Document::ROOT) {
+        let Some(e) = doc.element(id).filter(|e| e.is_html("link")) else {
+            continue;
+        };
+        let stylesheet = e.attr("rel").is_some_and(|r| {
+            r.split_ascii_whitespace()
+                .any(|t| t.eq_ignore_ascii_case("stylesheet"))
+        });
+        if let (true, Some(href)) = (stylesheet, e.attr("href"))
+            && !out.contains_key(href)
+            && let Some(text) = load(href.trim())
+        {
+            out.insert(href.to_owned(), text);
+        }
     }
     out
 }
@@ -96,9 +128,10 @@ pub fn run_scripts(
     if sources.is_empty() {
         return (doc, report);
     }
+    let sheets = linked_sheets(&doc, load);
     let doc = Rc::new(RefCell::new(doc));
     let errors = Rc::new(RefCell::new(Vec::new()));
-    match run(&doc, &errors, &sources, options) {
+    match run(&doc, &errors, sheets, &sources, options) {
         Ok(n) => report.scripts = n,
         Err(e) => report.errors.push(format!("script engine: {e}")),
     }
@@ -113,7 +146,8 @@ pub fn run_scripts(
 fn run(
     doc: &Rc<RefCell<Document>>,
     errors: &Rc<RefCell<Vec<String>>>,
-    sources: &[String],
+    sheets: HashMap<String, String>,
+    sources: &[(NodeId, String)],
     options: &ScriptOptions,
 ) -> rquickjs::Result<usize> {
     let rt = Runtime::new()?;
@@ -124,7 +158,7 @@ fn run(
     let ctx = Context::full(&rt)?;
     let mut ran = 0;
     ctx.with(|ctx| -> rquickjs::Result<()> {
-        let host = host(&ctx, doc, errors)?;
+        let host = host(&ctx, doc, errors, sheets)?;
         ctx.globals().set("__host", host)?;
         let mut prelude = EvalOptions::default();
         prelude.strict = true;
@@ -138,10 +172,12 @@ fn run(
         ctx.globals().remove("__host")?;
         let report = |e: String| errors.borrow_mut().push(e);
         let named: Function = ctx.globals().get("__defineNamed")?;
-        for source in sources {
+        let current: Function = ctx.globals().get("__currentScript")?;
+        for (script, source) in sources {
             if let Err(e) = named.call::<_, ()>(()).catch(&ctx) {
                 report(format!("named properties: {e}"));
             }
+            let _ = current.call::<_, ()>((script.0 as i32,));
             let mut opts = EvalOptions::default();
             opts.strict = false;
             if let Err(e) = ctx
@@ -151,6 +187,7 @@ fn run(
                 report(format!("uncaught exception: {e}"));
             }
             ran += 1;
+            let _ = current.call::<_, ()>((-1,));
             drain(&ctx, &report);
             if Instant::now() > deadline {
                 report("scripts stopped: time limit".into());
@@ -198,6 +235,7 @@ fn host<'js>(
     ctx: &Ctx<'js>,
     doc: &Rc<RefCell<Document>>,
     errors: &Rc<RefCell<Vec<String>>>,
+    sheets: HashMap<String, String>,
 ) -> rquickjs::Result<Object<'js>> {
     let h = Object::new(ctx.clone())?;
     let id = |n: i32| NodeId(n.max(0) as usize);
@@ -220,7 +258,7 @@ fn host<'js>(
         match &d.node(id(n)).data {
             NodeData::Element(_) => 1,
             NodeData::Text(_) => 3,
-            NodeData::Comment | NodeData::ProcessingInstruction => 8,
+            NodeData::Comment(_) | NodeData::ProcessingInstruction => 8,
             NodeData::Document => 9,
             NodeData::Doctype => 10,
         }
@@ -254,12 +292,32 @@ fn host<'js>(
             .unwrap_or_default()
     });
     let d = doc.clone();
+    def!("ns", move |n: i32| -> String {
+        let d = d.borrow();
+        if !valid(&d, n) {
+            return String::new();
+        }
+        d.element(id(n))
+            .map(|e| e.name.ns.to_string())
+            .unwrap_or_default()
+    });
+    let d = doc.clone();
+    def!("qname", move |n: i32| -> String {
+        let d = d.borrow();
+        if !valid(&d, n) {
+            return String::new();
+        }
+        d.element(id(n))
+            .map(|e| crate::dom::qualified(&e.name).into_owned())
+            .unwrap_or_default()
+    });
+    let d = doc.clone();
     def!("attr", move |n: i32, name: String| -> Option<String> {
         let d = d.borrow();
         if !valid(&d, n) {
             return None;
         }
-        d.element(id(n))?.attr(&name).map(str::to_owned)
+        d.attr_qualified(id(n), &name).map(str::to_owned)
     });
     let d = doc.clone();
     def!("attrNames", move |n: i32| -> Vec<String> {
@@ -268,21 +326,82 @@ fn host<'js>(
             return Vec::new();
         }
         d.element(id(n))
-            .map(|e| e.attrs.iter().map(|a| a.name.local.to_string()).collect())
+            .map(|e| {
+                e.attrs
+                    .iter()
+                    .map(|a| crate::dom::qualified(&a.name).into_owned())
+                    .collect()
+            })
+            .unwrap_or_default()
+    });
+    // Every attribute as [namespace, prefix, local name, value].
+    let d = doc.clone();
+    def!("attrList", move |n: i32| -> Vec<Vec<String>> {
+        let d = d.borrow();
+        if !valid(&d, n) {
+            return Vec::new();
+        }
+        d.element(id(n))
+            .map(|e| {
+                e.attrs
+                    .iter()
+                    .map(|a| {
+                        vec![
+                            a.name.ns.to_string(),
+                            a.name
+                                .prefix
+                                .as_ref()
+                                .map(|p| p.to_string())
+                                .unwrap_or_default(),
+                            a.name.local.to_string(),
+                            a.value.to_string(),
+                        ]
+                    })
+                    .collect()
+            })
             .unwrap_or_default()
     });
     let d = doc.clone();
     def!("setAttr", move |n: i32, name: String, value: String| {
         let mut d = d.borrow_mut();
         if valid(&d, n) && is_name(&name) {
-            d.set_attr(id(n), &name, &value);
+            d.set_attr_qualified(id(n), &name, &value);
         }
     });
     let d = doc.clone();
     def!("removeAttr", move |n: i32, name: String| {
         let mut d = d.borrow_mut();
         if valid(&d, n) {
-            d.remove_attr(id(n), &name);
+            d.remove_attr_qualified(id(n), &name);
+        }
+    });
+    let d = doc.clone();
+    def!("attrNS", move |n: i32,
+                         ns: String,
+                         local: String|
+          -> Option<String> {
+        let d = d.borrow();
+        if !valid(&d, n) {
+            return None;
+        }
+        d.attr_ns(id(n), &Namespace::from(ns), &local)
+            .map(str::to_owned)
+    });
+    let d = doc.clone();
+    def!("setAttrNS", move |n: i32,
+                            ns: String,
+                            name: String,
+                            value: String| {
+        let mut d = d.borrow_mut();
+        if valid(&d, n) && is_name(&name) {
+            d.set_attr_ns(id(n), &Namespace::from(ns), &name, &value);
+        }
+    });
+    let d = doc.clone();
+    def!("removeAttrNS", move |n: i32, ns: String, local: String| {
+        let mut d = d.borrow_mut();
+        if valid(&d, n) {
+            d.remove_attr_ns(id(n), &Namespace::from(ns), &local);
         }
     });
     let d = doc.clone();
@@ -292,7 +411,7 @@ fn host<'js>(
             return String::new();
         }
         match &d.node(id(n)).data {
-            NodeData::Text(t) => t.clone(),
+            NodeData::Text(t) | NodeData::Comment(t) => t.clone(),
             _ => String::new(),
         }
     });
@@ -319,17 +438,35 @@ fn host<'js>(
         }
     });
     let d = doc.clone();
-    def!("create", move |name: String| -> i32 {
+    def!("create", move |name: String, ns: String| -> i32 {
         let name = if is_name(&name) { name } else { "div".into() };
-        d.borrow_mut().create_element(&name).0 as i32
+        d.borrow_mut()
+            .create_element_ns(&Namespace::from(ns), &name)
+            .0 as i32
     });
     let d = doc.clone();
     def!("createText", move |text: String| -> i32 {
         d.borrow_mut().create_text(&text).0 as i32
     });
     let d = doc.clone();
-    def!("createComment", move || -> i32 {
-        d.borrow_mut().create_comment().0 as i32
+    def!("createComment", move |text: String| -> i32 {
+        d.borrow_mut().create_comment(&text).0 as i32
+    });
+    let d = doc.clone();
+    def!("createFragment", move || -> i32 {
+        d.borrow_mut().create_fragment().0 as i32
+    });
+    let d = doc.clone();
+    def!("content", move |n: i32| -> i32 {
+        let mut d = d.borrow_mut();
+        if !valid(&d, n) {
+            return -1;
+        }
+        num(d.template_contents(id(n)))
+    });
+    let d = doc.clone();
+    def!("parseDocument", move |html: String| -> i32 {
+        d.borrow_mut().parse_into(&html).0 as i32
     });
     let d = doc.clone();
     def!("append", move |parent: i32, child: i32| -> bool {
@@ -369,15 +506,17 @@ fn host<'js>(
         if !valid(&d, n) {
             return;
         }
-        let Some(context) = d.element(id(n)).map(|e| e.name.local.to_string()) else {
+        let Some(context) = d.element(id(n)).map(|e| e.name.clone()) else {
             return;
         };
-        let children: Vec<NodeId> = d.children(id(n)).collect();
+        // A template's markup goes into its contents.
+        let target = d.template_contents(id(n)).unwrap_or(id(n));
+        let children: Vec<NodeId> = d.children(target).collect();
         for c in children {
             d.remove(c);
         }
         for c in d.parse_fragment(&context, &html) {
-            d.append_child(id(n), c);
+            d.append_child(target, c);
         }
     });
     let d = doc.clone();
@@ -412,6 +551,9 @@ fn host<'js>(
             .collect();
         out.dedup();
         out
+    });
+    def!("load", move |href: String| -> Option<String> {
+        sheets.get(&href).cloned()
     });
     let e = errors.clone();
     def!("error", move |message: String| {

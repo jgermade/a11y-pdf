@@ -10,7 +10,7 @@ use std::cell::{Ref, RefCell};
 
 use html5ever::interface::{ElementFlags, NodeOrText, QuirksMode, TreeSink};
 use html5ever::tendril::{StrTendril, TendrilSink};
-use html5ever::{Attribute, LocalName, ParseOpts, QualName, ns};
+use html5ever::{Attribute, LocalName, Namespace, ParseOpts, Prefix, QualName, ns};
 
 /// Index of a node in a [`Document`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -27,8 +27,8 @@ pub enum NodeData {
     Element(Element),
     /// Character data.
     Text(String),
-    /// A comment.
-    Comment,
+    /// A comment, with its text.
+    Comment(String),
     /// A processing instruction.
     ProcessingInstruction,
 }
@@ -102,14 +102,14 @@ impl Document {
         html5ever::parse_document(Sink::default(), opts).one(html)
     }
 
-    /// Parses `html` as the content of an HTML element named `context` (as
-    /// `innerHTML` does) into new nodes of this document, detached; returns them.
-    pub fn parse_fragment(&mut self, context: &str, html: &str) -> Vec<NodeId> {
+    /// Parses `html` as the content of an element named `context` (as `innerHTML`
+    /// does) into new nodes of this document, detached; returns them.
+    pub fn parse_fragment(&mut self, context: &QualName, html: &str) -> Vec<NodeId> {
         let mut opts = ParseOpts::default();
         opts.tree_builder.scripting_enabled = true;
-        let name = QualName::new(None, ns!(html), LocalName::from(context));
         let fragment: Document =
-            html5ever::parse_fragment(Sink::default(), opts, name, Vec::new(), false).one(html);
+            html5ever::parse_fragment(Sink::default(), opts, context.clone(), Vec::new(), false)
+                .one(html);
         // The parser puts the content in an `<html>` element under the root.
         let Some(html) = fragment.document_element() else {
             return Vec::new();
@@ -123,15 +123,12 @@ impl Document {
 
     /// A copy of node `id` of `other` and its descendants in this document, detached.
     pub fn import(&mut self, other: &Document, id: NodeId) -> NodeId {
-        let data = match &other.nodes[id.0].data {
-            NodeData::Element(e) => NodeData::Element(Element {
-                name: e.name.clone(),
-                attrs: e.attrs.clone(),
-                template_contents: None,
-            }),
-            d => d.clone(),
-        };
+        let (data, contents) = shallow_copy(&other.nodes[id.0].data);
         let copy = self.push(data);
+        if let Some(c) = contents {
+            let c = self.import(other, c);
+            self.set_template_contents(copy, c);
+        }
         let children: Vec<NodeId> = other.children(id).collect();
         for c in children {
             let c = self.import(other, c);
@@ -142,16 +139,13 @@ impl Document {
 
     /// A copy of node `id` (with its descendants when `deep`), detached.
     pub fn clone_node(&mut self, id: NodeId, deep: bool) -> NodeId {
-        let data = match &self.nodes[id.0].data {
-            NodeData::Element(e) => NodeData::Element(Element {
-                name: e.name.clone(),
-                attrs: e.attrs.clone(),
-                template_contents: None,
-            }),
-            d => d.clone(),
-        };
+        let (data, contents) = shallow_copy(&self.nodes[id.0].data);
         let copy = self.push(data);
         if deep {
+            if let Some(c) = contents {
+                let c = self.clone_node(c, true);
+                self.set_template_contents(copy, c);
+            }
             let children: Vec<NodeId> = self.children(id).collect();
             for c in children {
                 let c = self.clone_node(c, true);
@@ -168,7 +162,23 @@ impl Document {
 
     /// A new HTML element, detached.
     pub fn create_element(&mut self, local: &str) -> NodeId {
-        let name = QualName::new(None, ns!(html), LocalName::from(local.to_ascii_lowercase()));
+        self.create_element_ns(&ns!(html), local)
+    }
+
+    /// A new element in namespace `ns` (empty for none), detached. `name` may have a
+    /// prefix (`svg:rect`); HTML names are lowercased.
+    pub fn create_element_ns(&mut self, ns: &Namespace, name: &str) -> NodeId {
+        let (prefix, local) = split_qualified(name);
+        let local = if *ns == ns!(html) {
+            Cow::Owned(local.to_ascii_lowercase())
+        } else {
+            Cow::Borrowed(local)
+        };
+        let name = QualName::new(
+            prefix.map(Prefix::from),
+            ns.clone(),
+            LocalName::from(&*local),
+        );
         self.push(NodeData::Element(Element {
             name,
             attrs: Vec::new(),
@@ -176,14 +186,53 @@ impl Document {
         }))
     }
 
+    /// The contents of a `<template>` element (made on first use for one created by
+    /// a script); `None` for other nodes.
+    pub fn template_contents(&mut self, id: NodeId) -> Option<NodeId> {
+        let e = self.element(id)?;
+        if let Some(c) = e.template_contents {
+            return Some(c);
+        }
+        if !e.is_html("template") {
+            return None;
+        }
+        let c = self.push(NodeData::Document);
+        self.set_template_contents(id, c);
+        Some(c)
+    }
+
+    fn set_template_contents(&mut self, id: NodeId, contents: NodeId) {
+        if let NodeData::Element(e) = &mut self.nodes[id.0].data {
+            e.template_contents = Some(contents);
+        }
+    }
+
+    /// Parses a whole HTML document into a new document node of this document
+    /// (detached, holding the parsed doctype and root element); returns it.
+    pub fn parse_into(&mut self, html: &str) -> NodeId {
+        let other = Document::parse_with_scripting(html, true);
+        let root = self.push(NodeData::Document);
+        let children: Vec<NodeId> = other.children(Document::ROOT).collect();
+        for c in children {
+            let c = self.import(&other, c);
+            self.append_child(root, c);
+        }
+        root
+    }
+
     /// A new text node, detached.
     pub fn create_text(&mut self, text: &str) -> NodeId {
         self.push(NodeData::Text(text.to_owned()))
     }
 
+    /// A new document fragment (a node like the document node), detached.
+    pub fn create_fragment(&mut self) -> NodeId {
+        self.push(NodeData::Document)
+    }
+
     /// A new comment node, detached.
-    pub fn create_comment(&mut self) -> NodeId {
-        self.push(NodeData::Comment)
+    pub fn create_comment(&mut self, text: &str) -> NodeId {
+        self.push(NodeData::Comment(text.to_owned()))
     }
 
     /// Whether `ancestor` is `id` or one of its ancestors.
@@ -236,14 +285,28 @@ impl Document {
         detach(&mut self.nodes, id);
     }
 
-    /// Sets an attribute without namespace.
-    pub fn set_attr(&mut self, id: NodeId, name: &str, value: &str) {
+    /// Sets the data of a text or comment node.
+    pub fn set_text(&mut self, id: NodeId, text: &str) {
+        if let NodeData::Text(t) | NodeData::Comment(t) = &mut self.nodes[id.0].data {
+            *t = text.to_owned();
+        }
+    }
+
+    /// The value of the first attribute with the qualified name `name`
+    /// (`prefix:local`, or `local` without prefix).
+    pub fn attr_qualified(&self, id: NodeId, name: &str) -> Option<&str> {
+        let e = self.element(id)?;
+        e.attrs
+            .iter()
+            .find(|a| qualified(&a.name) == name)
+            .map(|a| &*a.value)
+    }
+
+    /// Sets the first attribute with the qualified name `name`, or adds one without
+    /// namespace (as `setAttribute` does).
+    pub fn set_attr_qualified(&mut self, id: NodeId, name: &str, value: &str) {
         if let NodeData::Element(e) = &mut self.nodes[id.0].data {
-            match e
-                .attrs
-                .iter_mut()
-                .find(|a| a.name.ns == ns!() && &*a.name.local == name)
-            {
+            match e.attrs.iter_mut().find(|a| qualified(&a.name) == name) {
                 Some(a) => a.value = value.into(),
                 None => e.attrs.push(Attribute {
                     name: QualName::new(None, ns!(), LocalName::from(name)),
@@ -253,18 +316,51 @@ impl Document {
         }
     }
 
-    /// Removes an attribute without namespace.
-    pub fn remove_attr(&mut self, id: NodeId, name: &str) {
-        if let NodeData::Element(e) = &mut self.nodes[id.0].data {
-            e.attrs
-                .retain(|a| !(a.name.ns == ns!() && &*a.name.local == name));
+    /// Removes the first attribute with the qualified name `name`.
+    pub fn remove_attr_qualified(&mut self, id: NodeId, name: &str) {
+        if let NodeData::Element(e) = &mut self.nodes[id.0].data
+            && let Some(i) = e.attrs.iter().position(|a| qualified(&a.name) == name)
+        {
+            e.attrs.remove(i);
         }
     }
 
-    /// Sets the data of a text node.
-    pub fn set_text(&mut self, id: NodeId, text: &str) {
-        if let NodeData::Text(t) = &mut self.nodes[id.0].data {
-            *t = text.to_owned();
+    /// The value of the attribute `local` in namespace `ns` (empty for none).
+    pub fn attr_ns(&self, id: NodeId, ns: &Namespace, local: &str) -> Option<&str> {
+        let e = self.element(id)?;
+        e.attrs
+            .iter()
+            .find(|a| a.name.ns == *ns && &*a.name.local == local)
+            .map(|a| &*a.value)
+    }
+
+    /// Sets the attribute named `name` (`prefix:local` or `local`) in namespace `ns`.
+    pub fn set_attr_ns(&mut self, id: NodeId, ns: &Namespace, name: &str, value: &str) {
+        let (prefix, local) = split_qualified(name);
+        if let NodeData::Element(e) = &mut self.nodes[id.0].data {
+            match e
+                .attrs
+                .iter_mut()
+                .find(|a| a.name.ns == *ns && &*a.name.local == local)
+            {
+                Some(a) => a.value = value.into(),
+                None => e.attrs.push(Attribute {
+                    name: QualName::new(
+                        prefix.map(Prefix::from),
+                        ns.clone(),
+                        LocalName::from(local),
+                    ),
+                    value: value.into(),
+                }),
+            }
+        }
+    }
+
+    /// Removes the attribute `local` in namespace `ns`.
+    pub fn remove_attr_ns(&mut self, id: NodeId, ns: &Namespace, local: &str) {
+        if let NodeData::Element(e) = &mut self.nodes[id.0].data {
+            e.attrs
+                .retain(|a| !(a.name.ns == *ns && &*a.name.local == local));
         }
     }
 
@@ -497,6 +593,38 @@ impl Default for Sink {
     }
 }
 
+/// The qualified name of an attribute or element: `prefix:local`, or `local`.
+pub fn qualified(name: &QualName) -> Cow<'_, str> {
+    match &name.prefix {
+        Some(p) => Cow::Owned(format!("{p}:{}", name.local)),
+        None => Cow::Borrowed(&name.local),
+    }
+}
+
+/// Splits `prefix:local`; a name without a colon has no prefix.
+fn split_qualified(name: &str) -> (Option<&str>, &str) {
+    match name.split_once(':') {
+        Some((p, l)) if !p.is_empty() && !l.is_empty() => (Some(p), l),
+        _ => (None, name),
+    }
+}
+
+/// A copy of a node's data, without links or template contents; the template
+/// contents of the original, if any.
+fn shallow_copy(data: &NodeData) -> (NodeData, Option<NodeId>) {
+    match data {
+        NodeData::Element(e) => (
+            NodeData::Element(Element {
+                name: e.name.clone(),
+                attrs: e.attrs.clone(),
+                template_contents: None,
+            }),
+            e.template_contents,
+        ),
+        d => (d.clone(), None),
+    }
+}
+
 fn new_node(data: NodeData) -> Node {
     Node {
         parent: None,
@@ -639,8 +767,8 @@ impl TreeSink for Sink {
         }))
     }
 
-    fn create_comment(&self, _text: StrTendril) -> NodeId {
-        self.push(NodeData::Comment)
+    fn create_comment(&self, text: StrTendril) -> NodeId {
+        self.push(NodeData::Comment(text.to_string()))
     }
 
     fn create_pi(&self, _target: StrTendril, _data: StrTendril) -> NodeId {

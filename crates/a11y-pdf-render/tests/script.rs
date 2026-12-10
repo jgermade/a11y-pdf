@@ -101,3 +101,153 @@ fn external_scripts_come_from_the_loader() {
     assert_eq!(attr(&doc, "a", "title").as_deref(), Some("loaded"));
     assert_eq!(report.errors, ["external script not loaded: missing.js"]);
 }
+
+/// Runs `script` (which leaves its findings in `out`) after `body`; returns them.
+fn out(body: &str, script: &str) -> String {
+    let (doc, errors) = run(&format!(
+        "<!DOCTYPE html><body>{body}<p id=log></p><script>let out = [];\n{script}\n\
+         document.getElementById('log').setAttribute('data-out', out.join(' '));</script>"
+    ));
+    assert!(errors.is_empty(), "{errors:?}");
+    attr(&doc, "log", "data-out").unwrap_or_default()
+}
+
+#[test]
+fn elements_keep_their_namespace_and_attribute_case() {
+    let (doc, errors) = run("<div id=c></div><script>\
+           const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');\
+           svg.setAttribute('viewBox', '0 0 10 10');\
+           svg.setAttributeNS('http://www.w3.org/1999/xlink', 'xlink:href', '#a');\
+           c.appendChild(svg);\
+           c.setAttribute('DATA-X', '1');\
+           c.innerHTML += '<svg><linearGradient id=g /></svg>';\
+         </script>");
+    assert!(errors.is_empty(), "{errors:?}");
+    let svgs: Vec<_> = doc
+        .descendants(Document::ROOT)
+        .filter_map(|n| doc.element(n))
+        .filter(|e| &*e.name.local == "svg")
+        .collect();
+    assert_eq!(svgs.len(), 2);
+    for svg in &svgs {
+        assert_eq!(&*svg.name.ns, "http://www.w3.org/2000/svg");
+    }
+    assert_eq!(svgs[0].attr("viewBox"), Some("0 0 10 10"));
+    let xlink = svgs[0]
+        .attrs
+        .iter()
+        .find(|a| &*a.name.local == "href")
+        .unwrap();
+    assert_eq!(&*xlink.name.ns, "http://www.w3.org/1999/xlink");
+    // HTML attribute names are lowercased; SVG element names keep their case.
+    assert_eq!(attr(&doc, "c", "data-x").as_deref(), Some("1"));
+    assert!(
+        doc.descendants(Document::ROOT)
+            .filter_map(|n| doc.element(n))
+            .any(|e| &*e.name.local == "linearGradient")
+    );
+}
+
+#[test]
+fn style_sheet_changes_are_written_back() {
+    let (doc, errors) = run(
+        "<style id=s>@page { } h1 { color: red } @media print { p { color: blue } }</style>\
+         <script>\
+           const sheet = document.getElementById('s').sheet;\
+           sheet.cssRules[1].style.color = 'green';\
+           sheet.cssRules[0].insertRule('@top-center { content: \"T\" }');\
+           sheet.cssRules[0].style.setProperty('margin', '1cm');\
+           sheet.cssRules[2].insertRule('a { color: navy }', 1);\
+           sheet.deleteRule(sheet.insertRule('b { x: y }', 3));\
+           document.title = [document.styleSheets.length, sheet.cssRules.length,\
+             sheet.cssRules[2].media.mediaText, sheet.cssRules[2].cssRules.length].join();\
+         </script>",
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+    let style = doc
+        .descendants(Document::ROOT)
+        .find(|&n| doc.element(n).is_some_and(|e| e.is_html("style")))
+        .unwrap();
+    assert_eq!(
+        doc.text_content(style),
+        "@page { margin: 1cm; @top-center { content: \"T\"; } }\n\
+         h1 { color: green; }\n\
+         @media print { p { color: blue; } a { color: navy; } }"
+    );
+    let title = doc
+        .descendants(Document::ROOT)
+        .find(|&n| doc.element(n).is_some_and(|e| e.is_html("title")))
+        .unwrap();
+    assert_eq!(doc.text_content(title), "1,3,print,2");
+}
+
+#[test]
+fn templates_fragments_and_parsers() {
+    let found = out(
+        "<template id=t><li>a</li><li>b</li></template><ul id=u></ul>",
+        "const t = document.getElementById('t');\
+         out.push(t.content.childNodes.length, t.innerHTML);\
+         document.getElementById('u').append(t.content.cloneNode(true));\
+         out.push(document.querySelectorAll('#u li').length);\
+         const f = document.createDocumentFragment(); f.append('x', document.createElement('i'));\
+         out.push(f.nodeType, f.childNodes.length);\
+         const d = new DOMParser().parseFromString('<title>T</title><p>p</p>', 'text/html');\
+         out.push(d.title, d.body.innerHTML);\
+         const s = new DOMParser().parseFromString('<svg><circle r=\"1\"/></svg>', 'image/svg+xml');\
+         out.push(s.documentElement.namespaceURI === 'http://www.w3.org/2000/svg');\
+         out.push(new XMLSerializer().serializeToString(s.documentElement));",
+    );
+    assert_eq!(
+        found,
+        "2 <li>a</li><li>b</li> 2 11 2 T <p>p</p> true \
+         <svg xmlns=\"http://www.w3.org/2000/svg\"><circle r=\"1\"></circle></svg>"
+    );
+}
+
+#[test]
+fn events_capture_and_bubble() {
+    let found = out(
+        "<div id=a><b id=b></b></div>",
+        "const log = (s) => () => out.push(s);\
+         a.addEventListener('x', log('capture'), true);\
+         a.addEventListener('x', log('bubble'));\
+         b.addEventListener('x', log('target'), { once: true });\
+         b.dispatchEvent(new Event('x', { bubbles: true }));\
+         b.dispatchEvent(new Event('x'));",
+    );
+    assert_eq!(found, "capture target bubble capture");
+}
+
+#[test]
+fn ranges_and_tree_walkers() {
+    let found = out(
+        "<p id=p>one <b>two</b> three</p>",
+        "const p = document.getElementById('p');\
+         const r = document.createRange();\
+         r.setStart(p.firstChild, 2); r.setEnd(p.lastChild, 3);\
+         out.push(JSON.stringify(r.toString()));\
+         const f = r.extractContents();\
+         out.push(f.childNodes.length, JSON.stringify(p.textContent));\
+         const w = document.createTreeWalker(document.body, NodeFilter.SHOW_ELEMENT);\
+         const names = []; while (w.nextNode()) names.push(w.currentNode.localName);\
+         out.push(names.join('/'));\
+         out.push(p.compareDocumentPosition(document.getElementById('log')));\
+         const sel = document.createElement('select'); sel.innerHTML = '<option>a<option value=v>b';\
+         sel.value = 'v'; out.push(sel.value, sel.selectedIndex);",
+    );
+    // The `<b>` went out with the extracted contents.
+    assert_eq!(found, "\"e two th\" 3 \"onree\" p/p/script 4 v 1");
+}
+
+#[test]
+fn locale_formatting_without_intl_is_reported() {
+    let (_, errors) = run("<script>\
+         const d = new Date(2026, 0, 5);\
+         d.toLocaleDateString(); d.toLocaleDateString('en-US');\
+         d.toLocaleDateString('es-ES'); d.toLocaleDateString('fr-FR');\
+         (1234.5).toLocaleString('de-DE');\
+       </script>");
+    assert_eq!(errors.len(), 2, "{errors:?}");
+    assert!(errors[0].starts_with("Date.toLocaleDateString(es-ES)"));
+    assert!(errors[1].starts_with("Number.toLocaleString(de-DE)"));
+}

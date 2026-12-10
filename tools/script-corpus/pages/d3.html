@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Chart with d3</title>
+<script src="d3.min.js"></script>
+</head>
+<body>
+<h1>Chart with d3</h1>
+<figure id="chart"><figcaption>Sales by quarter</figcaption></figure>
+<script>
+  const data = [3, 7, 4, 9];
+  const y = d3.scaleLinear().domain([0, 10]).range([100, 0]);
+  const svg = d3.select("#chart").insert("svg", "figcaption")
+    .attr("viewBox", "0 0 240 130").attr("width", 240).attr("height", 130)
+    .attr("role", "img").attr("aria-label", "Sales: Q1 3, Q2 7, Q3 4, Q4 9");
+  const plot = svg.append("g").attr("transform", "translate(30,10)");
+  plot.selectAll("rect").data(data).join("rect")
+    .attr("x", (d, i) => i * 50).attr("y", (d) => y(d))
+    .attr("width", 40).attr("height", (d) => 100 - y(d)).attr("fill", "steelblue");
+  plot.append("g").call(d3.axisLeft(y).ticks(5));
+  if (document.querySelectorAll("#chart rect").length !== 4) console.error("d3 did not draw the bars");
+</script>
+</body>
+</html>
