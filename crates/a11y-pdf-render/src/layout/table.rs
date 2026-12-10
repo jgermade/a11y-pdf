@@ -475,6 +475,54 @@ impl Engine<'_> {
         after || before
     }
 
+    /// A forced break between rows `a` and `b` (CSS Fragmentation 3, section 3.1): by
+    /// `break-after` on `a`, its row group when `a` ends it, a cell of `a` or the last
+    /// box in a cell, or `break-before` on `b`, its group when it starts it, a cell of
+    /// `b` or the first box in a cell.
+    fn rows_forced_break(&self, flow: &Flow, a: BoxId, b: BoxId) -> Option<BreakBetween> {
+        let tree = self.tree;
+        let (ga, gb) = (tree.get(a).parent, tree.get(b).parent);
+        let mut values = Vec::new();
+        for (row, after) in [(a, true), (b, false)] {
+            let group = tree.get(row).parent.filter(|&g| {
+                tree.get(g).kind == BoxKind::TableRowGroup && ga != gb && {
+                    let rows = &tree.get(g).children;
+                    if after {
+                        rows.last() == Some(&row)
+                    } else {
+                        rows.first() == Some(&row)
+                    }
+                }
+            });
+            for c in group.into_iter().chain(self.row_edge_chain(row, after)) {
+                let s = &tree.get(c).style;
+                values.push(if after { s.break_after } else { s.break_before });
+            }
+        }
+        values.into_iter().find(|&v| flow.forces(v))
+    }
+
+    /// Row `row`, its cells and, in each, the chain of its first (or `last`) in-flow
+    /// block-level boxes: the boxes whose breaks propagate to the row's edge.
+    fn row_edge_chain(&self, row: BoxId, last: bool) -> Vec<BoxId> {
+        let in_flow = |b: BoxId| -> Option<BoxId> {
+            let mut c = self.tree.get(b).children.iter().copied().filter(|&c| {
+                let k = self.tree.get(c);
+                !k.is_out_of_flow() && !k.is_inline_level()
+            });
+            if last { c.last() } else { c.next() }
+        };
+        let mut out = vec![row];
+        for &cell in &self.tree.get(row).children {
+            let mut b = Some(cell);
+            while let Some(c) = b {
+                out.push(c);
+                b = in_flow(c);
+            }
+        }
+        out
+    }
+
     /// The break before (or after) table `id`: its own, or a forced break of its first
     /// (last) row, of a cell of that row or of the first (last) box in a cell, which
     /// propagates to the table (CSS Fragmentation 3, section 3.1).
@@ -945,13 +993,19 @@ impl Engine<'_> {
             // A break avoided after the row before or before this one, by the rows or
             // their cells.
             let avoid_before = r > 0 && self.rows_avoid_break(grid.rows[r - 1], grid.rows[r]);
+            // A forced break between rows of the body.
+            let break_before = (r > 0
+                && grid.sections[r] == Section::Body
+                && grid.sections[r - 1] == Section::Body)
+                .then(|| self.rows_forced_break(flow, grid.rows[r - 1], grid.rows[r]))
+                .flatten();
             pieces.push((
                 grid.sections[r],
                 Piece {
                     gap_before: gap,
                     height: height.max(bottom_of(&fragments)),
                     fragments,
-                    break_before: None,
+                    break_before,
                     avoid_before,
                     keep_gap: false,
                     break_gap: None,
@@ -1029,7 +1083,37 @@ impl Engine<'_> {
                     head + header_h + body.iter().map(|p| p.height).sum::<f32>() + footer_h + tail;
             }
             let page = flow.geometry.content_height();
-            if needed + flow.margin.collapsed() > flow.remaining() && needed <= page {
+            // A first row group that avoids breaks inside and does not fit here moves on
+            // whole up to its first forced break, even if it does not fit in a page
+            // either: the break before the table is better than one inside it.
+            let group_of = |p: &Piece| {
+                p.fragments
+                    .first()
+                    .and_then(|f| self.tree.get(f.id).parent)
+                    .filter(|&g| self.tree.get(g).kind == BoxKind::TableRowGroup)
+            };
+            let group = body
+                .first()
+                .filter(|p| group_avoids(p))
+                .and_then(|p| group_of(p));
+            let group_run: f32 = body
+                .iter()
+                .enumerate()
+                .take_while(|(i, p)| {
+                    group.is_some() && group_of(p) == group && (*i == 0 || p.break_before.is_none())
+                })
+                .map(|(i, p)| {
+                    if i == 0 {
+                        p.height
+                    } else {
+                        p.gap_before + p.height
+                    }
+                })
+                .sum();
+            let group_needed = head + header_h + group_run + footer_h;
+            if needed + flow.margin.collapsed() > flow.remaining() && needed <= page
+                || group_needed + flow.margin.collapsed() > flow.remaining()
+            {
                 flow.page_break(self.page_rules);
             }
         }
