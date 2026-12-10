@@ -253,6 +253,9 @@ struct Anchor {
     cb: Rect,
     static_pos: (usize, f32, f32),
     clip: Option<(usize, Rect)>,
+    /// Where the containing box starts, to find its column: the top of `cb`, but for
+    /// a grid area, the top of the grid container's border box.
+    top: f32,
 }
 
 /// The last fragment of a box, with its page.
@@ -373,7 +376,8 @@ impl Engine<'_> {
                     })
                     .collect()
             } else {
-                let (page, cb) = self.containing_block(layout, p.id);
+                let (page, cb, top) =
+                    self.containing_block(layout, regions, p.id, (p.page, p.x, p.y));
                 let s = &self.tree.get(p.id).style;
                 let vertical_static = matches!(s.top, LengthPercentageAuto::Auto)
                     && matches!(s.bottom, LengthPercentageAuto::Auto);
@@ -388,6 +392,7 @@ impl Engine<'_> {
                     cb,
                     static_pos: (p.page, p.x, p.y),
                     clip,
+                    top,
                 };
                 self.through_columns(regions, p.id, at, f)
                     .into_iter()
@@ -611,6 +616,7 @@ impl Engine<'_> {
             cb,
             static_pos,
             clip,
+            top,
         } = at;
         // Relative offsets of the boxes around it moved its containing block and static
         // position, but not the columns: it flows through them unmoved, then moves.
@@ -660,6 +666,7 @@ impl Engine<'_> {
             cb,
             static_pos,
             clip,
+            top: top - dy,
         };
         let mut out = self.through_columns_at(regions, id, at, f);
         for (_, f) in &mut out {
@@ -681,6 +688,7 @@ impl Engine<'_> {
             cb,
             static_pos,
             clip,
+            top: cb_top,
         } = at;
         // The innermost multi-column container around the containing block (a box
         // whose containing block is the container itself is not in its columns).
@@ -776,12 +784,12 @@ impl Engine<'_> {
         // (the containing block may start above the columns, in a spanner).
         let Some(k) = columns
             .iter()
-            .position(|g| inside(g, cb.x, cb.y))
+            .position(|g| inside(g, cb.x, cb_top))
             .or_else(|| {
                 columns.iter().position(|g| {
                     g.page == page
                         && g.rect.height > 0.0
-                        && g.rect.y >= cb.y - 0.01
+                        && g.rect.y >= cb_top - 0.01
                         && g.rect.y < cb.y + cb.height
                 })
             })
@@ -1052,7 +1060,11 @@ impl Engine<'_> {
     }
 
     /// Whether a box with `style` is the containing block of positioned box `id`.
-    fn makes_containing_block(&self, id: BoxId, style: &crate::style::ComputedStyle) -> bool {
+    pub(super) fn makes_containing_block(
+        &self,
+        id: BoxId,
+        style: &crate::style::ComputedStyle,
+    ) -> bool {
         if self.tree.get(id).style.position == Position::Fixed {
             style.contains_fixed()
         } else {
@@ -1105,6 +1117,14 @@ impl Engine<'_> {
 
     /// The containing block box of absolutely positioned box `id`: its nearest
     /// positioned ancestor that is not inline.
+    /// The innermost multi-column container around box `id` (with columns in
+    /// `regions`).
+    fn multicol_of(&self, regions: &[Region], id: BoxId) -> Option<BoxId> {
+        self.ancestors(id)
+            .into_iter()
+            .find(|&a| regions.iter().any(|g| g.container == a))
+    }
+
     pub(super) fn containing_box(&self, id: BoxId) -> Option<BoxId> {
         let mut cur = self.tree.get(id).parent;
         let mut positioned = false;
@@ -1138,7 +1158,15 @@ impl Engine<'_> {
     /// The containing block of an absolutely positioned box: the padding box of its
     /// nearest positioned ancestor that has a fragment (from its first fragment, as tall
     /// as all of them), or the page area of the first page.
-    fn containing_block(&self, layout: &PagedLayout, id: BoxId) -> (usize, Rect) {
+    /// The containing block of absolutely positioned box `id` with its page, and where
+    /// its box starts (see [`Anchor::top`]). `placeholder` is where its placeholder is.
+    fn containing_block(
+        &self,
+        layout: &PagedLayout,
+        regions: &[Region],
+        id: BoxId,
+        placeholder: (usize, f32, f32),
+    ) -> (usize, Rect, f32) {
         let mut positioned = false;
         for a in self.ancestors(id) {
             let b = self.tree.get(a);
@@ -1150,7 +1178,7 @@ impl Engine<'_> {
                     self.inline_offset(p, k, 0.0, 0.0)
                 })
             {
-                return cb;
+                return (cb.0, cb.1, cb.1.y);
             }
             // (Without them, the block around it stands in for it.)
             if positioned
@@ -1164,15 +1192,48 @@ impl Engine<'_> {
                     ..r
                 };
                 let border = border_widths(&b.style);
-                return (
-                    page,
-                    Rect {
-                        x: r.x + border.left,
-                        y: r.y + border.top,
-                        width: (r.width - border.left - border.right).max(0.0),
-                        height: (r.height - border.top - border.bottom).max(0.0),
-                    },
-                );
+                let padding_box = Rect {
+                    x: r.x + border.left,
+                    y: r.y + border.top,
+                    width: (r.width - border.left - border.right).max(0.0),
+                    height: (r.height - border.top - border.bottom).max(0.0),
+                };
+                // A grid container's child that names grid lines: its grid area. An
+                // area that reaches the padding box's bottom follows the container's
+                // fragments down.
+                if self.tree.get(id).parent == Some(a)
+                    && let Some(area) = self.grid_areas.get(&id)
+                {
+                    let bottom = padding_box.y + padding_box.height;
+                    // It moves down with its rows, by the space the breaks above them
+                    // took (its placeholder is at its top).
+                    let multicol = self.multicol_of(regions, id);
+                    let (pp, px, py) = placeholder;
+                    let shift = match (
+                        flow_offset(layout, regions, multicol, pp, px, py),
+                        flow_offset(layout, regions, multicol, page, r.x, r.y),
+                    ) {
+                        (Some(placed), Some(start)) => (placed - start - area.y).max(0.0),
+                        _ => 0.0,
+                    };
+                    let y = r.y + area.y + shift;
+                    let height = if area.y + area.height >= r.height - border.bottom - 0.01 {
+                        bottom - y
+                    } else {
+                        area.height
+                    };
+                    return (
+                        page,
+                        Rect {
+                            x: r.x + area.x,
+                            y,
+                            width: area.width,
+                            height: height.max(0.0),
+                        },
+                        r.y,
+                    );
+                }
+                return (page, padding_box, padding_box.y);
             }
         }
         let g = layout
@@ -1188,6 +1249,7 @@ impl Engine<'_> {
                 width: g.content_width(),
                 height: g.content_height(),
             },
+            g.margin_top,
         )
     }
 
@@ -1308,8 +1370,9 @@ impl Engine<'_> {
             fragment.rect.height = (cb.height - t - bm - margin_top - margin_bottom).max(0.0);
         }
         let height = fragment.rect.height;
+        let grid_area = self.grid_area_static(id);
         let (x, static_y) = match self.flex_static.get(&id) {
-            Some(&area) => {
+            Some(&area) if grid_area.is_none() => {
                 // A container that is the containing block is as tall as its fragments
                 // together: space consumed by breaks counts.
                 let mut area = area;
@@ -1337,7 +1400,25 @@ impl Engine<'_> {
                     static_pos.1 + dy,
                 )
             }
-            None => (x, static_pos.1),
+            _ => match grid_area {
+                // In its grid area, aligned by `justify-self` and `align-self` (CSS
+                // Box Alignment 3, section 6.1).
+                Some((jx, ay)) => {
+                    let (fx, fy) = (
+                        cb.width - border_box - margin_left - margin_right,
+                        cb.height - height - margin_top - margin_bottom,
+                    );
+                    (
+                        if left.is_none() && right.is_none() {
+                            cb.x + margin_left + jx * fx
+                        } else {
+                            x
+                        },
+                        cb.y + ay * fy,
+                    )
+                }
+                None => (x, static_pos.1),
+            },
         };
         let y = match (top, bottom) {
             (Some(t), _) => cb.y + t + margin_top,
@@ -1346,6 +1427,18 @@ impl Engine<'_> {
         };
         fragment.translate(x - fragment.rect.x, y - fragment.rect.y);
         fragment
+    }
+
+    /// For an absolutely positioned child whose containing block is its grid area,
+    /// the fractions of the free space before it, inline and block, that its
+    /// self-alignment puts there (`normal` and `stretch` as `start`).
+    fn grid_area_static(&self, id: BoxId) -> Option<(f32, f32)> {
+        let parent = self.tree.get(id).parent?;
+        let ps = &self.tree.get(parent).style;
+        if ps.position == Position::Static || !self.grid_areas.contains_key(&id) {
+            return None;
+        }
+        Some(self_alignment(&self.tree.get(id).style, ps))
     }
 
     /// The offset of the static position of an absolutely positioned child of a flex
@@ -1357,6 +1450,12 @@ impl Engine<'_> {
         };
         let ps = &self.tree.get(parent).style;
         let s = &self.tree.get(id).style;
+        if matches!(self.tree.get(parent).kind, BoxKind::Grid) {
+            // As the sole grid item of an area that is the whole grid (CSS Grid
+            // Layout 1, section 9.2).
+            let (inline, block) = self_alignment(s, ps);
+            return (inline * (area.0 - outer.0), block * (area.1 - outer.1));
+        }
         let column = matches!(
             ps.flex_direction,
             FlexDirection::Column | FlexDirection::ColumnReverse
@@ -1402,4 +1501,56 @@ impl Engine<'_> {
         };
         if column { (cross, main) } else { (main, cross) }
     }
+}
+
+/// The fractions of the free space, inline and block, that the self-alignment of a
+/// grid container's absolutely positioned child (`s`, in a container `ps`) puts
+/// before it: `normal` and `stretch` as `start`.
+fn self_alignment(
+    s: &crate::style::properties::ComputedStyle,
+    ps: &crate::style::properties::ComputedStyle,
+) -> (f32, f32) {
+    let fraction = |own: ItemAlign, items: ItemAlign| match match own {
+        ItemAlign::Normal => items,
+        a => a,
+    } {
+        ItemAlign::End => 1.0,
+        ItemAlign::Center => 0.5,
+        _ => 0.0,
+    };
+    let mut inline = fraction(s.justify_self, ps.justify_items);
+    if ps.direction == crate::style::properties::Direction::Rtl {
+        inline = 1.0 - inline;
+    }
+    (inline, fraction(s.align_self, ps.align_items))
+}
+
+/// How far into the content of multi-column container `multicol` (or, without one,
+/// of the pages) the point (`x`, `y`) of `page` is.
+fn flow_offset(
+    layout: &PagedLayout,
+    regions: &[Region],
+    multicol: Option<BoxId>,
+    page: usize,
+    x: f32,
+    y: f32,
+) -> Option<f32> {
+    if let Some(m) = multicol {
+        let g = regions.iter().find(|g| {
+            g.container == m
+                && g.page == page
+                && x >= g.rect.x - 0.01
+                && x < g.rect.x + g.rect.width - 0.01
+                && y >= g.rect.y - 0.01
+                && y <= g.rect.y + g.rect.height + 0.01
+        })?;
+        return Some(g.start + y - g.rect.y);
+    }
+    let before: f32 = layout
+        .pages
+        .iter()
+        .take(page)
+        .map(|p| p.geometry.content_height())
+        .sum();
+    Some(before + y - layout.pages.get(page)?.geometry.area_top())
 }

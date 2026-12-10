@@ -187,6 +187,7 @@ pub fn layout_document(
         positioned_basis: HashMap::new(),
         stashed_regions: HashMap::new(),
         flex_static: HashMap::new(),
+        grid_areas: HashMap::new(),
         slices: HashMap::new(),
         pending_marker: None,
         slice_used: HashMap::new(),
@@ -1457,6 +1458,10 @@ struct Engine<'a> {
     /// to align its static position as if it were the sole flex item (CSS Flexbox 1,
     /// section 4.1).
     flex_static: HashMap<BoxId, (f32, f32)>,
+    /// The grid area of each absolutely positioned child of a grid container whose
+    /// grid lines are not all `auto`, from the container's border box (CSS Grid Layout
+    /// 1, section 9.1): its containing block when the container is.
+    grid_areas: HashMap<BoxId, Rect>,
     /// Boxes split around spanners, in the column set being laid out.
     slices: HashMap<BoxId, multicol::Slice>,
     /// An outside list marker with no line of its own (its list item starts with a

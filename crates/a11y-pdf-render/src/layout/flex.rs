@@ -60,6 +60,9 @@ struct Tree<'e, 'a> {
     /// The rows of the outermost container when it is a grid: start and end of each
     /// track, from its border box.
     grid_rows: Option<Vec<(f32, f32)>>,
+    /// The grid of the outermost container, to resolve the grid areas of its absolutely
+    /// positioned children.
+    grid_info: Option<taffy::DetailedGridInfo>,
     /// Whether the container is laid out to be fragmented.
     fragmenting: bool,
 }
@@ -118,6 +121,7 @@ impl<'e, 'a> Tree<'e, 'a> {
             calcs: Vec::new(),
             laid: HashMap::new(),
             grid_rows: None,
+            grid_info: None,
             fragmenting: false,
         }
     }
@@ -631,7 +635,7 @@ impl<'e, 'a> Tree<'e, 'a> {
             size.width - border.left - border.right - padding.left - padding.right,
             size.height - border.top - border.bottom - padding.top - padding.bottom,
         );
-        let flex = matches!(b.kind, BoxKind::Flex);
+        let flex = matches!(b.kind, BoxKind::Flex | BoxKind::Grid);
         let children = b.children.clone();
         for c in children {
             if self.engine.is_absolute(c) {
@@ -779,6 +783,7 @@ impl LayoutGridContainer for Tree<'_, '_> {
                     .map(|l| (l.start, l.end))
                     .collect(),
             );
+            self.grid_info = Some(info);
         }
     }
 }
@@ -922,6 +927,77 @@ fn grid_pieces(mut items: Vec<Fragment>, rows: &[(f32, f32)], head: f32) -> (Vec
 }
 
 impl Engine<'_> {
+    /// Records the grid areas of the absolutely positioned children of the grid
+    /// container `id` (border box `width` × `height`) that name grid lines: their
+    /// containing block when the container is one (CSS Grid Layout 1, section 9.1). A
+    /// line that does not exist, or `auto`, stands for the padding edge.
+    fn resolve_grid_areas(
+        &mut self,
+        id: BoxId,
+        info: &taffy::DetailedGridInfo,
+        width: f32,
+        height: f32,
+    ) {
+        let b = self.tree.get(id);
+        if !matches!(b.kind, BoxKind::Grid) {
+            return;
+        }
+        let border = border_widths(&b.style);
+        let padding_box = taffy::Rect {
+            left: border.left,
+            right: width - border.right,
+            top: border.top,
+            bottom: height - border.bottom,
+        };
+        let rtl = b.style.direction == crate::style::properties::Direction::Rtl;
+        for c in b.children.clone() {
+            if !self.is_absolute(c) {
+                continue;
+            }
+            // (Only when the container is its containing block.)
+            if !self.makes_containing_block(c, &b.style) {
+                self.grid_areas.remove(&c);
+                continue;
+            }
+            let cs = &self.tree.get(c).style;
+            let lines = [
+                &cs.grid_row_start,
+                &cs.grid_row_end,
+                &cs.grid_column_start,
+                &cs.grid_column_end,
+            ];
+            if lines.iter().all(|l| matches!(l, GridLine::Auto)) {
+                self.grid_areas.remove(&c);
+                continue;
+            }
+            let area = info.resolve_absolute_grid_area(
+                taffy::Line {
+                    start: placement(&cs.grid_row_start),
+                    end: placement(&cs.grid_row_end),
+                },
+                taffy::Line {
+                    start: placement(&cs.grid_column_start),
+                    end: placement(&cs.grid_column_end),
+                },
+                if rtl {
+                    taffy::Direction::Rtl
+                } else {
+                    taffy::Direction::Ltr
+                },
+                padding_box,
+            );
+            self.grid_areas.insert(
+                c,
+                Rect {
+                    x: area.left,
+                    y: area.top,
+                    width: (area.right - area.left).max(0.0),
+                    height: (area.bottom - area.top).max(0.0),
+                },
+            );
+        }
+    }
+
     /// Min-content and max-content widths of a flex or grid container's content box.
     pub(super) fn flex_grid_intrinsic(&mut self, id: BoxId) -> (f32, f32) {
         let s = self.tree.get(id).style.clone();
@@ -1357,7 +1433,22 @@ impl Engine<'_> {
                 RunMode::PerformLayout,
             );
             let rows = tree.grid_rows.take();
-            (tree.items(0, x, 0.0), out.size.height, rows)
+            let info = tree.grid_info.take();
+            let mut items = tree.items(0, x, 0.0);
+            if let Some(info) = info {
+                self.resolve_grid_areas(id, &info, out.size.width, out.size.height);
+                // The placeholder of a box in a grid area is at its top, to move with
+                // its rows when they break.
+                for f in &mut items {
+                    if matches!(f.kind, FragmentKind::Placeholder)
+                        && let Some(area) = self.grid_areas.get(&f.id)
+                    {
+                        f.rect.x = x + area.x;
+                        f.rect.y = area.y;
+                    }
+                }
+            }
+            (items, out.size.height, rows)
         };
         let height = if lanes {
             // A definite height of the container.
@@ -1533,13 +1624,14 @@ impl Engine<'_> {
                 .find_map(|f| self.item_break(flow, f, true));
         }
         // (Pieces of placeholders alone, of absolutely positioned children, come
-        // before the first line without being one.)
+        // before the first line without being one; an empty grid row is one.)
         let before = pieces
             .iter_mut()
             .find(|p| {
-                p.fragments
-                    .iter()
-                    .any(|f| !matches!(f.kind, FragmentKind::Placeholder))
+                p.height > 0.01
+                    || p.fragments
+                        .iter()
+                        .any(|f| !matches!(f.kind, FragmentKind::Placeholder))
             })
             .and_then(|p| p.break_before.take())
             .filter(|_| !flow.forces(s.break_before))
