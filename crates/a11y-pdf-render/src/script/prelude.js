@@ -33,6 +33,14 @@
     return n.__id;
   };
   const toNode = (n) => (n instanceof Node ? n : document.createTextNode(String(n)));
+  // A node made by the host, or the error when the scripts may not add more.
+  const made = (id) => {
+    if (id === -2) throw new DOMException("the document is too large: the scripts' limit was reached", "QuotaExceededError");
+    return wrap(id);
+  };
+  const stored = (ok) => {
+    if (ok === false || ok === -2) throw new DOMException("the document is too large: the scripts' limit was reached", "QuotaExceededError");
+  };
   const HTML_NS = "http://www.w3.org/1999/xhtml";
   const SVG_NS = "http://www.w3.org/2000/svg";
   const MATHML_NS = "http://www.w3.org/1998/Math/MathML";
@@ -224,7 +232,7 @@
       return h.textContent(this.__id);
     }
     set textContent(v) {
-      h.setTextContent(this.__id, v === null || v === undefined ? "" : String(v));
+      stored(h.setTextContent(this.__id, v === null || v === undefined ? "" : String(v)));
     }
     get nodeValue() {
       return null;
@@ -241,7 +249,8 @@
         for (const c of child.childNodes) this.appendChild(c);
         return child;
       }
-      if (!h.append(this.__id, idOf(child))) throw new DOMException("hierarchy", "HierarchyRequestError");
+      if (!h.append(this.__id, idOf(child)))
+        throw new DOMException("the node cannot go there (inside itself, too deep, or not a child this node can hold)", "HierarchyRequestError");
       return child;
     }
     insertBefore(child, ref) {
@@ -249,8 +258,9 @@
         for (const c of child.childNodes) this.insertBefore(c, ref);
         return child;
       }
+      if (ref && ref.parentNode !== this) throw new DOMException("the reference node is not a child of this node", "NotFoundError");
       if (!h.insertBefore(this.__id, idOf(child), ref ? idOf(ref) : -1))
-        throw new DOMException("not a child", "NotFoundError");
+        throw new DOMException("the node cannot go there (inside itself, too deep, or not a child this node can hold)", "HierarchyRequestError");
       return child;
     }
     removeChild(child) {
@@ -263,7 +273,7 @@
       return this.removeChild(old);
     }
     cloneNode(deep) {
-      return wrap(h.clone(this.__id, !!deep));
+      return made(h.clone(this.__id, !!deep));
     }
     append(...nodes) {
       for (const n of nodes) this.appendChild(toNode(n));
@@ -386,7 +396,7 @@
       return h.text(this.__id);
     }
     set data(v) {
-      h.setText(this.__id, String(v));
+      stored(h.setText(this.__id, String(v)));
     }
     get nodeValue() {
       return this.data;
@@ -672,7 +682,7 @@
     setAttribute(name, value) {
       name = attrName(this, name);
       if (!name || /[\s"'>\/=]/.test(name)) throw new DOMException("invalid attribute name", "InvalidCharacterError");
-      h.setAttr(this.__id, name, String(value));
+      stored(h.setAttr(this.__id, name, String(value)));
     }
     removeAttribute(name) {
       h.removeAttr(this.__id, attrName(this, name));
@@ -703,7 +713,7 @@
           return h.attrNS(el.__id, ns, localName) ?? "";
         },
         set value(v) {
-          h.setAttrNS(el.__id, ns, this.name, String(v));
+          stored(h.setAttrNS(el.__id, ns, this.name, String(v)));
         },
       }));
       list.item = (i) => list[i] || null;
@@ -717,7 +727,7 @@
     setAttributeNS(ns, name, value) {
       name = String(name);
       if (!name || /[\s"'>\/=]/.test(name)) throw new DOMException("invalid attribute name", "InvalidCharacterError");
-      h.setAttrNS(this.__id, ns ? String(ns) : "", name, String(value));
+      stored(h.setAttrNS(this.__id, ns ? String(ns) : "", name, String(value)));
     }
     getAttributeNS(ns, local) {
       const v = h.attrNS(this.__id, ns ? String(ns) : "", String(local));
@@ -805,7 +815,9 @@
       return content.childNodes.map((c) => serialize(c, tag)).join("");
     }
     set innerHTML(v) {
-      h.setInner(this.__id, String(v));
+      const r = h.setInner(this.__id, String(v));
+      stored(r);
+      if (r === 0) throw new DOMException("the markup is nested too deeply: part of it was left out", "HierarchyRequestError");
     }
     get outerHTML() {
       return serialize(this, "");
@@ -1182,12 +1194,12 @@
     createElement(name) {
       name = String(name);
       if (!name || /[\s"'>\/=<]/.test(name)) throw new DOMException("invalid element name", "InvalidCharacterError");
-      return wrap(h.create(name, HTML_NS));
+      return made(h.create(name, HTML_NS));
     }
     createElementNS(ns, name) {
       name = String(name);
       if (!name || /[\s"'>\/=<]/.test(name)) throw new DOMException("invalid element name", "InvalidCharacterError");
-      return wrap(h.create(name, ns ? String(ns) : ""));
+      return made(h.create(name, ns ? String(ns) : ""));
     }
     importNode(node, deep) {
       return node.cloneNode(!!deep);
@@ -1212,13 +1224,13 @@
       return this.createComment("");
     }
     createTextNode(text) {
-      return wrap(h.createText(String(text)));
+      return made(h.createText(String(text)));
     }
     createComment(text) {
-      return wrap(h.createComment(String(text)));
+      return made(h.createComment(String(text)));
     }
     createDocumentFragment() {
-      return wrap(h.createFragment());
+      return made(h.createFragment());
     }
     createEvent() {
       return new Event("");
@@ -1677,13 +1689,13 @@
   class DOMParser {
     parseFromString(text, type) {
       type = String(type);
-      if (type === "text/html") return documentOf(h.parseDocument(String(text)));
+      if (type === "text/html") return documentOf(made(h.parseDocument(String(text))).__id);
       if (type === "image/svg+xml" || type === "application/xml" || type === "text/xml" || type === "application/xhtml+xml") {
         // No XML parser: SVG (and XHTML without namespaced tricks) parse as HTML.
-        const parsed = wrap(h.parseDocument(String(text)));
+        const parsed = made(h.parseDocument(String(text)));
         const body = parsed.querySelector("body");
         const root = body && body.firstElementChild;
-        const doc = documentOf(h.createFragment());
+        const doc = documentOf(made(h.createFragment()).__id);
         if (root) doc.appendChild(root);
         return doc;
       }
@@ -1701,12 +1713,12 @@
   }
   const implementation = {
     createHTMLDocument(title) {
-      const d = documentOf(h.parseDocument("<!DOCTYPE html>"));
+      const d = documentOf(made(h.parseDocument("<!DOCTYPE html>")).__id);
       if (title !== undefined) d.title = String(title);
       return d;
     },
     createDocument(ns, name) {
-      const d = documentOf(h.createFragment());
+      const d = documentOf(made(h.createFragment()).__id);
       if (name) d.appendChild(document.createElementNS(ns, name));
       return d;
     },

@@ -12,6 +12,13 @@ use html5ever::interface::{ElementFlags, NodeOrText, QuirksMode, TreeSink};
 use html5ever::tendril::{StrTendril, TendrilSink};
 use html5ever::{Attribute, LocalName, Namespace, ParseOpts, Prefix, QualName, ns};
 
+/// How deep a node can be in a document (edges from the document node). Deeper
+/// content would overflow the stack of the recursive styling, layout and painting.
+/// As in browsers' parsers (Blink caps at 512), the parser attaches what would be
+/// deeper to the ancestor at this depth instead; insertions that would go deeper
+/// fail.
+pub const MAX_DEPTH: usize = 512;
+
 /// Index of a node in a [`Document`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct NodeId(pub usize);
@@ -248,13 +255,53 @@ impl Document {
     }
 
     /// Moves `child` to the end of `parent`'s children; returns false (and changes
-    /// nothing) when that would put a node inside itself.
+    /// nothing) when that is not allowed: a node inside itself, a node that cannot
+    /// hold children or be held, or a tree deeper than [`MAX_DEPTH`].
     pub fn append_child(&mut self, parent: NodeId, child: NodeId) -> bool {
-        if self.is_inclusive_ancestor(child, parent) {
+        if !self.can_insert(parent, child) {
             return false;
         }
         append_node(&mut self.nodes, parent, child);
         true
+    }
+
+    /// Whether `child` can become a child of `parent` (DOM, "ensure pre-insertion
+    /// validity", and [`MAX_DEPTH`]).
+    fn can_insert(&self, parent: NodeId, child: NodeId) -> bool {
+        if self.is_inclusive_ancestor(child, parent) || child == Document::ROOT {
+            return false;
+        }
+        let kinds = match (&self.nodes[parent.0].data, &self.nodes[child.0].data) {
+            (_, NodeData::Document) => false,
+            (NodeData::Document, NodeData::Text(_)) => parent != Document::ROOT,
+            // The document holds one element.
+            (NodeData::Document, NodeData::Element(_)) if parent == Document::ROOT => !self
+                .children(parent)
+                .any(|c| c != child && self.element(c).is_some()),
+            (NodeData::Document, _) => true,
+            (NodeData::Element(_), NodeData::Doctype) => false,
+            (NodeData::Element(_), _) => true,
+            _ => false,
+        };
+        kinds && depth(&self.nodes, parent) + 1 + self.height(child) <= MAX_DEPTH
+    }
+
+    /// How many levels the subtree of `id` has below it (0 for a leaf).
+    fn height(&self, id: NodeId) -> usize {
+        let mut max = 0;
+        let mut stack = vec![(id, 0)];
+        while let Some((n, level)) = stack.pop() {
+            max = max.max(level);
+            stack.extend(self.children(n).map(|c| (c, level + 1)));
+        }
+        max
+    }
+
+    /// Drops the nodes added after the document had `len` nodes. None of the older
+    /// nodes may link to them (they were made and not inserted yet).
+    #[cfg(feature = "scripts")]
+    pub(crate) fn truncate(&mut self, len: usize) {
+        self.nodes.truncate(len.max(1));
     }
 
     /// Moves `child` before `reference`, a child of `parent` (at the end without
@@ -269,9 +316,7 @@ impl Document {
             None => self.append_child(parent, child),
             Some(r) if r == child => true,
             Some(r) => {
-                if self.nodes[r.0].parent != Some(parent)
-                    || self.is_inclusive_ancestor(child, parent)
-                {
+                if self.nodes[r.0].parent != Some(parent) || !self.can_insert(parent, child) {
                     return false;
                 }
                 insert_before(&mut self.nodes, r, child);
@@ -658,6 +703,28 @@ fn detach(nodes: &mut [Node], id: NodeId) {
 }
 
 /// Moves `child` to the end of `parent`'s children.
+/// How many edges separate `id` from the root of its tree.
+fn depth(nodes: &[Node], id: NodeId) -> usize {
+    let mut d = 0;
+    let mut cur = nodes[id.0].parent;
+    while let Some(p) = cur {
+        d += 1;
+        cur = nodes[p.0].parent;
+    }
+    d
+}
+
+/// `parent`, or its ancestor at depth `MAX_DEPTH - 1` when a child of `parent` would
+/// be deeper than [`MAX_DEPTH`].
+fn capped_parent(nodes: &[Node], parent: NodeId) -> NodeId {
+    let over = (depth(nodes, parent) + 1).saturating_sub(MAX_DEPTH);
+    let mut p = parent;
+    for _ in 0..over {
+        p = nodes[p.0].parent.unwrap_or(p);
+    }
+    p
+}
+
 fn append_node(nodes: &mut [Node], parent: NodeId, child: NodeId) {
     detach(nodes, child);
     let last = nodes[parent.0].last_child;
@@ -776,6 +843,8 @@ impl TreeSink for Sink {
     }
 
     fn append(&self, parent: &NodeId, child: NodeOrText<NodeId>) {
+        let capped = capped_parent(&self.nodes.borrow(), *parent);
+        let parent = &capped;
         match child {
             NodeOrText::AppendNode(n) => self.append_node(*parent, n),
             NodeOrText::AppendText(t) => self.append_text(*parent, &t),

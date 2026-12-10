@@ -431,6 +431,18 @@ impl Engine<'_> {
 
     /// Lays out a cell at a border-box width, unfragmented, with its top-left at 0.
     pub(super) fn layout_cell(&mut self, cell: BoxId, width: f32) -> Fragment {
+        if self.box_layouts > 0 {
+            return self.layout_cell_in(cell, width);
+        }
+        if let Some(f) = self.spent_cells.get(&cell) {
+            return f.clone();
+        }
+        let f = self.layout_cell_in(cell, width);
+        self.spent_cells.insert(cell, f.clone());
+        f
+    }
+
+    fn layout_cell_in(&mut self, cell: BoxId, width: f32) -> Fragment {
         self.forced_width.insert(cell, width);
         let mut flow = Flow::unfragmented();
         self.layout_block(&mut flow, cell, 0.0, width, true, None);

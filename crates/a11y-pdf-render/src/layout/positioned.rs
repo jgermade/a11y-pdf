@@ -361,6 +361,8 @@ impl Engine<'_> {
                 continue;
             }
             let placed: Vec<(usize, Fragment)> = if fixed {
+                // Laid out once per page area: pages of the same size share it.
+                let mut last: Option<(Rect, Fragment)> = None;
                 (0..layout.pages.len())
                     .map(|index| {
                         let g = layout.pages[index].geometry.clone();
@@ -370,7 +372,14 @@ impl Engine<'_> {
                             width: g.content_width(),
                             height: g.content_height(),
                         };
-                        let mut f = self.place_absolute(p.id, cb, (p.x, p.y));
+                        let mut f = match &last {
+                            Some((at, f)) if *at == cb => f.clone(),
+                            _ => {
+                                let f = self.place_absolute(p.id, cb, (p.x, p.y));
+                                last = Some((cb, f.clone()));
+                                f
+                            }
+                        };
                         f.repeated = p.repeated.is_some() || index != p.page;
                         (index, f)
                     })

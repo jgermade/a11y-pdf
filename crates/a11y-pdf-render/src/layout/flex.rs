@@ -409,6 +409,10 @@ impl<'e, 'a> Tree<'e, 'a> {
 
     /// Adds a box and, for a container, its items (in `order`); returns its node.
     fn build(&mut self, id: BoxId) -> usize {
+        crate::with_stack(|| self.build_in(id))
+    }
+
+    fn build_in(&mut self, id: BoxId) -> usize {
         let kind = match self.engine.tree.get(id).kind {
             BoxKind::Flex => Kind::Flex,
             BoxKind::Grid => Kind::Grid,
@@ -576,6 +580,10 @@ impl<'e, 'a> Tree<'e, 'a> {
 
     /// The fragment of a node with its border box at (x, y).
     fn fragment(&mut self, index: usize, x: f32, y: f32) -> Fragment {
+        crate::with_stack(|| self.fragment_in(index, x, y))
+    }
+
+    fn fragment_in(&mut self, index: usize, x: f32, y: f32) -> Fragment {
         let layout = self.nodes[index].layout;
         let (w, h) = (layout.size.width, layout.size.height);
         let id = self.nodes[index].id;
@@ -712,13 +720,15 @@ impl LayoutPartialTree for Tree<'_, '_> {
     }
 
     fn compute_child_layout(&mut self, node: NodeId, inputs: LayoutInput) -> LayoutOutput {
-        taffy::compute_cached_layout(self, node, inputs, |tree, node, inputs| {
-            let index = usize::from(node);
-            match tree.nodes[index].kind {
-                Kind::Flex => taffy::compute_flexbox_layout(tree, node, inputs),
-                Kind::Grid => taffy::compute_grid_layout(tree, node, inputs),
-                Kind::Leaf => tree.leaf(index, inputs),
-            }
+        crate::with_stack(|| {
+            taffy::compute_cached_layout(self, node, inputs, |tree, node, inputs| {
+                let index = usize::from(node);
+                match tree.nodes[index].kind {
+                    Kind::Flex => taffy::compute_flexbox_layout(tree, node, inputs),
+                    Kind::Grid => taffy::compute_grid_layout(tree, node, inputs),
+                    Kind::Leaf => tree.leaf(index, inputs),
+                }
+            })
         })
     }
 }

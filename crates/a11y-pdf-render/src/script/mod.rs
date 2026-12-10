@@ -12,7 +12,7 @@
 //! that run away.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -33,6 +33,11 @@ pub struct ScriptOptions {
     pub memory_limit: usize,
     /// The most timers and animation frames that run after the scripts.
     pub max_timers: usize,
+    /// The most nodes the scripts may add to the document (created, cloned or
+    /// parsed, kept or not): the JavaScript heap limit does not cover the document.
+    pub max_nodes: usize,
+    /// The most bytes of text and attribute values the scripts may add.
+    pub max_text: usize,
 }
 
 impl Default for ScriptOptions {
@@ -41,6 +46,8 @@ impl Default for ScriptOptions {
             time_limit: Duration::from_secs(5),
             memory_limit: 64 << 20,
             max_timers: 10_000,
+            max_nodes: 500_000,
+            max_text: 64 << 20,
         }
     }
 }
@@ -131,9 +138,24 @@ pub fn run_scripts(
     let sheets = linked_sheets(&doc, load);
     let doc = Rc::new(RefCell::new(doc));
     let errors = Rc::new(RefCell::new(Vec::new()));
-    match run(&doc, &errors, sheets, &sources, options) {
-        Ok(n) => report.scripts = n,
-        Err(e) => report.errors.push(format!("script engine: {e}")),
+    // A panic (a bug) in the engine or the host functions ends the scripts, not the
+    // render: the document is used as they left it.
+    let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        run(&doc, &errors, sheets, &sources, options)
+    }));
+    match ran {
+        Ok(Ok(n)) => report.scripts = n,
+        Ok(Err(e)) => report.errors.push(format!("script engine: {e}")),
+        Err(panic) => {
+            let message = panic
+                .downcast_ref::<&str>()
+                .map(|s| s.to_string())
+                .or_else(|| panic.downcast_ref::<String>().cloned())
+                .unwrap_or_default();
+            report
+                .errors
+                .push(format!("script engine failed: {message}"));
+        }
     }
     report.errors.extend(errors.borrow_mut().drain(..));
     let doc = match Rc::try_unwrap(doc) {
@@ -141,6 +163,16 @@ pub fn run_scripts(
         Err(rc) => rc.borrow().clone(),
     };
     (doc, report)
+}
+
+/// What the scripts may still add to the document.
+struct Budget {
+    /// The document's node count they may not go past.
+    nodes_end: usize,
+    /// Bytes of text and attribute values they may still add.
+    text_left: usize,
+    /// Whether they were refused once (and that was reported).
+    exceeded: bool,
 }
 
 fn run(
@@ -155,10 +187,40 @@ fn run(
     rt.set_max_stack_size(1 << 20);
     let deadline = Instant::now() + options.time_limit;
     rt.set_interrupt_handler(Some(Box::new(move || Instant::now() > deadline)));
+    // Rejected promises without a handler, by an id set on the promise: reported if
+    // still unhandled when the promise jobs have run (as browsers do).
+    let rejected: Rc<RefCell<BTreeMap<u32, String>>> = Rc::default();
+    {
+        let rejected = rejected.clone();
+        let next = std::cell::Cell::new(0u32);
+        rt.set_host_promise_rejection_tracker(Some(Box::new(
+            move |ctx, promise, reason, handled| {
+                let Some(promise) = promise.as_object() else {
+                    return;
+                };
+                if handled {
+                    if let Ok(id) = promise.get::<_, u32>("__rejection") {
+                        rejected.borrow_mut().remove(&id);
+                    }
+                    return;
+                }
+                let id = next.get();
+                next.set(id.wrapping_add(1));
+                if promise.set("__rejection", id).is_ok() {
+                    rejected.borrow_mut().insert(id, describe(&ctx, reason));
+                }
+            },
+        )));
+    }
     let ctx = Context::full(&rt)?;
     let mut ran = 0;
     ctx.with(|ctx| -> rquickjs::Result<()> {
-        let host = host(&ctx, doc, errors, sheets)?;
+        let budget = Budget {
+            nodes_end: doc.borrow().len() + options.max_nodes,
+            text_left: options.max_text,
+            exceeded: false,
+        };
+        let host = host(&ctx, doc, errors, sheets, budget)?;
         ctx.globals().set("__host", host)?;
         let mut prelude = EvalOptions::default();
         prelude.strict = true;
@@ -171,6 +233,12 @@ fn run(
         }
         ctx.globals().remove("__host")?;
         let report = |e: String| errors.borrow_mut().push(e);
+        let drain = |ctx: &Ctx<'_>| {
+            drain(ctx, deadline, &report);
+            for (_, reason) in std::mem::take(&mut *rejected.borrow_mut()) {
+                report(format!("unhandled promise rejection: {reason}"));
+            }
+        };
         let named: Function = ctx.globals().get("__defineNamed")?;
         let current: Function = ctx.globals().get("__currentScript")?;
         for (script, source) in sources {
@@ -188,7 +256,7 @@ fn run(
             }
             ran += 1;
             let _ = current.call::<_, ()>((-1,));
-            drain(&ctx, &report);
+            drain(&ctx);
             if Instant::now() > deadline {
                 report("scripts stopped: time limit".into());
                 return Ok(());
@@ -199,21 +267,33 @@ fn run(
         if let Err(e) = finish.call::<_, Value>(()).catch(&ctx) {
             report(format!("uncaught exception: {e}"));
         }
-        drain(&ctx, &report);
+        drain(&ctx);
         let next: Function = ctx.globals().get("__nextTimer")?;
+        let mut ran_out = true;
         for _ in 0..options.max_timers {
             match next.call::<_, bool>(()).catch(&ctx) {
-                Ok(true) => drain(&ctx, &report),
-                Ok(false) => break,
+                Ok(true) => drain(&ctx),
+                Ok(false) => {
+                    ran_out = false;
+                    break;
+                }
                 Err(e) => {
                     report(format!("uncaught exception: {e}"));
+                    ran_out = false;
                     break;
                 }
             }
             if Instant::now() > deadline {
                 report("timers stopped: time limit".into());
+                ran_out = false;
                 break;
             }
+        }
+        if ran_out {
+            report(format!(
+                "timers stopped: {} timers and animation frames ran",
+                options.max_timers
+            ));
         }
         Ok(())
     })?;
@@ -221,13 +301,38 @@ fn run(
 }
 
 /// Runs the pending promise jobs.
-fn drain(ctx: &Ctx<'_>, report: &dyn Fn(String)) {
+fn drain(ctx: &Ctx<'_>, deadline: Instant, report: &dyn Fn(String)) {
     for _ in 0..10_000 {
         match ctx.drain_jobs() {
             Ok(()) => return,
-            Err(e) => report(format!("uncaught exception in a promise job: {e:?}")),
+            // Interrupted: the time limit is reported by the caller.
+            Err(_) if Instant::now() > deadline => return,
+            Err(_) => {
+                // The job's exception is pending in the context.
+                let e = rquickjs::CaughtError::from_error(ctx, rquickjs::Error::Exception);
+                report(format!("uncaught exception in a promise job: {e}"));
+            }
         }
     }
+}
+
+/// A thrown value as text: an error's message and stack, or the value as a string.
+fn describe<'js>(ctx: &Ctx<'js>, value: Value<'js>) -> String {
+    if let Some(o) = value.as_object() {
+        let message: Option<String> = o.get("message").ok();
+        let stack: Option<String> = o.get("stack").ok();
+        if let Some(m) = message {
+            let name: String = o.get("name").unwrap_or_else(|_| "Error".into());
+            return match stack {
+                Some(s) if !s.is_empty() => format!("{name}: {m}\n{s}"),
+                _ => format!("{name}: {m}"),
+            };
+        }
+    }
+    ctx.globals()
+        .get::<_, Function>("String")
+        .and_then(|f| f.call::<_, String>((value,)))
+        .unwrap_or_else(|_| "(a value that cannot be shown)".into())
 }
 
 /// The native functions of the DOM prelude. Nodes are numbers; -1 is none.
@@ -236,8 +341,44 @@ fn host<'js>(
     doc: &Rc<RefCell<Document>>,
     errors: &Rc<RefCell<Vec<String>>>,
     sheets: HashMap<String, String>,
+    budget: Budget,
 ) -> rquickjs::Result<Object<'js>> {
     let h = Object::new(ctx.clone())?;
+    let budget = Rc::new(RefCell::new(budget));
+    // Whether the scripts may add `nodes` nodes and `text` bytes to the document; the
+    // first refusal is reported.
+    let allow = {
+        let budget = budget.clone();
+        let errors = errors.clone();
+        move |d: &Document, nodes: usize, text: usize| -> bool {
+            let mut b = budget.borrow_mut();
+            if d.len() + nodes <= b.nodes_end && text <= b.text_left {
+                b.text_left -= text;
+                return true;
+            }
+            if !b.exceeded {
+                b.exceeded = true;
+                errors.borrow_mut().push(
+                    "the scripts reached the limit of what they may add to the document; \
+                     later additions failed"
+                        .into(),
+                );
+            }
+            false
+        }
+    };
+    // After parsing into the document: whether the new nodes fit; if not, they are
+    // dropped.
+    let fits = {
+        let allow = allow.clone();
+        move |d: &mut Document, before: usize| -> bool {
+            if allow(d, 0, 0) {
+                return true;
+            }
+            d.truncate(before);
+            false
+        }
+    };
     let id = |n: i32| NodeId(n.max(0) as usize);
     let num = |n: Option<NodeId>| n.map_or(-1, |n| n.0 as i32);
     // Whether `n` names a node of the document.
@@ -362,11 +503,21 @@ fn host<'js>(
             .unwrap_or_default()
     });
     let d = doc.clone();
-    def!("setAttr", move |n: i32, name: String, value: String| {
+    let a = allow.clone();
+    def!("setAttr", move |n: i32,
+                          name: String,
+                          value: String|
+          -> bool {
         let mut d = d.borrow_mut();
-        if valid(&d, n) && is_name(&name) {
-            d.set_attr_qualified(id(n), &name, &value);
+        if !valid(&d, n) || !is_name(&name) {
+            return true;
         }
+        let old = d.attr_qualified(id(n), &name).map_or(0, str::len);
+        if !a(&d, 0, (name.len() + value.len()).saturating_sub(old)) {
+            return false;
+        }
+        d.set_attr_qualified(id(n), &name, &value);
+        true
     });
     let d = doc.clone();
     def!("removeAttr", move |n: i32, name: String| {
@@ -388,14 +539,21 @@ fn host<'js>(
             .map(str::to_owned)
     });
     let d = doc.clone();
+    let a = allow.clone();
     def!("setAttrNS", move |n: i32,
                             ns: String,
                             name: String,
-                            value: String| {
+                            value: String|
+          -> bool {
         let mut d = d.borrow_mut();
-        if valid(&d, n) && is_name(&name) {
-            d.set_attr_ns(id(n), &Namespace::from(ns), &name, &value);
+        if !valid(&d, n) || !is_name(&name) {
+            return true;
         }
+        if !a(&d, 0, name.len() + value.len()) {
+            return false;
+        }
+        d.set_attr_ns(id(n), &Namespace::from(ns), &name, &value);
+        true
     });
     let d = doc.clone();
     def!("removeAttrNS", move |n: i32, ns: String, local: String| {
@@ -416,11 +574,21 @@ fn host<'js>(
         }
     });
     let d = doc.clone();
-    def!("setText", move |n: i32, text: String| {
+    let a = allow.clone();
+    def!("setText", move |n: i32, text: String| -> bool {
         let mut d = d.borrow_mut();
-        if valid(&d, n) {
-            d.set_text(id(n), &text);
+        if !valid(&d, n) {
+            return true;
         }
+        let old = match &d.node(id(n)).data {
+            NodeData::Text(t) | NodeData::Comment(t) => t.len(),
+            _ => 0,
+        };
+        if !a(&d, 0, text.len().saturating_sub(old)) {
+            return false;
+        }
+        d.set_text(id(n), &text);
+        true
     });
     let d = doc.clone();
     def!("textContent", move |n: i32| -> String {
@@ -431,42 +599,78 @@ fn host<'js>(
         d.text_content(id(n))
     });
     let d = doc.clone();
-    def!("setTextContent", move |n: i32, text: String| {
+    let a = allow.clone();
+    def!("setTextContent", move |n: i32, text: String| -> bool {
         let mut d = d.borrow_mut();
-        if valid(&d, n) && n != 0 {
-            d.set_text_content(id(n), &text);
+        if !valid(&d, n) || n == 0 {
+            return true;
         }
+        if !a(&d, 1, text.len()) {
+            return false;
+        }
+        d.set_text_content(id(n), &text);
+        true
     });
     let d = doc.clone();
+    // The functions that make nodes return -2 when the scripts may not add more.
+    let a = allow.clone();
     def!("create", move |name: String, ns: String| -> i32 {
         let name = if is_name(&name) { name } else { "div".into() };
-        d.borrow_mut()
-            .create_element_ns(&Namespace::from(ns), &name)
-            .0 as i32
+        let mut d = d.borrow_mut();
+        if !a(&d, 1, name.len()) {
+            return -2;
+        }
+        d.create_element_ns(&Namespace::from(ns), &name).0 as i32
     });
     let d = doc.clone();
+    let a = allow.clone();
     def!("createText", move |text: String| -> i32 {
-        d.borrow_mut().create_text(&text).0 as i32
+        let mut d = d.borrow_mut();
+        if !a(&d, 1, text.len()) {
+            return -2;
+        }
+        d.create_text(&text).0 as i32
     });
     let d = doc.clone();
+    let a = allow.clone();
     def!("createComment", move |text: String| -> i32 {
-        d.borrow_mut().create_comment(&text).0 as i32
+        let mut d = d.borrow_mut();
+        if !a(&d, 1, text.len()) {
+            return -2;
+        }
+        d.create_comment(&text).0 as i32
     });
     let d = doc.clone();
+    let a = allow.clone();
     def!("createFragment", move || -> i32 {
-        d.borrow_mut().create_fragment().0 as i32
+        let mut d = d.borrow_mut();
+        if !a(&d, 1, 0) {
+            return -2;
+        }
+        d.create_fragment().0 as i32
     });
     let d = doc.clone();
+    let a = allow.clone();
     def!("content", move |n: i32| -> i32 {
         let mut d = d.borrow_mut();
-        if !valid(&d, n) {
+        if !valid(&d, n) || !a(&d, 1, 0) {
             return -1;
         }
         num(d.template_contents(id(n)))
     });
     let d = doc.clone();
+    let (a, f) = (allow.clone(), fits.clone());
     def!("parseDocument", move |html: String| -> i32 {
-        d.borrow_mut().parse_into(&html).0 as i32
+        let mut d = d.borrow_mut();
+        if !a(&d, 0, html.len()) {
+            return -2;
+        }
+        let before = d.len();
+        let root = d.parse_into(&html);
+        if !f(&mut d, before) {
+            return -2;
+        }
+        root.0 as i32
     });
     let d = doc.clone();
     def!("append", move |parent: i32, child: i32| -> bool {
@@ -493,31 +697,53 @@ fn host<'js>(
         }
     });
     let d = doc.clone();
+    let (a, f) = (allow.clone(), fits.clone());
     def!("clone", move |n: i32, deep: bool| -> i32 {
         let mut d = d.borrow_mut();
         if !valid(&d, n) || n == 0 {
             return -1;
         }
-        d.clone_node(id(n), deep).0 as i32
+        let text = if deep { d.text_content(id(n)).len() } else { 0 };
+        if !a(&d, 1, text) {
+            return -2;
+        }
+        let before = d.len();
+        let copy = d.clone_node(id(n), deep);
+        if !f(&mut d, before) {
+            return -2;
+        }
+        copy.0 as i32
     });
     let d = doc.clone();
-    def!("setInner", move |n: i32, html: String| {
+    let (a, f) = (allow.clone(), fits.clone());
+    // 1: done; 0: too deep (some of the content was left out); -2: over the limit.
+    def!("setInner", move |n: i32, html: String| -> i32 {
         let mut d = d.borrow_mut();
         if !valid(&d, n) {
-            return;
+            return 1;
         }
         let Some(context) = d.element(id(n)).map(|e| e.name.clone()) else {
-            return;
+            return 1;
         };
+        if !a(&d, 1, html.len()) {
+            return -2;
+        }
         // A template's markup goes into its contents.
         let target = d.template_contents(id(n)).unwrap_or(id(n));
+        let before = d.len();
+        let parsed = d.parse_fragment(&context, &html);
+        if !f(&mut d, before) {
+            return -2;
+        }
         let children: Vec<NodeId> = d.children(target).collect();
         for c in children {
             d.remove(c);
         }
-        for c in d.parse_fragment(&context, &html) {
-            d.append_child(target, c);
+        let mut all = true;
+        for c in parsed {
+            all &= d.append_child(target, c);
         }
+        i32::from(all)
     });
     let d = doc.clone();
     def!("query", move |n: i32,

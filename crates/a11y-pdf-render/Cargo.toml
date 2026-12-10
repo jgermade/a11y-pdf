@@ -19,6 +19,11 @@ dejavu = ["a11y-pdf-fonts/dejavu"]
 # Run the document's scripts (with QuickJS) before styling, when asked to.
 scripts = ["dep:rquickjs"]
 
+# Grows the stack on demand in the recursion over deep trees (not on wasm32, where
+# the stack cannot be switched).
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+stacker = "0.1"
+
 [dependencies]
 a11y-pdf-fonts = { path = "../a11y-pdf-fonts", default-features = false }
 cssparser = "0.38.0"

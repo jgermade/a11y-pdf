@@ -182,6 +182,15 @@ impl Splitter<'_> {
         cut: f32,
         at_top: bool,
     ) -> (Vec<Fragment>, Vec<Fragment>) {
+        crate::with_stack(|| self.split_in_deep(fragments, cut, at_top))
+    }
+
+    fn split_in_deep(
+        self,
+        fragments: Vec<Fragment>,
+        cut: f32,
+        at_top: bool,
+    ) -> (Vec<Fragment>, Vec<Fragment>) {
         let top = fragments
             .iter()
             .map(|f| f.rect.y)

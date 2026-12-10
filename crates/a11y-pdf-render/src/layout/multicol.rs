@@ -466,6 +466,14 @@ impl Engine<'_> {
         parts
     }
 
+    /// Takes one of the document's trial layouts for balancing columns; false when
+    /// none are left.
+    fn take_trial(&mut self) -> bool {
+        let left = self.balance_trials > 0;
+        self.balance_trials = self.balance_trials.saturating_sub(1);
+        left
+    }
+
     /// Lays out one column set at the current position of `flow`. `start` is the offset
     /// of its content in the container's content laid out as one column.
     fn column_set(
@@ -563,6 +571,7 @@ impl Engine<'_> {
                         self.tree.get(id).style.break_before,
                         BreakBetween::Avoid | BreakBetween::AvoidColumn | BreakBetween::AvoidPage
                     )
+                    && self.take_trial()
                     && self
                         .column_pages(
                             id,
@@ -580,7 +589,12 @@ impl Engine<'_> {
             flow.page_break(self.page_rules);
             return self.column_set(flow, set, content, balance, start);
         }
-        if balance && !one_row && pages.len() > count && column_height.is_none() {
+        if balance
+            && !one_row
+            && pages.len() > count
+            && column_height.is_none()
+            && self.take_trial()
+        {
             // Forced breaks make more columns than a row has, their content fitting
             // here: the extra columns overflow to the side, in one row.
             let tall = Columns {
@@ -604,7 +618,7 @@ impl Engine<'_> {
         }
         // How far down the balanced columns the absolutely positioned boxes in them go.
         let mut oof = 0.0f32;
-        if balance && (pages.len() <= count || !one_row) {
+        if balance && (pages.len() <= count || !one_row) && self.take_trial() {
             // Balancing the last row (the only one, or the one on the last page): the
             // lowest height at which its content still fits in its columns. The rows
             // before it are full.
@@ -652,6 +666,10 @@ impl Engine<'_> {
                 if hi - lo < 0.005 {
                     break;
                 }
+                // Out of trials: `hi` fits.
+                if !self.take_trial() {
+                    break;
+                }
                 let mid = (lo + hi) / 2.0;
                 // Shorter columns must not break more lines against `orphans`
                 // and `widows` than the tallest.
@@ -668,7 +686,7 @@ impl Engine<'_> {
             // (A whole height close by that fits too: the bisection's imprecision would
             // leave slivers of the heights after it.)
             let round = hi.round();
-            if (hi - round).abs() < 0.01 {
+            if (hi - round).abs() < 0.01 && self.take_trial() {
                 let trial = self.column_pages(id, content, with(round));
                 if trial.pages.len() <= k + count
                     && trial.violations <= violations
@@ -716,6 +734,11 @@ impl Engine<'_> {
             rows
         };
         let last = rows.len().saturating_sub(1);
+        // The regions of nested containers, by the column they are in.
+        let mut nested: HashMap<usize, Vec<Region>> = HashMap::new();
+        for g in regions {
+            nested.entry(g.page).or_default().push(g);
+        }
         let mut index = 0;
         for (r, row) in rows.into_iter().enumerate() {
             if let Some(h) = column_height {
@@ -787,11 +810,11 @@ impl Engine<'_> {
                     flow.push_fragment(f);
                 }
                 // The regions of nested containers move with their column.
-                for region in regions.iter_mut().filter(|g| g.page == index) {
+                for mut region in nested.remove(&index).unwrap_or_default() {
                     region.page = page_index;
                     region.rect.x += x;
                     region.rect.y += top;
-                    flow.regions.push(*region);
+                    flow.regions.push(region);
                 }
                 index += 1;
             }

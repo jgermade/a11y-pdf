@@ -78,6 +78,15 @@ pub fn write_pdf(
     layout: &PagedLayout,
     options: &PdfOptions,
 ) -> Result<PdfOutput, String> {
+    crate::with_phase_stack(|| write_pdf_in(doc, tree, layout, options))
+}
+
+fn write_pdf_in(
+    doc: &StyledDocument,
+    tree: &BoxTree,
+    layout: &PagedLayout,
+    options: &PdfOptions,
+) -> Result<PdfOutput, String> {
     match write(doc, tree, layout, options, options.pdf_ua) {
         Ok(out) => Ok(out),
         Err(KrillaError::Validation(errors)) => {
@@ -663,7 +672,9 @@ fn paint_background_image(
                     surface.draw_image(image.clone(), size);
                 }
                 BackgroundSource::Image(LoadedImage::Svg(tree)) => {
-                    surface.draw_svg(tree, size, SvgSettings::default());
+                    crate::with_large_stack(|| {
+                        surface.draw_svg(tree, size, SvgSettings::default())
+                    });
                 }
                 BackgroundSource::Image(LoadedImage::Gradient(g)) => {
                     paint_linear_gradient(surface, g, tw, th);
@@ -1595,7 +1606,9 @@ impl Painter<'_, '_> {
                         match image {
                             LoadedImage::Raster(image) => surface.draw_image(image.clone(), size),
                             LoadedImage::Svg(tree) => {
-                                surface.draw_svg(tree, size, SvgSettings::default());
+                                crate::with_large_stack(|| {
+                                    surface.draw_svg(tree, size, SvgSettings::default())
+                                });
                             }
                             LoadedImage::Gradient(g) => paint_linear_gradient(surface, g, w, h),
                         }
@@ -2060,6 +2073,10 @@ fn parse_and_run_scripts(
 /// Renders an HTML document to PDF: parse, style, build boxes, lay out into pages and
 /// write tagged PDF, as PDF/UA-1 when the document has no accessibility errors.
 pub fn render_html(html: &str, options: &RenderOptions) -> Result<RenderOutput, String> {
+    crate::with_phase_stack(|| render_html_in(html, options))
+}
+
+fn render_html_in(html: &str, options: &RenderOptions) -> Result<RenderOutput, String> {
     // `data:` URLs are decoded here; other URLs go to the caller's loader.
     let load = |url: &str| {
         if url
@@ -2303,7 +2320,7 @@ fn decode_svg(data: &[u8]) -> Option<Arc<usvg::Tree>> {
         fontdb: fontdb.clone(),
         ..usvg::Options::default()
     };
-    usvg::Tree::from_data(data, &options).ok().map(Arc::new)
+    crate::with_large_stack(|| usvg::Tree::from_data(data, &options).ok().map(Arc::new))
 }
 
 /// The characters without a glyph in a laid-out document, without repeats.

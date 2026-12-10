@@ -251,3 +251,113 @@ fn locale_formatting_without_intl_is_reported() {
     assert!(errors[0].starts_with("Date.toLocaleDateString(es-ES)"));
     assert!(errors[1].starts_with("Number.toLocaleString(de-DE)"));
 }
+
+#[test]
+fn trees_cannot_grow_too_deep() {
+    let (doc, errors) = run("<div id=a></div><div id=b></div><script>\
+         let e = document.getElementById('a'), depth = 0;\
+         try { for (;;) { e = e.appendChild(document.createElement('div')); depth++; } }\
+         catch (x) { document.title = x.name + ' ' + depth; }\
+         try { b.innerHTML = '<b>'.repeat(1000); } catch (x) { document.title += ' ' + x.name; }\
+       </script>");
+    assert!(errors.is_empty(), "{errors:?}");
+    let title = doc
+        .descendants(Document::ROOT)
+        .find(|&n| doc.element(n).is_some_and(|e| e.is_html("title")))
+        .map(|t| doc.text_content(t));
+    // html (1), body (2), div#a (3): 509 more levels fit.
+    assert_eq!(
+        title.as_deref(),
+        Some("HierarchyRequestError 509 HierarchyRequestError")
+    );
+    let deepest = doc
+        .descendants(Document::ROOT)
+        .map(|n| {
+            let mut d = 0;
+            let mut p = doc.node(n).parent;
+            while let Some(q) = p {
+                d += 1;
+                p = doc.node(q).parent;
+            }
+            d
+        })
+        .max();
+    assert_eq!(deepest, Some(a11y_pdf_render::dom::MAX_DEPTH));
+}
+
+#[test]
+fn scripts_cannot_grow_the_document_past_the_limits() {
+    let options = ScriptOptions {
+        max_nodes: 1000,
+        max_text: 10_000,
+        ..ScriptOptions::default()
+    };
+    let doc = Document::parse_with_scripting(
+        "<body><script>\
+           const names = [];\
+           for (const f of [\
+             () => { for (;;) document.body.append(document.createElement('p')); },\
+             () => { for (;;) document.body.append('x'.repeat(100)); },\
+             () => { document.body.setAttribute('data-x', 'y'.repeat(20000)); },\
+             () => { document.body.innerHTML = '<i></i>'.repeat(5000); },\
+           ]) { try { f(); } catch (e) { names.push(e.name); } }\
+           console.error(names.join());\
+         </script>",
+        true,
+    );
+    let before = doc.len();
+    let (doc, report) = run_scripts(doc, None, &options);
+    // The limit, once; then what each attempt threw (reported by the script).
+    assert_eq!(report.errors.len(), 2, "{:#?}", report.errors);
+    assert!(report.errors[0].contains("limit"));
+    assert_eq!(
+        report.errors[1],
+        "QuotaExceededError,QuotaExceededError,QuotaExceededError,QuotaExceededError"
+    );
+    assert!(doc.len() <= before + 1000);
+}
+
+#[test]
+fn nodes_go_only_where_the_dom_allows() {
+    let found = out(
+        "",
+        "const t = document.createTextNode('t');\
+         for (const [parent, child] of [[t, document.createElement('i')],\
+             [document, document.createElement('html')], [document, t],\
+             [document.body, new DOMParser().parseFromString('', 'text/html')],\
+             [document.body, document.body.parentNode]]) {\
+           try { parent.appendChild(child); out.push('ok'); } catch (e) { out.push(e.name); }\
+         }",
+    );
+    assert_eq!(
+        found,
+        "HierarchyRequestError HierarchyRequestError HierarchyRequestError \
+         HierarchyRequestError HierarchyRequestError"
+    );
+}
+
+#[test]
+fn made_up_nodes_reach_nothing() {
+    // The native functions are not reachable from the page, and a wrapper made with a
+    // node id of its own is refused by them instead of reaching memory.
+    let found = out(
+        "<i id=keep>keep</i>",
+        "out.push(typeof __host);\
+         for (const id of [1e9, -5, 2 ** 31 - 1, 2 ** 40, NaN, 0.5]) {\
+           const f = Object.create(Element.prototype);\
+           Object.defineProperty(f, '__id', { value: id });\
+           for (const op of [() => f.appendChild(document.createElement('b')),\
+               () => document.body.appendChild(f), () => { f.textContent = 'x'; },\
+               () => f.setAttribute('id', 'y'), () => { f.innerHTML = '<b>'; }]) {\
+             try { op(); } catch (e) {}\
+           }\
+           out.push(String(f.firstChild));\
+         }\
+         out.push(document.getElementById('keep').textContent);",
+    );
+    // NaN and 0.5 convert to 0, the document itself: a real node, so its first child.
+    assert_eq!(
+        found,
+        "undefined null null null null [object Object] [object Object] keep"
+    );
+}

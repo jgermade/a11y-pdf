@@ -147,3 +147,48 @@ gantt
     S5 layout-dependent reads            :s5, after s4, 5d
     S7 Intl                              :s7, after s4, 3d
 ```
+
+## Revision after S3 (same day)
+
+S3 is done ([RECORD s3](../../RECORD/2026-12-10.js-scripting.WIP.md)). The hardening
+found more in the renderer than in the scripting. Fixed:
+
+- the depth limit (512);
+- stack growth;
+- budgets for column balancing and for re-laying out cells and items;
+- two quadratic loops.
+
+Pathological documents now render in seconds on a 512 KiB stack. The README
+documents what scripts can reach, the limits, and how to run untrusted documents.
+
+Moved to the layout track:
+
+- an exact cache of `layout_cell`, so that nested flex, grid and table cells cost
+  linear time without a budget;
+- html5ever's quadratic handling of very deep unclosed markup.
+
+| Phase | State |
+| --- | --- |
+| S1 prototype | done |
+| S2 DOM coverage | done |
+| S3 hardening: fuzzing, limits review, security notes in the docs | done |
+| S6 shadow DOM (flat tree, scoped styles, declarative shadow roots) | next |
+| S4 WASM build with scripts | planned |
+| S5 layout-dependent reads (two passes) | to decide |
+| S7 Intl (number and date formatting by locale) | to decide |
+
+```mermaid
+gantt
+    title Scripting track (after S3)
+    dateFormat YYYY-MM-DD
+    section Done
+    S1 rquickjs prototype, CLI, WPT      :done, s1, 2026-12-10, 1d
+    S2 DOM coverage                      :done, s2, 2026-12-10, 1d
+    S3 fuzzing, limits, docs             :done, s3, 2026-12-10, 1d
+    section Next
+    S6 shadow DOM                        :s6, 2026-12-11, 5d
+    S4 WASM build with scripts           :s4, after s6, 3d
+    section Decisions
+    S5 layout-dependent reads            :s5, after s4, 5d
+    S7 Intl                              :s7, after s4, 3d
+```

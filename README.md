@@ -27,6 +27,55 @@ Measure the checker against the PDF/UA-1 section of the
 cargo run --release -p a11y-pdf-check --example corpus -- path/to/veraPDF-corpus/PDF_UA-1
 ```
 
+## Scripts
+
+`a11y-pdf render --scripts` runs the document's JavaScript before styling and layout,
+with QuickJS (through [rquickjs](https://github.com/DelSkayn/rquickjs)) and a minimal
+DOM. Scripts are off by default; the library runs them only when
+`RenderOptions::scripts` is set, and only when built with the `scripts` feature (on in
+the CLI). Layout is not known while scripts run: geometry reads as 0.
+
+What scripts can reach:
+
+- The document: its nodes, attributes, styles and style sheets (including the text of
+  sheets linked from the document), through the DOM. Nothing else of the process: the
+  native functions behind the DOM are not visible to the page, and they check every
+  node id they are given.
+- No network, no file system, no `fetch`, `XMLHttpRequest`, workers or modules.
+  External scripts, style sheets and images load like any resource of the document:
+  relative paths and `file:` URLs, inside `--root` when it is given.
+
+Limits (`ScriptOptions`; a script that reaches one is stopped or refused, the error is
+reported, and rendering goes on with the document as the scripts left it):
+
+| Limit | Default |
+| --- | --- |
+| Time for scripts, events and timers together | 5 s |
+| JavaScript heap | 64 MiB |
+| Timers and animation frames after the scripts | 10,000 |
+| Nodes the scripts may add to the document | 500,000 |
+| Text and attribute bytes the scripts may add | 64 MiB |
+| Depth of the document tree (also without scripts) | 512 |
+
+Deeper markup is attached at the deepest allowed level, as browsers' parsers do;
+a script that would nest deeper gets a `HierarchyRequestError`. Uncaught exceptions,
+unhandled promise rejections and a failure of the engine itself are reported as
+script errors.
+
+Security notes:
+
+- QuickJS is a C engine. It is fuzzed here (`tools/script-fuzz`) and its memory is
+  capped, but a bug in it is a memory-safety bug in the renderer's process. For
+  documents you do not trust, run each render in its own process (the CLI) with an
+  operating-system sandbox or container, a CPU and memory limit, and `--root`.
+- `--root` matters with or without scripts: without it, a document can name any file
+  the process can read (an image, a style sheet) and have it in the output.
+- The time limit stops JavaScript, not layout. Layout has its own guards (the depth
+  limit; budgets for balancing columns and for laying out table cells and flex and
+  grid items again at each width they are measured at, past which they are sized
+  less exactly), but a hostile document can still take seconds, or ask for thousands
+  of pages: keep a wall-clock timeout and an output size limit around the process.
+
 ## Repository conventions
 
 - [`AGENTS.md`](AGENTS.md) — rules for agents (`CLAUDE.md` symlinks to it).
