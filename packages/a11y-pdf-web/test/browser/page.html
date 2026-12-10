@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<title>a11y-pdf-web in a browser</title>
+<script type="module">
+  import { createRenderer, createWorkerRenderer } from "../../index.js";
+
+  const html = `<!doctype html><html lang="en"><head><title>Browser</title>
+    <link rel="stylesheet" href="style.css"></head><body><h1>From the browser</h1>
+    <p id="out"></p><script>out.textContent = "scripted";<\/script></body></html>`;
+  const summary = ({ pdf, report }) => ({
+    head: new TextDecoder().decode(pdf.subarray(0, 5)),
+    size: pdf.length,
+    pdfUa: report.pdfUa,
+    rounds: report.rounds,
+    unloadedStylesheets: report.unloadedStylesheets,
+    scriptErrors: report.scriptErrors,
+  });
+  try {
+    const options = { baseUrl: new URL("./", location.href).href, scripts: true };
+    const main = await createRenderer();
+    const onMain = summary(await main.render(html, options));
+    const worker = createWorkerRenderer();
+    const inWorker = summary(await worker.render(html, options));
+    worker.terminate();
+    window.result = { onMain, inWorker };
+  } catch (e) {
+    window.result = { error: String(e?.stack ?? e) };
+  }
+</script>

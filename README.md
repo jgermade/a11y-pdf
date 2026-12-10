@@ -96,8 +96,15 @@ Security notes:
 ## WebAssembly
 
 The renderer, the checker and the model build for `wasm32-unknown-unknown`, scripts
-included (QuickJS is C: the build needs clang). `tools/wasm-check` is a minimal module
-around the renderer, without `wasm-bindgen`, and a Node runner:
+included (QuickJS is C: the build needs clang).
+
+[`packages/a11y-pdf-web`](packages/a11y-pdf-web/README.md) is the web package: an ES
+module for browsers (main thread or a worker) and Node, with types. It loads the fonts
+on the first render instead of bundling them, and fetches the resources a document
+links to between renders. Not published yet.
+
+`tools/wasm-check` is a minimal module around the renderer, without `wasm-bindgen`, and
+a Node runner:
 
 ```bash
 tools/wasm-check/run.sh   # build, render on Node and natively, compare the PDFs

@@ -65,6 +65,15 @@ name = "a11y-pdf-testkit"
 version = "0.2.1"
 
 [[package]]
+name = "a11y-pdf-wasm"
+version = "0.2.1"
+dependencies = [
+ "a11y-pdf-render",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "ab_glyph_rasterizer"
 version = "0.1.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"

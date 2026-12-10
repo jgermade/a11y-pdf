@@ -11,7 +11,6 @@ use std::collections::HashMap;
 use std::num::NonZeroU32;
 use std::sync::Arc;
 
-use a11y_pdf_fonts::Generic;
 use krilla::color::rgb;
 use krilla::configure::{Accessibility, ConfigurationBuilder, ValidationError};
 use krilla::error::KrillaError;
@@ -2147,7 +2146,7 @@ fn render_html_in(html: &str, options: &RenderOptions) -> Result<RenderOutput, S
         if !images.contains_key(&src) && !unloaded_images.contains(&src) {
             let decoded = match crate::style::properties::parse_gradient_url(&src) {
                 Some(g) => Some(LoadedImage::Gradient(g)),
-                None => load(&src).and_then(decode_image),
+                None => load(&src).and_then(|d| decode_image_with(d, &fonts)),
             };
             match decoded {
                 Some(image) => {
@@ -2165,7 +2164,10 @@ fn render_html_in(html: &str, options: &RenderOptions) -> Result<RenderOutput, S
         {
             let c = b.style.color;
             let style = format!("color:rgba({},{},{},{})", c.r, c.g, c.b, c.a);
-            if let Some(svg) = decode_svg(doc.document.to_xml(node, &style).as_bytes()) {
+            if let Some(svg) = decode_svg(
+                doc.document.to_xml(node, &style).as_bytes(),
+                fonts.svg_fonts(),
+            ) {
                 images.insert(inline_svg_key(node), LoadedImage::Svg(svg));
             }
         }
@@ -2199,6 +2201,7 @@ fn render_html_in(html: &str, options: &RenderOptions) -> Result<RenderOutput, S
         }
     }
     layout_margin_boxes(&doc, &mut tree, &mut layout, &mut text, &layout_options);
+    layout.unfonted = std::mem::take(&mut text.unfonted);
     let missing_glyphs = missing_glyphs(&layout);
     let out = write_pdf(
         &doc,
@@ -2257,10 +2260,17 @@ fn margin_box_images(doc: &StyledDocument) -> Vec<String> {
     out
 }
 
-/// Decodes a PNG, JPEG, GIF or WebP image.
+/// Decodes a PNG, JPEG, GIF, WebP or SVG image (text in SVG drawn with the bundled
+/// fonts).
 pub fn decode_image(data: Vec<u8>) -> Option<LoadedImage> {
+    static BUNDLED: std::sync::OnceLock<FontDb> = std::sync::OnceLock::new();
+    decode_image_with(data, BUNDLED.get_or_init(FontDb::new))
+}
+
+/// [`decode_image`], with text in SVG drawn with `fonts`.
+fn decode_image_with(data: Vec<u8>, fonts: &FontDb) -> Option<LoadedImage> {
     if is_svg(&data) {
-        return decode_svg(&data).map(LoadedImage::Svg);
+        return decode_svg(&data, fonts.svg_fonts()).map(LoadedImage::Svg);
     }
     let kind = match data.get(..12)? {
         [0x89, b'P', b'N', b'G', ..] => 0,
@@ -2318,27 +2328,10 @@ fn is_svg(data: &[u8]) -> bool {
     head.starts_with('<') && head.contains("<svg")
 }
 
-/// Parses an SVG image. Text in it is drawn with the bundled fonts.
-fn decode_svg(data: &[u8]) -> Option<Arc<usvg::Tree>> {
-    static FONTS: std::sync::OnceLock<Arc<usvg::fontdb::Database>> = std::sync::OnceLock::new();
-    let fontdb = FONTS.get_or_init(|| {
-        let mut db = usvg::fontdb::Database::new();
-        for font in a11y_pdf_fonts::bundled() {
-            db.load_font_source(usvg::fontdb::Source::Binary(Arc::new(font.data)));
-        }
-        for generic in [Generic::Serif, Generic::SansSerif, Generic::Monospace] {
-            if let Some(family) = a11y_pdf_fonts::families_for(generic).first() {
-                match generic {
-                    Generic::Serif => db.set_serif_family(*family),
-                    Generic::SansSerif => db.set_sans_serif_family(*family),
-                    Generic::Monospace => db.set_monospace_family(*family),
-                }
-            }
-        }
-        Arc::new(db)
-    });
+/// Parses an SVG image; text in it is drawn with `fonts`.
+fn decode_svg(data: &[u8], fonts: Arc<usvg::fontdb::Database>) -> Option<Arc<usvg::Tree>> {
     let options = usvg::Options {
-        fontdb: fontdb.clone(),
+        fontdb: fonts,
         ..usvg::Options::default()
     };
     crate::with_large_stack(|| usvg::Tree::from_data(data, &options).ok().map(Arc::new))
@@ -2369,6 +2362,11 @@ pub(crate) fn missing_glyphs(layout: &PagedLayout) -> Vec<char> {
     for page in &layout.pages {
         for f in &page.fragments {
             walk(f, &mut out);
+        }
+    }
+    for &c in &layout.unfonted {
+        if !out.contains(&c) {
+            out.push(c);
         }
     }
     out

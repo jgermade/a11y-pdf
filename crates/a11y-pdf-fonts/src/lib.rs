@@ -32,6 +32,7 @@ pub struct BundledFont {
     pub data: &'static [u8],
 }
 
+#[cfg(any(feature = "noto", feature = "dejavu"))]
 macro_rules! fonts {
     ($dir:literal, $family:literal, $generic:expr, [$($file:literal),+]) => {
         [$(BundledFont {

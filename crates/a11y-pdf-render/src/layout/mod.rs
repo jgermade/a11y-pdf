@@ -187,6 +187,9 @@ pub struct PagedLayout {
     /// with their rectangles from the table's border box as laid out in one piece:
     /// their backgrounds are painted in the cell (CSS 2.1, section 17.5.1).
     pub cell_layers: HashMap<BoxId, Vec<(BoxId, Rect)>>,
+    /// Characters that no font could lay out (none was added, or none matched): they
+    /// are not drawn. Set from [`crate::text::TextContext`] by the caller.
+    pub unfonted: Vec<char>,
 }
 
 /// The trial layouts that balancing columns may make in a document (see
@@ -292,6 +295,7 @@ fn layout_document_in(
         running: Vec::new(),
         footnote_calls,
         cell_layers: std::mem::take(&mut engine.cell_layers),
+        unfonted: engine.text.unfonted.clone(),
     };
     // The columns of containers laid out apart, where the containers are now.
     let stashed = std::mem::take(&mut engine.stashed_regions);

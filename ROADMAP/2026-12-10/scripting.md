@@ -269,3 +269,40 @@ gantt
     S5 layout-dependent reads            :s5, 2026-12-11, 5d
     S7 Intl                              :s7, 2026-12-11, 3d
 ```
+
+## Update after the web package
+
+The web package (`packages/a11y-pdf-web`, module `crates/a11y-pdf-wasm`) is built and
+tested; it is not published (`"private": true`) until the release decides its name.
+Choices made:
+
+- **Fonts on demand**: the module has no fonts (8.2 MiB, 2.8 MiB gzipped); the Noto
+  TTF files load on the first render (2.25 MiB gzipped), or the caller's fonts. TTF,
+  not WOFF2: no build tool and no decoding; WOFF2 would save an estimated 15–20% of
+  the transfer over gzip (not measured: no WOFF2 encoder here).
+- **Resources between renders**: the renderer loads synchronously, so the package
+  renders, fetches what was asked for, and renders again (at most 4 rounds).
+- **No `wasm-bindgen`**: plain exports and JSON, an ES module with `index.d.ts`, and a
+  module worker.
+
+| Phase | State |
+| --- | --- |
+| S1–S4, S6 | done |
+| Web package (bindings, fonts on demand, worker) | done (not published) |
+| Publishing the package (name, npm, versioning with the crates) | next, with a release |
+| S5 layout-dependent reads (two passes) | to decide |
+| S7 Intl (number and date formatting by locale) | to decide |
+
+```mermaid
+gantt
+    title Scripting track (after the web package)
+    dateFormat YYYY-MM-DD
+    section Done
+    S1-S4, S6                            :done, s1, 2026-12-10, 1d
+    Web package                          :done, w1, 2026-12-10, 1d
+    section Next
+    Publish with a release               :p1, 2026-12-11, 2d
+    section Decisions
+    S5 layout-dependent reads            :s5, after p1, 5d
+    S7 Intl                              :s7, after p1, 3d
+```

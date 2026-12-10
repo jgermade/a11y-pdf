@@ -1,0 +1,22 @@
+[package]
+name = "a11y-pdf-wasm"
+description = "The WebAssembly module of the a11y-pdf web package: the renderer with scripts, fonts supplied by the host"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# No bundled fonts: the JavaScript package loads them on demand.
+a11y-pdf-render = { path = "../a11y-pdf-render", default-features = false, features = ["scripts"] }
+serde.workspace = true
+serde_json.workspace = true
+
+# Not the workspace lints: exporting functions to the host takes `unsafe` attributes.
+[lints.rust]
+missing_docs = "warn"

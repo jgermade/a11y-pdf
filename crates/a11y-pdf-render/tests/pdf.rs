@@ -133,3 +133,19 @@ fn transforms_that_compose_out_of_range_do_not_break_the_render() {
     ));
     assert_eq!(out.pages, 1);
 }
+
+#[test]
+fn text_without_any_font_is_reported() {
+    // A build without bundled fonts and none added: the text cannot be drawn, and the
+    // PDF must not claim PDF/UA.
+    let out = render_html(
+        "<!doctype html><html lang=en><title>T</title><p>Text</p>",
+        &RenderOptions {
+            fonts: Some(a11y_pdf_render::text::FontDb::empty()),
+            ..RenderOptions::default()
+        },
+    )
+    .expect("render");
+    assert_eq!(out.missing_glyphs, ['T', 'e', 'x', 't']);
+    assert!(!out.pdf_ua);
+}
