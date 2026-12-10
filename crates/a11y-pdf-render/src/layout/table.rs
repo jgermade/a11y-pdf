@@ -7,6 +7,8 @@
 //! border that meets it and cells overlap on their shared lines; row-group and column
 //! backgrounds are not painted; a row taller than a page is split between lines.
 
+use std::collections::HashMap;
+
 use super::pieces::{Piece, bottom_of};
 use super::{
     BreakInside, Edges, Engine, Flow, Fragment, FragmentKind, Open, Rect, border_widths,
@@ -800,6 +802,86 @@ impl Engine<'_> {
                 c.translate(0.0, offset);
             }
             f.rect.height = height;
+        }
+
+        // The column groups, columns and row groups over each cell, for their
+        // backgrounds: columns as wide as their cells and as tall as the rows, row
+        // groups as wide as the rows and as tall as their own.
+        let columns = col_x.len().saturating_sub(1);
+        if columns > 0 && rows > 0 {
+            let head = border.top + padding.top;
+            let gap = if collapse { 0.0 } else { vs };
+            let column = |col: usize| {
+                cell_box(&Cell {
+                    id,
+                    row: 0,
+                    col: col.min(columns - 1),
+                    rows: 1,
+                    cols: 1,
+                })
+            };
+            // From the left of the first column's cells to the right of the last's.
+            let span = |first: usize, n: usize| -> (f32, f32) {
+                let (l, _) = column(first);
+                let (r, w) = column(first + n.max(1) - 1);
+                (l - x, r + w - l)
+            };
+            // From the top of the first row to the bottom of the last.
+            let band = |first: usize, last: usize| -> (f32, f32) {
+                let top = head + row_top[first] + gap;
+                (top, head + row_top[last + 1] - top)
+            };
+            let rect = |(l, w): (f32, f32), (t, h): (f32, f32)| Rect {
+                x: l,
+                y: t,
+                width: w.max(0.0),
+                height: h.max(0.0),
+            };
+            // (Column groups: as wide as all their columns.)
+            let mut groups: HashMap<BoxId, (usize, usize)> = HashMap::new();
+            for &(first, n, c) in &grid.column_boxes {
+                if let Some(g) = self.tree.get(c).parent
+                    && self.tree.get(g).kind == BoxKind::TableColumnGroup
+                {
+                    let e = groups.entry(g).or_insert((first, first + n));
+                    e.0 = e.0.min(first);
+                    e.1 = e.1.max(first + n);
+                }
+            }
+            // The rows of each row group.
+            let mut sections: HashMap<BoxId, (usize, usize)> = HashMap::new();
+            for (r, &row) in grid.rows.iter().enumerate() {
+                if let Some(g) = self.tree.get(row).parent
+                    && self.tree.get(g).kind == BoxKind::TableRowGroup
+                {
+                    let e = sections.entry(g).or_insert((r, r));
+                    e.1 = e.1.max(r);
+                }
+            }
+            let all_rows = band(0, rows - 1);
+            for cell in &grid.cells {
+                let mut parts = Vec::new();
+                for &(first, n, c) in &grid.column_boxes {
+                    if cell.col < first || cell.col >= first + n {
+                        continue;
+                    }
+                    if let Some(g) = self.tree.get(c).parent
+                        && let Some(&(a, b)) = groups.get(&g)
+                    {
+                        parts.push((g, rect(span(a, b - a), all_rows)));
+                    }
+                    parts.push((c, rect(span(first, n), all_rows)));
+                }
+                if let Some(&row) = grid.rows.get(cell.row)
+                    && let Some(g) = self.tree.get(row).parent
+                    && let Some(&(a, b)) = sections.get(&g)
+                {
+                    parts.push((g, rect(span(0, columns), band(a, b))));
+                }
+                if !parts.is_empty() {
+                    self.cell_layers.insert(cell.id, parts);
+                }
+            }
         }
 
         // Pieces: rows joined by row-spanning cells, with their row fragments.

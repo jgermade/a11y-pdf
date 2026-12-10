@@ -1578,6 +1578,8 @@ pub struct LinearGradient {
     pub direction: GradientDirection,
     /// Color stops, with their positions on the gradient line when given.
     pub stops: Vec<(Rgba, Option<LengthPercentage>)>,
+    /// `repeating-linear-gradient()`: the stops repeat along the gradient line.
+    pub repeating: bool,
 }
 
 /// The image of the bottom background layer and how it is laid out.
@@ -1613,7 +1615,7 @@ fn rest_of_layers(input: &mut Parser<'_>) {
     while input.next().is_ok() {}
 }
 
-/// `background-image`: the first layer, a `url()` or a `linear-gradient()`; other
+/// `background-image`: the first layer, a `url()` or a (`repeating-`)`linear-gradient()`; other
 /// gradients give no image.
 fn background_image<'i>(
     input: &mut Parser<'i>,
@@ -1630,6 +1632,11 @@ fn background_image<'i>(
         Token::Function(f) if f.eq_ignore_ascii_case("linear-gradient") => Some(
             BackgroundImage::Linear(input.parse_nested_block(|i| linear_gradient(i, ctx))?),
         ),
+        Token::Function(f) if f.eq_ignore_ascii_case("repeating-linear-gradient") => {
+            let mut g = input.parse_nested_block(|i| linear_gradient(i, ctx))?;
+            g.repeating = true;
+            Some(BackgroundImage::Linear(g))
+        }
         Token::Function(f) if f.to_ascii_lowercase().ends_with("gradient") => {
             input.parse_nested_block(|i| {
                 rest_of_layers(i);
@@ -1708,7 +1715,11 @@ fn linear_gradient<'i>(input: &mut Parser<'i>, ctx: &ComputeContext) -> PResult<
     if stops.len() < 2 {
         return err();
     }
-    Ok(LinearGradient { direction, stops })
+    Ok(LinearGradient {
+        direction,
+        stops,
+        repeating: false,
+    })
 }
 
 fn background_repeat<'i>(

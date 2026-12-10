@@ -581,3 +581,23 @@ fn cascade_layers() {
     assert_eq!(style(&s, "c").width, px(9.0));
     assert_eq!(style(&s, "d").width, px(4.0));
 }
+
+#[test]
+fn repeating_gradients_and_logical_insets() {
+    let s = styled(
+        "<div id=g style='background: repeating-linear-gradient(lime, lime 20px, blue 20px, blue 40px)'></div>\
+         <div id=i style='position: absolute; inset-block-start: 5px; inset-inline-end: 6px; inset-inline: 1px 2px'></div>\
+         <div id=b style='position: absolute; inset-block: 7px'></div>",
+    );
+    use a11y_pdf_render::style::properties::BackgroundImage;
+    let Some(BackgroundImage::Linear(g)) = &style(&s, "g").background_image else {
+        panic!("a gradient");
+    };
+    assert!(g.repeating);
+    assert_eq!(g.stops.len(), 4);
+    let i = style(&s, "i");
+    assert_eq!(i.top, px(5.0));
+    assert_eq!((i.left.clone(), i.right.clone()), (px(1.0), px(2.0)));
+    let b = style(&s, "b");
+    assert_eq!((b.top.clone(), b.bottom.clone()), (px(7.0), px(7.0)));
+}

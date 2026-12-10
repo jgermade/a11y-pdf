@@ -166,6 +166,9 @@ fn write(
         canvas_box: None,
         page_index: 0,
         slices: background_slices(tree, &layout.pages),
+        table_slices: table_slices(tree, &layout.pages),
+        cell_layers: layout.cell_layers.clone(),
+        table_stack: Vec::new(),
         transformed: HashMap::new(),
         paged_transforms: paged_transforms(tree, &layout.pages),
         page_tops: layout.pages.iter().map(|p| p.geometry.margin_top).collect(),
@@ -509,6 +512,53 @@ fn background_slices(
     out
 }
 
+/// The fragments of the tables whose columns, column groups or row groups have a
+/// background, as [`background_slices`] gives them.
+fn table_slices(
+    tree: &BoxTree,
+    pages: &[crate::layout::Page],
+) -> HashMap<BoxId, Vec<(usize, f32, f32, f32)>> {
+    fn walk(
+        tree: &BoxTree,
+        f: &Fragment,
+        page: usize,
+        out: &mut HashMap<BoxId, Vec<(usize, f32, f32, f32)>>,
+    ) {
+        let b = tree.get(f.id);
+        if matches!(f.kind, FragmentKind::Box) && !f.repeated && b.kind == BoxKind::Table {
+            let decorated = b.children.iter().any(|&c| {
+                let k = tree.get(c);
+                matches!(
+                    k.kind,
+                    BoxKind::TableColumn | BoxKind::TableColumnGroup | BoxKind::TableRowGroup
+                ) && (has_background(&k.style)
+                    || k.children
+                        .iter()
+                        .any(|&g| has_background(&tree.get(g).style)))
+            });
+            if decorated {
+                let r = f.rect;
+                out.entry(f.id)
+                    .or_default()
+                    .push((page, r.x, r.y, r.height));
+            }
+        }
+        for c in &f.children {
+            walk(tree, c, page, out);
+        }
+    }
+    fn has_background(s: &ComputedStyle) -> bool {
+        s.background_color.a > 0.0 || s.background_image.is_some()
+    }
+    let mut out = HashMap::new();
+    for (i, p) in pages.iter().enumerate() {
+        for f in &p.fragments {
+            walk(tree, f, i, &mut out);
+        }
+    }
+    out
+}
+
 /// What a background layer draws: a decoded image or a gradient.
 #[derive(Clone, Copy)]
 enum BackgroundSource<'a> {
@@ -714,10 +764,34 @@ fn paint_linear_gradient(
         }
     };
     let (first, last) = (g.stops[0].0, g.stops[n - 1].0);
-    band(surface, -far, pos[0], fill(first));
-    for k in 0..n - 1 {
+    // A repeating gradient repeats its stops, from the first to the last, over the
+    // whole line (CSS Images 3, section 3.6).
+    let period = pos[n - 1] - pos[0];
+    let repeats: Vec<f32> = if g.repeating && period > 0.01 {
+        let from = ((-far - pos[0]) / period).floor() as i64;
+        let to = ((far + len - pos[0]) / period).ceil() as i64;
+        if to - from > 100_000 {
+            Vec::new()
+        } else {
+            (from..=to).map(|k| k as f32 * period).collect()
+        }
+    } else {
+        Vec::new()
+    };
+    if repeats.is_empty() {
+        band(surface, -far, pos[0], fill(first));
+    }
+    let segments = (0..n - 1).flat_map(|k| {
+        let shifts = if repeats.is_empty() {
+            vec![0.0]
+        } else {
+            repeats.clone()
+        };
+        shifts.into_iter().map(move |d| (k, d))
+    });
+    for (k, shift) in segments {
         let (c0, c1) = (g.stops[k].0, g.stops[k + 1].0);
-        let (p0, p1) = (pos[k], pos[k + 1]);
+        let (p0, p1) = (pos[k] + shift, pos[k + 1] + shift);
         if c0 == c1 || p1 - p0 < 0.01 {
             band(surface, p0, p1, fill(c0));
             continue;
@@ -748,7 +822,9 @@ fn paint_linear_gradient(
             },
         );
     }
-    band(surface, pos[n - 1], far + len, fill(last));
+    if repeats.is_empty() {
+        band(surface, pos[n - 1], far + len, fill(last));
+    }
     surface.pop();
 }
 
@@ -781,6 +857,15 @@ struct Painter<'a, 't> {
     /// The fragments of sliced boxes with a background image, in order: their page,
     /// position and height (the image is positioned over the whole box).
     slices: HashMap<BoxId, Vec<(usize, f32, f32, f32)>>,
+    /// The fragments of tables with columns or row groups that have backgrounds, the
+    /// same way.
+    table_slices: HashMap<BoxId, Vec<(usize, f32, f32, f32)>>,
+    /// See [`PagedLayout::cell_layers`].
+    cell_layers: HashMap<BoxId, Vec<(BoxId, crate::layout::Rect)>>,
+    /// The fragments (without children) of the table, row group and row being
+    /// painted, outermost first: the backgrounds of row groups and rows are painted
+    /// in their cells.
+    table_stack: Vec<Fragment>,
     /// The fragments on this page of each box with a transform to paint.
     transformed: HashMap<BoxId, Vec<crate::layout::Rect>>,
     /// The fragments on every page (page index, rect) of each box with a transform
@@ -1436,13 +1521,26 @@ impl Painter<'_, '_> {
                         };
                         let (x0, y0) = (snap(c.x), snap(c.y));
                         let (x1, y1) = (snap(c.x + c.width), snap(c.y + c.height));
-                        fill_rect(surface, x0, y0, x1 - x0, y1 - y0, s.background_color);
-                        self.paint_box_image(surface, deco, cb_width);
+                        // Row groups and rows are painted in their cells.
+                        if !matches!(b.kind, BoxKind::TableRow | BoxKind::TableRowGroup) {
+                            if b.kind == BoxKind::TableCell {
+                                let of = |k: BoxKind| {
+                                    self.table_stack
+                                        .iter()
+                                        .rev()
+                                        .find(|t| self.tree.get(t.id).kind == k)
+                                };
+                                let (table, row) = (of(BoxKind::Table), of(BoxKind::TableRow));
+                                self.paint_cell_layers(surface, f, cb_width, table, row);
+                            }
+                            fill_rect(surface, x0, y0, x1 - x0, y1 - y0, s.background_color);
+                            self.paint_box_image(surface, deco, cb_width, None);
+                        }
                     }
                     if b.kind == BoxKind::Table && s.border_collapse == BorderCollapse::Collapse {
                         // Collapsed borders go over every background of the table.
-                        self.paint_table_parts(surface, f, false);
-                        self.paint_table_parts(surface, f, true);
+                        self.paint_table_parts(surface, f, f, None, false);
+                        self.paint_table_parts(surface, f, f, None, true);
                     }
                     // The top border leaves a gap for the rendered legend.
                     let gap = self.legend_gap(f, r).and_then(|(x, w)| {
@@ -1519,10 +1617,29 @@ impl Painter<'_, '_> {
             surface.push_clip_path(path, &krilla::paint::FillRule::NonZero);
             self.applied_clips.push(f.id);
         }
+        let part = matches!(f.kind, FragmentKind::Box)
+            && matches!(
+                b.kind,
+                BoxKind::Table | BoxKind::TableRowGroup | BoxKind::TableRow
+            );
+        if part {
+            self.table_stack.push(Fragment {
+                id: f.id,
+                rect: f.rect,
+                kind: FragmentKind::Box,
+                children: Vec::new(),
+                continues_before: f.continues_before,
+                continues_after: f.continues_after,
+                repeated: f.repeated,
+            });
+        }
         for c in &f.children {
             if self.layer(c).is_none() {
                 self.paint(surface, c, f.rect.width);
             }
+        }
+        if part {
+            self.table_stack.pop();
         }
         if clip.is_some() {
             surface.pop();
@@ -1576,7 +1693,15 @@ impl Painter<'_, '_> {
 
     /// Backgrounds (`borders` false) or borders of the rows and cells of a table with
     /// collapsed borders.
-    fn paint_table_parts(&self, surface: &mut Surface, f: &Fragment, borders: bool) {
+    /// `table` is the table's fragment and `row` the row `f` is in.
+    fn paint_table_parts(
+        &self,
+        surface: &mut Surface,
+        f: &Fragment,
+        table: &Fragment,
+        row: Option<&Fragment>,
+        borders: bool,
+    ) {
         for c in &f.children {
             let b = self.tree.get(c.id);
             if !matches!(c.kind, FragmentKind::Box)
@@ -1590,7 +1715,10 @@ impl Painter<'_, '_> {
             if b.style.visibility == Visibility::Visible {
                 if borders {
                     self.paint_borders(surface, c);
-                } else {
+                } else if b.kind == BoxKind::TableCell {
+                    // Row groups and rows are painted in their cells, over the
+                    // columns.
+                    self.paint_cell_layers(surface, c, f.rect.width, Some(table), row);
                     let r = c.rect;
                     fill_rect(
                         surface,
@@ -1600,9 +1728,15 @@ impl Painter<'_, '_> {
                         r.height,
                         b.style.background_color,
                     );
+                    self.paint_box_image(surface, c, f.rect.width, None);
                 }
             }
-            self.paint_table_parts(surface, c, borders);
+            let row = if b.kind == BoxKind::TableRow {
+                Some(c)
+            } else {
+                row
+            };
+            self.paint_table_parts(surface, c, table, row, borders);
         }
     }
 
@@ -1631,7 +1765,65 @@ impl Painter<'_, '_> {
 
     /// The background image of a box fragment: positioned in the padding box (of the
     /// whole box when it is sliced across fragments) and drawn over the border box.
-    fn paint_box_image(&self, surface: &mut Surface, f: &Fragment, cb_width: f32) {
+    /// The backgrounds of the column groups, columns, row groups and row over cell
+    /// fragment `f`, in that order, painted in it (CSS 2.1, section 17.5.1).
+    /// `table` and `row` are the fragments of its table and row it is painted in.
+    fn paint_cell_layers(
+        &self,
+        surface: &mut Surface,
+        f: &Fragment,
+        cb_width: f32,
+        table: Option<&Fragment>,
+        row: Option<&Fragment>,
+    ) {
+        let r = f.rect;
+        let clip = [r.x, r.y, r.width, r.height];
+        if let Some(parts) = self.cell_layers.get(&f.id)
+            && let Some(table) = table
+        {
+            // The table as laid out in one piece, from its fragments.
+            let mut top = table.rect.y;
+            if let Some(list) = self.table_slices.get(&table.id)
+                && let Some(at) = list.iter().position(|&(p, x, y, _)| {
+                    p == self.page_index
+                        && (x - table.rect.x).abs() < 0.01
+                        && (y - table.rect.y).abs() < 0.01
+                })
+            {
+                top -= list[..at].iter().map(|p| p.3).sum::<f32>();
+            }
+            for &(id, rect) in parts {
+                let s = &self.tree.get(id).style;
+                if s.visibility != Visibility::Visible {
+                    continue;
+                }
+                fill_rect(surface, r.x, r.y, r.width, r.height, s.background_color);
+                if let Some(layer) = s.background_layer()
+                    && let Some(image) = background_source(&layer, self.images)
+                {
+                    let area = [table.rect.x + rect.x, top + rect.y, rect.width, rect.height];
+                    paint_background_image(surface, image, &layer, area, clip);
+                }
+            }
+        }
+        if let Some(part) = row
+            && self.tree.get(part.id).style.visibility == Visibility::Visible
+        {
+            let s = &self.tree.get(part.id).style;
+            fill_rect(surface, r.x, r.y, r.width, r.height, s.background_color);
+            self.paint_box_image(surface, part, cb_width, Some(r));
+        }
+    }
+
+    /// The background image of fragment `f`, positioned over the whole box when it is
+    /// sliced, and painted over its border box or `clip`.
+    fn paint_box_image(
+        &self,
+        surface: &mut Surface,
+        f: &Fragment,
+        cb_width: f32,
+        clip: Option<crate::layout::Rect>,
+    ) {
         let s = &self.tree.get(f.id).style;
         let Some(layer) = s.background_layer() else {
             return;
@@ -1672,7 +1864,8 @@ impl Painter<'_, '_> {
             ),
         };
         let area = [r.x + l, y + t, r.width - l - rr, height - t - b];
-        paint_background_image(surface, image, &layer, area, [r.x, r.y, r.width, r.height]);
+        let c = clip.unwrap_or(r);
+        paint_background_image(surface, image, &layer, area, [c.x, c.y, c.width, c.height]);
     }
 
     fn paint_borders(&self, surface: &mut Surface, f: &Fragment) {

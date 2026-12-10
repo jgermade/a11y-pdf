@@ -167,6 +167,10 @@ pub struct PagedLayout {
     pub running: Vec<(usize, BoxId)>,
     /// Footnotes (their boxes) by the page of their call, in document order.
     pub footnote_calls: Vec<(usize, BoxId)>,
+    /// The column groups, columns and row groups over each table cell, in that order,
+    /// with their rectangles from the table's border box as laid out in one piece:
+    /// their backgrounds are painted in the cell (CSS 2.1, section 17.5.1).
+    pub cell_layers: HashMap<BoxId, Vec<(BoxId, Rect)>>,
 }
 
 /// Lays out a styled document and its box tree into pages.
@@ -188,6 +192,7 @@ pub fn layout_document(
         stashed_regions: HashMap::new(),
         flex_static: HashMap::new(),
         grid_areas: HashMap::new(),
+        cell_layers: HashMap::new(),
         slices: HashMap::new(),
         pending_marker: None,
         slice_used: HashMap::new(),
@@ -248,6 +253,7 @@ pub fn layout_document(
         pages,
         running: Vec::new(),
         footnote_calls,
+        cell_layers: std::mem::take(&mut engine.cell_layers),
     };
     // The columns of containers laid out apart, where the containers are now.
     let stashed = std::mem::take(&mut engine.stashed_regions);
@@ -1462,6 +1468,8 @@ struct Engine<'a> {
     /// grid lines are not all `auto`, from the container's border box (CSS Grid Layout
     /// 1, section 9.1): its containing block when the container is.
     grid_areas: HashMap<BoxId, Rect>,
+    /// See [`PagedLayout::cell_layers`].
+    cell_layers: HashMap<BoxId, Vec<(BoxId, Rect)>>,
     /// Boxes split around spanners, in the column set being laid out.
     slices: HashMap<BoxId, multicol::Slice>,
     /// An outside list marker with no line of its own (its list item starts with a
