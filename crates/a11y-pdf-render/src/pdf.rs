@@ -483,13 +483,17 @@ fn background_slices(
     tree: &BoxTree,
     pages: &[crate::layout::Page],
 ) -> HashMap<BoxId, Vec<(usize, f32, f32, f32)>> {
+    // (Not inside repeated copies, of table headers and footers: each is whole.)
     fn walk(
         tree: &BoxTree,
         f: &Fragment,
         page: usize,
         out: &mut HashMap<BoxId, Vec<(usize, f32, f32, f32)>>,
     ) {
-        if matches!(f.kind, FragmentKind::Box) && !f.repeated {
+        if f.repeated {
+            return;
+        }
+        if matches!(f.kind, FragmentKind::Box) {
             let s = &tree.get(f.id).style;
             if s.background_image.is_some() && s.box_decoration_break != BoxDecorationBreak::Clone {
                 let r = f.rect;

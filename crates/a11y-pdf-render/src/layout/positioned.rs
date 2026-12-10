@@ -1147,7 +1147,14 @@ impl Engine<'_> {
         while let Some(a) = cur {
             let style = &self.tree.get(a).style;
             if a == root {
-                return positioned || self.makes_containing_block(id, style);
+                // (A row group has no fragments: a copy of its row is one of it.)
+                let group = self
+                    .tree
+                    .get(a)
+                    .parent
+                    .filter(|&g| self.tree.get(g).kind == BoxKind::TableRowGroup)
+                    .is_some_and(|g| self.makes_containing_block(id, &self.tree.get(g).style));
+                return positioned || self.makes_containing_block(id, style) || group;
             }
             positioned |= self.makes_containing_block(id, style);
             cur = self.tree.get(a).parent;
@@ -1155,10 +1162,9 @@ impl Engine<'_> {
         false
     }
 
-    /// The containing block of an absolutely positioned box: the padding box of its
+    /// The containing block of absolutely positioned box `id`: the padding box of its
     /// nearest positioned ancestor that has a fragment (from its first fragment, as tall
-    /// as all of them), or the page area of the first page.
-    /// The containing block of absolutely positioned box `id` with its page, and where
+    /// as all of them), or the page area of the first page; with its page, and where
     /// its box starts (see [`Anchor::top`]). `placeholder` is where its placeholder is.
     fn containing_block(
         &self,

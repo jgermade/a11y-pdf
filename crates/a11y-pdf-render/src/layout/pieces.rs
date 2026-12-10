@@ -642,7 +642,7 @@ impl Engine<'_> {
                 lead = 0.0;
             }
             if flow.limit.is_finite() {
-                self.push_forced_breaks(flow, &mut piece, flow.y + gap);
+                self.push_forced_breaks(flow, &mut piece, flow.y + gap, header_h, footer_h);
             }
             // Pieces kept together by avoided breaks between them go to the next page
             // together when they do not fit here but fit there.
@@ -1050,10 +1050,18 @@ impl Engine<'_> {
     /// Forced breaks between the boxes inside the items of a piece about to be placed
     /// at `top`: the content after each break moves down to the start of the next
     /// fragmentainer. A box of auto height grows with it; one of fixed height keeps its
-    /// height, the moved content overflowing it.
-    fn push_forced_breaks(&self, flow: &Flow, piece: &mut Piece, top: f32) {
-        let page = flow.next_page_height(self.page_rules).max(1.0);
-        let limit = flow.limit;
+    /// height, the moved content overflowing it. The repeated header (`header_h`) and footer (`footer_h`) of a table take room
+    /// in every fragmentainer.
+    fn push_forced_breaks(
+        &self,
+        flow: &Flow,
+        piece: &mut Piece,
+        top: f32,
+        header_h: f32,
+        footer_h: f32,
+    ) {
+        let page = (flow.next_page_height(self.page_rules) - header_h - footer_h).max(1.0);
+        let limit = flow.limit - footer_h;
         let boundary = |y: f32| {
             if y <= limit + 0.01 {
                 limit
