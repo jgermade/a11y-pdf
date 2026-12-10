@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<title>Shadow DOM and custom elements in wasm</title>
+<style>x-card { display: block; margin: 1em 0 }</style>
+<h1>Cards</h1>
+<x-card title="First"><p>Light content of the first card.</p></x-card>
+<x-card title="Second"><p>Light content of the second card.</p></x-card>
+<div id="decl"><template shadowrootmode="open"><style>:host { color: #155724 }</style>
+<p>From a declarative shadow root, then: <slot></slot></p></template>slotted text.</div>
+<p id="out"></p>
+<script>
+  class Card extends HTMLElement {
+    static observedAttributes = ["title"];
+    constructor() {
+      super();
+      this.attachShadow({ mode: "open" }).innerHTML =
+        "<style>:host { border: 1px solid #333; padding: 4pt } h2 { margin: 0 }</style><h2></h2><slot></slot>";
+    }
+    attributeChangedCallback(name, old, value) { this.shadowRoot.querySelector("h2").textContent = value; }
+  }
+  customElements.define("x-card", Card);
+  const cards = document.querySelectorAll("x-card");
+  out.textContent = `${cards.length} cards; ${new Date(0).toISOString()}; ${JSON.stringify({ a: [1, 2] })}; ` +
+    `${[3, 1, 2].sort().join()}; ${(0.1 + 0.2).toFixed(2)}; ${"ä".normalize("NFD").length}`;
+  if (cards.length !== 2 || cards[0].shadowRoot.querySelector("h2").textContent !== "First")
+    console.error("custom elements did not upgrade");
+</script>

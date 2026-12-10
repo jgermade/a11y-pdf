@@ -1,0 +1,16 @@
+[package]
+name = "script-fuzz"
+description = "Renders documents changed at random by a seeded script, to find crashes and slow cases in the scripting and the renderer"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+a11y-pdf-render = { path = "../../crates/a11y-pdf-render", features = ["scripts"] }
+clap = { version = "4", features = ["derive"] }
+
+[lints]
+workspace = true

@@ -1,6 +1,6 @@
 //! The font database: the bundled fonts, `@font-face` fonts and font fallback.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use a11y_pdf_fonts::{BundledFont, Generic};
 use cssparser::{Parser, Token};
@@ -35,6 +35,12 @@ pub struct FontDb {
     pub(crate) cx: FontContext,
     /// The bundled family names, used as the fallback list after every font stack.
     fallback: Vec<String>,
+    /// The families serving each generic family, in preference order.
+    generics: Vec<(Generic, String)>,
+    /// Every font file added (shared with the collection), for the SVG text renderer.
+    files: Vec<Blob<u8>>,
+    /// The font database for SVG text, made when first needed after a change.
+    svg: Arc<OnceLock<Arc<usvg::fontdb::Database>>>,
 }
 
 impl Default for FontDb {
@@ -73,22 +79,104 @@ impl FontDb {
                 source_cache: SourceCache::default(),
             },
             fallback: Vec::new(),
+            generics: Vec::new(),
+            files: Vec::new(),
+            svg: Arc::default(),
         }
     }
 
     fn add_bundled(&mut self, font: &BundledFont) {
         let data = Blob::new(Arc::new(font.data));
-        self.cx.collection.register_fonts(data, None);
-        if !self.fallback.iter().any(|f| f == font.family) {
-            self.fallback.push(font.family.to_owned());
+        self.cx.collection.register_fonts(data.clone(), None);
+        self.files.push(data);
+        self.svg = Arc::default();
+        self.serve(font.generic, font.family);
+    }
+
+    /// Makes `family` serve `generic` (after the families already serving it) and the
+    /// fallback list.
+    fn serve(&mut self, generic: Generic, family: &str) {
+        if !self.fallback.iter().any(|f| f == family) {
+            self.fallback.push(family.to_owned());
         }
+        if !self
+            .generics
+            .iter()
+            .any(|(g, f)| *g == generic && f == family)
+        {
+            self.generics.push((generic, family.to_owned()));
+            self.svg = Arc::default();
+        }
+    }
+
+    /// The fonts for text in SVG images: the same files, with the generic families
+    /// mapped to the first family serving each.
+    pub(crate) fn svg_fonts(&self) -> Arc<usvg::fontdb::Database> {
+        self.svg
+            .get_or_init(|| {
+                let mut db = usvg::fontdb::Database::new();
+                for file in &self.files {
+                    db.load_font_source(usvg::fontdb::Source::Binary(Arc::new(file.clone())));
+                }
+                let first = |generic: Generic| {
+                    self.generics
+                        .iter()
+                        .find(|(g, _)| *g == generic)
+                        .map(|(_, f)| f.clone())
+                };
+                if let Some(f) = first(Generic::Serif) {
+                    db.set_serif_family(f);
+                }
+                if let Some(f) = first(Generic::SansSerif) {
+                    db.set_sans_serif_family(f);
+                }
+                if let Some(f) = first(Generic::Monospace) {
+                    db.set_monospace_family(f);
+                }
+                Arc::new(db)
+            })
+            .clone()
+    }
+
+    /// Adds a TrueType, OpenType, WOFF or WOFF2 font that serves a generic family, as
+    /// the bundled fonts do: CSS `serif`, `sans-serif` or `monospace` (and the generic
+    /// families mapped to them) use it, and every font stack falls back to it. For a
+    /// build without bundled fonts (WebAssembly pages that load their own), call it for
+    /// each face before rendering; the first family added for a generic family is the
+    /// one it means. Returns the family names it was registered under; empty if the
+    /// data is not a supported font.
+    pub fn add_generic_font(&mut self, data: Vec<u8>, generic: Generic) -> Vec<String> {
+        let data = match font_format(&data) {
+            Some(FontFormat::Sfnt) => data,
+            Some(FontFormat::Woff) => match decode_woff(&data, wuff::decompress_woff1) {
+                Some(sfnt) => sfnt,
+                None => return Vec::new(),
+            },
+            Some(FontFormat::Woff2) => match decode_woff(&data, wuff::decompress_woff2) {
+                Some(sfnt) => sfnt,
+                None => return Vec::new(),
+            },
+            None => return Vec::new(),
+        };
+        let names = self.add_font(data, None, None, None);
+        for name in &names {
+            self.serve(generic, name);
+        }
+        self.set_generics();
+        names
     }
 
     /// Maps the CSS generic families to the bundled families.
     fn set_generics(&mut self) {
         let ids = |db: &mut Self, generic: Generic| {
-            a11y_pdf_fonts::families_for(generic)
-                .into_iter()
+            let names: Vec<String> = db
+                .generics
+                .iter()
+                .filter(|(g, _)| *g == generic)
+                .map(|(_, f)| f.clone())
+                .collect();
+            names
+                .iter()
                 .filter_map(|name| db.cx.collection.family_id(name))
                 .collect::<Vec<_>>()
         };
@@ -145,10 +233,12 @@ impl FontDb {
             }),
             ..Default::default()
         };
-        let added = self
-            .cx
-            .collection
-            .register_fonts(Blob::from(data), Some(info));
+        let blob = Blob::from(data);
+        let added = self.cx.collection.register_fonts(blob.clone(), Some(info));
+        if !added.is_empty() {
+            self.files.push(blob);
+            self.svg = Arc::default();
+        }
         let mut names = Vec::new();
         for (id, _) in added {
             if let Some(name) = self.cx.collection.family_name(id)
@@ -249,7 +339,8 @@ impl FontDb {
         names
     }
 
-    /// The bundled family names, in fallback order.
+    /// The bundled family names and those added with
+    /// [`FontDb::add_generic_font`], in fallback order.
     pub fn fallback_families(&self) -> &[String] {
         &self.fallback
     }

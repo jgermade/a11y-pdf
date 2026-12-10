@@ -27,6 +27,13 @@ jobs:
         with:
           targets: wasm32-unknown-unknown
       - run: cargo build --locked --target wasm32-unknown-unknown -p a11y-pdf-model -p a11y-pdf-check -p a11y-pdf-render
+      # With scripts: QuickJS is C, built with the runner's clang. Renders on Node and
+      # checks the PDFs are the same as native ones.
+      - run: tools/wasm-check/run.sh
+      # The web package: its module (fonts loaded at run time) and the Node tests.
+      - run: packages/a11y-pdf-web/build.sh
+      - run: npm test
+        working-directory: packages/a11y-pdf-web
 
   wpt:
     runs-on: ubuntu-latest

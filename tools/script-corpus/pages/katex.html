@@ -1,0 +1,19 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>KaTeX</title>
+<link rel="stylesheet" href="katex.min.css">
+<script src="katex.min.js"></script>
+</head>
+<body>
+<h1>Mathematics with KaTeX</h1>
+<p>Energy: <span id="energy"></span></p>
+<p id="sum"></p>
+<script>
+  katex.render("E = mc^2 + \\frac{a}{b}", document.getElementById("energy"));
+  document.getElementById("sum").innerHTML = katex.renderToString("\\sum_{i=1}^n i^2", { displayMode: true });
+  if (document.querySelectorAll(".katex").length !== 2) console.error("KaTeX did not render");
+</script>
+</body>
+</html>

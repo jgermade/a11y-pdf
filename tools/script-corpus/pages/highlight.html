@@ -1,0 +1,22 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>highlight.js</title>
+<link rel="stylesheet" href="github.min.css">
+<script src="highlight.min.js"></script>
+</head>
+<body>
+<h1>Code with highlight.js</h1>
+<pre><code class="language-javascript">const total = items.reduce((sum, item) =&gt; sum + item.price, 0);
+function format(value) {
+  return value.toFixed(2);
+}</code></pre>
+<script>
+  hljs.highlightAll();
+  addEventListener("load", () => {
+    if (!document.querySelector(".hljs-keyword")) console.error("highlight.js did not highlight");
+  });
+</script>
+</body>
+</html>

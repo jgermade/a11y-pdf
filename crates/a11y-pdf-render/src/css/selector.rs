@@ -139,7 +139,13 @@ impl ToCss for PseudoElement {
     }
 }
 
-impl selectors::parser::PseudoElement for PseudoElement {}
+impl selectors::parser::PseudoElement for PseudoElement {
+    /// `::slotted(x)::before` and friends: the tree-abiding pseudo-elements of a slotted
+    /// element.
+    fn valid_after_slotted(&self) -> bool {
+        matches!(self, Self::Before | Self::After | Self::Marker)
+    }
+}
 
 /// The selector implementation of this engine.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -174,6 +180,14 @@ impl<'i> selectors::Parser<'i> for SelectorParser {
     }
 
     fn parse_nth_child_of(&self) -> bool {
+        true
+    }
+
+    fn parse_slotted(&self) -> bool {
+        true
+    }
+
+    fn parse_host(&self) -> bool {
         true
     }
 
@@ -236,6 +250,42 @@ pub fn parse_selector_list<'i>(
     SelectorList::parse(&SelectorParser, input, ParseRelative::No)
 }
 
+/// The elements below `root` (not `root` itself) that a selector list matches, in
+/// document order, as `querySelectorAll` finds them; `None` for an invalid list.
+pub fn select_all(doc: &Document, root: NodeId, selectors: &str) -> Option<Vec<NodeId>> {
+    let mut parser = CssParser::new(selectors);
+    let list = parser.parse_entirely(parse_selector_list).ok()?;
+    let mut caches = SelectorCaches::default();
+    let host = doc.containing_shadow_host(root);
+    Some(
+        doc.descendants(root)
+            .skip(1)
+            .filter(|&id| doc.element(id).is_some())
+            .filter(|&id| {
+                let e = ElementRef { doc, id };
+                list.slice()
+                    .iter()
+                    .any(|s| e.matches_in(s, &mut caches, host, false))
+            })
+            .collect(),
+    )
+}
+
+/// Whether element `id` matches a selector list; `None` for an invalid list.
+pub fn element_matches(doc: &Document, id: NodeId, selectors: &str) -> Option<bool> {
+    let mut parser = CssParser::new(selectors);
+    let list = parser.parse_entirely(parse_selector_list).ok()?;
+    let mut caches = SelectorCaches::default();
+    doc.element(id)?;
+    let e = ElementRef { doc, id };
+    let host = doc.containing_shadow_host(id);
+    Some(
+        list.slice()
+            .iter()
+            .any(|s| e.matches_in(s, &mut caches, host, false)),
+    )
+}
+
 /// An element of a [`Document`] as seen by the selector engine.
 #[derive(Clone, Copy)]
 pub struct ElementRef<'a> {
@@ -289,7 +339,9 @@ impl<'a> ElementRef<'a> {
             {
                 return Some(l);
             }
-            cur = self.doc.node(id).parent;
+            // (Inherited through the flat tree: slotted content takes the shadow
+            // tree's language, a shadow tree its host's.)
+            cur = self.doc.flat_parent(id);
         }
         None
     }
@@ -297,6 +349,19 @@ impl<'a> ElementRef<'a> {
     /// Whether the selector matches this element (or, for a selector ending in a
     /// pseudo-element, whether it matches that pseudo-element of this element).
     pub fn matches(&self, selector: &Selector<Impl>, caches: &mut SelectorCaches) -> bool {
+        self.matches_in(selector, caches, None, false)
+    }
+
+    /// Whether the selector matches, for a rule of the shadow tree of `host` (`None`:
+    /// of the document). `featureless`: the element is that host, seen from inside its
+    /// shadow tree, where only `:host` selectors match it (CSS Scoping 1, section 3.1).
+    pub fn matches_in(
+        &self,
+        selector: &Selector<Impl>,
+        caches: &mut SelectorCaches,
+        host: Option<NodeId>,
+        featureless: bool,
+    ) -> bool {
         let mode = if selector.has_pseudo_element() {
             MatchingMode::ForStatelessPseudoElement
         } else {
@@ -310,7 +375,12 @@ impl<'a> ElementRef<'a> {
             NeedsSelectorFlags::No,
             MatchingForInvalidation::No,
         );
-        matches_selector(selector, 0, None, *self, &mut ctx)
+        let host = host.map(|id| ElementRef { doc: self.doc, id });
+        ctx.with_shadow_host(host, |ctx| {
+            ctx.with_featureless(featureless, |ctx| {
+                matches_selector(selector, 0, None, *self, ctx)
+            })
+        })
     }
 }
 
@@ -330,11 +400,22 @@ impl selectors::Element for ElementRef<'_> {
     }
 
     fn parent_node_is_shadow_root(&self) -> bool {
-        false
+        self.doc
+            .node(self.id)
+            .parent
+            .is_some_and(|p| self.doc.shadow(p).is_some())
     }
 
     fn containing_shadow_host(&self) -> Option<Self> {
-        None
+        self.doc
+            .containing_shadow_host(self.id)
+            .map(|id| ElementRef { doc: self.doc, id })
+    }
+
+    fn assigned_slot(&self) -> Option<Self> {
+        self.doc
+            .assigned_slot(self.id)
+            .map(|id| ElementRef { doc: self.doc, id })
     }
 
     fn is_pseudo_element(&self) -> bool {
@@ -433,7 +514,7 @@ impl selectors::Element for ElementRef<'_> {
     }
 
     fn is_html_slot_element(&self) -> bool {
-        false
+        self.data().is_html("slot")
     }
 
     fn has_id(&self, id: &CssString, case_sensitivity: CaseSensitivity) -> bool {

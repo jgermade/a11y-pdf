@@ -9,7 +9,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-a11y-pdf-render = { path = "../../crates/a11y-pdf-render" }
+a11y-pdf-render = { path = "../../crates/a11y-pdf-render", features = ["scripts"] }
 clap = { version = "4", features = ["derive"] }
 hayro = { version = "0.9", default-features = false }
 serde.workspace = true

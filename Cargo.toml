@@ -1,6 +1,8 @@
 [workspace]
 resolver = "3"
 members = ["crates/*", "tools/*"]
+# Scripts and pages, not a crate.
+exclude = ["tools/script-corpus"]
 
 [workspace.package]
 version = "0.2.1"
@@ -27,3 +29,12 @@ missing_docs = "warn"
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
+
+# For WebAssembly builds (`tools/wasm-check`): smaller code, no symbol names.
+[profile.wasm-release]
+inherits = "release"
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

@@ -1115,6 +1115,10 @@ impl<'a> Tagger<'a> {
 
     /// The children of a node in reading order, with the order of their first content.
     fn items(&mut self, n: usize) -> Vec<(Order, Node)> {
+        crate::with_stack(|| self.items_in(n))
+    }
+
+    fn items_in(&mut self, n: usize) -> Vec<(Order, Node)> {
         let mut items: Vec<(Order, Node)> = std::mem::take(&mut self.nodes[n].leaves)
             .into_iter()
             .map(|(o, id)| (o, Node::Leaf(id)))

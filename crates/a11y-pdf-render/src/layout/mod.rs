@@ -102,7 +102,7 @@ pub enum FragmentKind {
 }
 
 /// A piece of a box on one page.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct Fragment {
     /// The box.
     pub id: BoxId,
@@ -119,6 +119,22 @@ pub struct Fragment {
     /// Whether this is a repeated copy (a table header or footer on another page): it
     /// is painted as an artifact, since the original carries the content.
     pub repeated: bool,
+}
+
+// Written out rather than derived: a fragment tree is as deep as the boxes, and a
+// derived clone recurses on the current stack, which can run out on a deep page.
+impl Clone for Fragment {
+    fn clone(&self) -> Self {
+        crate::with_stack(|| Fragment {
+            id: self.id,
+            rect: self.rect,
+            kind: self.kind.clone(),
+            children: self.children.clone(),
+            continues_before: self.continues_before,
+            continues_after: self.continues_after,
+            repeated: self.repeated,
+        })
+    }
 }
 
 impl Fragment {
@@ -167,10 +183,35 @@ pub struct PagedLayout {
     pub running: Vec<(usize, BoxId)>,
     /// Footnotes (their boxes) by the page of their call, in document order.
     pub footnote_calls: Vec<(usize, BoxId)>,
+    /// The column groups, columns and row groups over each table cell, in that order,
+    /// with their rectangles from the table's border box as laid out in one piece:
+    /// their backgrounds are painted in the cell (CSS 2.1, section 17.5.1).
+    pub cell_layers: HashMap<BoxId, Vec<(BoxId, Rect)>>,
+    /// Characters that no font could lay out (none was added, or none matched): they
+    /// are not drawn. Set from [`crate::text::TextContext`] by the caller.
+    pub unfonted: Vec<char>,
 }
+
+/// The trial layouts that balancing columns may make in a document (see
+/// `Engine::balance_trials`).
+pub(crate) const BALANCE_TRIALS: usize = 2_000;
+
+/// See `Engine::box_layouts`: some seconds of layout. A document lays out each of its
+/// boxes a few times (more inside tables, flex and grid containers): a 460-page report
+/// with tables and flex rows takes about 47,000.
+pub(crate) const BOX_LAYOUTS: usize = 1_000_000;
 
 /// Lays out a styled document and its box tree into pages.
 pub fn layout_document(
+    doc: &StyledDocument,
+    tree: &BoxTree,
+    text: &mut TextContext,
+    options: &LayoutOptions,
+) -> PagedLayout {
+    crate::with_phase_stack(|| layout_document_in(doc, tree, text, options))
+}
+
+fn layout_document_in(
     doc: &StyledDocument,
     tree: &BoxTree,
     text: &mut TextContext,
@@ -183,10 +224,16 @@ pub fn layout_document(
         options,
         page_rules: &doc.page_rules,
         forced_width: HashMap::new(),
+        intrinsic: HashMap::new(),
+        balance_trials: BALANCE_TRIALS,
+        box_layouts: BOX_LAYOUTS,
+        spent_cells: HashMap::new(),
         forced_basis: HashMap::new(),
         positioned_basis: HashMap::new(),
         stashed_regions: HashMap::new(),
         flex_static: HashMap::new(),
+        grid_areas: HashMap::new(),
+        cell_layers: HashMap::new(),
         slices: HashMap::new(),
         pending_marker: None,
         slice_used: HashMap::new(),
@@ -247,6 +294,8 @@ pub fn layout_document(
         pages,
         running: Vec::new(),
         footnote_calls,
+        cell_layers: std::mem::take(&mut engine.cell_layers),
+        unfonted: engine.text.unfonted.clone(),
     };
     // The columns of containers laid out apart, where the containers are now.
     let stashed = std::mem::take(&mut engine.stashed_regions);
@@ -1443,6 +1492,22 @@ struct Engine<'a> {
     page_rules: &'a [PageRule],
     /// Border-box widths imposed on boxes (table cells get their column widths).
     forced_width: HashMap<BoxId, f32>,
+    /// The intrinsic content sizes of boxes, once measured: measuring lays out inline
+    /// blocks, which measure their own content, so without this nested inline blocks
+    /// and similar cost time exponential in their depth.
+    intrinsic: HashMap<BoxId, (f32, f32)>,
+    /// How many more trial layouts multi-column containers may make to balance their
+    /// columns. Each balancing bisects (some 20 trials), so nested containers multiply
+    /// them; once spent, columns are filled in order, unbalanced.
+    balance_trials: usize,
+    /// How many more block layouts may be made. Table cells and flex and grid items are
+    /// laid out apart from the flow at each width they are measured at, each time with
+    /// their whole subtree, so nested containers cost time exponential in their depth.
+    /// Once spent, such a box is laid out once more and that layout is reused, whatever
+    /// the width asked: the document still renders, sized less exactly.
+    box_layouts: usize,
+    /// Those layouts, once `box_layouts` is spent.
+    spent_cells: HashMap<BoxId, Fragment>,
     /// Content heights of boxes sized from outside (flexed and stretched flex items):
     /// the height percentages of their children refer to them.
     forced_basis: HashMap<BoxId, f32>,
@@ -1457,6 +1522,12 @@ struct Engine<'a> {
     /// to align its static position as if it were the sole flex item (CSS Flexbox 1,
     /// section 4.1).
     flex_static: HashMap<BoxId, (f32, f32)>,
+    /// The grid area of each absolutely positioned child of a grid container whose
+    /// grid lines are not all `auto`, from the container's border box (CSS Grid Layout
+    /// 1, section 9.1): its containing block when the container is.
+    grid_areas: HashMap<BoxId, Rect>,
+    /// See [`PagedLayout::cell_layers`].
+    cell_layers: HashMap<BoxId, Vec<(BoxId, Rect)>>,
     /// Boxes split around spanners, in the column set being laid out.
     slices: HashMap<BoxId, multicol::Slice>,
     /// An outside list marker with no line of its own (its list item starts with a
@@ -1735,6 +1806,15 @@ impl Engine<'_> {
 
     /// Min-content and max-content widths of a box's content box.
     fn intrinsic_content(&mut self, id: BoxId) -> (f32, f32) {
+        if let Some(&sizes) = self.intrinsic.get(&id) {
+            return sizes;
+        }
+        let sizes = self.intrinsic_content_uncached(id);
+        self.intrinsic.insert(id, sizes);
+        sizes
+    }
+
+    fn intrinsic_content_uncached(&mut self, id: BoxId) -> (f32, f32) {
         let (min, max) = self.intrinsic_content_of_children(id);
         let s = &self.tree.get(id).style;
         if !multicol::is_multicol(s) {
@@ -1802,6 +1882,10 @@ impl Engine<'_> {
 
     /// Min-content and max-content contributions of a box (margin box).
     pub(super) fn intrinsic_outer(&mut self, id: BoxId) -> (f32, f32) {
+        crate::with_stack(|| self.intrinsic_outer_in(id))
+    }
+
+    fn intrinsic_outer_in(&mut self, id: BoxId) -> (f32, f32) {
         let s = self.tree.get(id).style.clone();
         let border = border_widths(&s);
         let padding = paddings(&s, 0.0);
@@ -2463,6 +2547,19 @@ impl Engine<'_> {
     /// do not collapse margins with their children. `next` is the following sibling,
     /// for `break-after: avoid`.
     fn layout_block(
+        &mut self,
+        flow: &mut Flow,
+        id: BoxId,
+        cb_x: f32,
+        cb_width: f32,
+        bfc_root: bool,
+        next: Option<BoxId>,
+    ) {
+        self.box_layouts = self.box_layouts.saturating_sub(1);
+        crate::with_stack(|| self.layout_block_in(flow, id, cb_x, cb_width, bfc_root, next))
+    }
+
+    fn layout_block_in(
         &mut self,
         flow: &mut Flow,
         id: BoxId,

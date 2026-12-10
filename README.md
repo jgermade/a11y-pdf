@@ -27,6 +27,116 @@ Measure the checker against the PDF/UA-1 section of the
 cargo run --release -p a11y-pdf-check --example corpus -- path/to/veraPDF-corpus/PDF_UA-1
 ```
 
+## Scripts
+
+`a11y-pdf render --scripts` runs the document's JavaScript before styling and layout,
+with QuickJS (through [rquickjs](https://github.com/DelSkayn/rquickjs)) and a minimal
+DOM. Scripts are off by default; the library runs them only when
+`RenderOptions::scripts` is set, and only when built with the `scripts` feature (on in
+the CLI). Layout is not known while scripts run: geometry reads as 0.
+
+What scripts can reach:
+
+- The document: its nodes, attributes, styles and style sheets (including the text of
+  sheets linked from the document), through the DOM. Nothing else of the process: the
+  native functions behind the DOM are not visible to the page, and they check every
+  node id they are given.
+- No network, no file system, no `fetch`, `XMLHttpRequest`, workers or modules.
+  External scripts, style sheets and images load like any resource of the document:
+  relative paths and `file:` URLs, inside `--root` when it is given.
+
+Shadow DOM and custom elements:
+
+- Declarative shadow roots (`<template shadowrootmode="open|closed">`) attach while
+  parsing, with or without scripts; scripts can call `attachShadow()`.
+- Rendering follows the flat tree: a host shows its shadow tree, slots show the nodes
+  assigned to them by name (or their fallback content), and unassigned nodes are not
+  rendered. Inheritance, the structure tree, quotes and `lang` follow it too.
+- Styles are scoped: a shadow tree's sheets reach only that tree, plus `:host`,
+  `:host()` and `::slotted()` (with `::before`, `::after` and `::marker`). Between
+  trees, the outer tree's normal declarations win and the inner tree's `!important`
+  ones do.
+- `customElements` (`define`, `get`, `getName`, `whenDefined`, `upgrade`) with
+  constructors, `connectedCallback` and `attributeChangedCallback`.
+- Not supported: `::part()`, `:host-context()`, `:has-slotted`, manual slot assignment,
+  `adoptedStyleSheets`, `disconnectedCallback` and customized built-in elements.
+
+Limits (`ScriptOptions`; a script that reaches one is stopped or refused, the error is
+reported, and rendering goes on with the document as the scripts left it):
+
+| Limit | Default |
+| --- | --- |
+| Time for scripts, events and timers together | 5 s |
+| JavaScript heap | 64 MiB |
+| Timers and animation frames after the scripts | 10,000 |
+| Nodes the scripts may add to the document | 500,000 |
+| Text and attribute bytes the scripts may add | 64 MiB |
+| JavaScript stack | 1 MiB (512 KiB on wasm32) |
+| Depth of the document tree (also without scripts) | 512 (256 on wasm32) |
+
+Deeper markup is attached at the deepest allowed level, as browsers' parsers do;
+a script that would nest deeper gets a `HierarchyRequestError`. Uncaught exceptions,
+unhandled promise rejections and a failure of the engine itself are reported as
+script errors.
+
+Security notes:
+
+- QuickJS is a C engine. It is fuzzed here (`tools/script-fuzz`) and its memory is
+  capped, but a bug in it is a memory-safety bug in the renderer's process. For
+  documents you do not trust, run each render in its own process (the CLI) with an
+  operating-system sandbox or container, a CPU and memory limit, and `--root`.
+- `--root` matters with or without scripts: without it, a document can name any file
+  the process can read (an image, a style sheet) and have it in the output.
+- The time limit stops JavaScript, not layout. Layout has its own guards (the depth
+  limit; budgets for balancing columns and for laying out table cells and flex and
+  grid items again at each width they are measured at, past which they are sized
+  less exactly), but a hostile document can still take seconds, or ask for thousands
+  of pages: keep a wall-clock timeout and an output size limit around the process.
+
+## WebAssembly
+
+The renderer, the checker and the model build for `wasm32-unknown-unknown`, scripts
+included (QuickJS is C: the build needs clang).
+
+[`packages/a11y-pdf-web`](packages/a11y-pdf-web/README.md) is the web package: an ES
+module for browsers (main thread or a worker) and Node, with types. It loads the fonts
+on the first render instead of bundling them, and fetches the resources a document
+links to between renders. Not published yet.
+
+`tools/wasm-check` is a minimal module around the renderer, without `wasm-bindgen`, and
+a Node runner:
+
+```bash
+tools/wasm-check/run.sh   # build, render on Node and natively, compare the PDFs
+```
+
+The module imports three functions from `env`: `__rquickjs_host_now_us` (the clock
+QuickJS needs, microseconds since the epoch), and `a11y_load` / `a11y_load_into` (the
+resource loader); see `tools/wasm-check/src/lib.rs`. Its PDFs are byte for byte the
+same as native ones built with the same features. Differences from native builds:
+
+- **Time limit.** There is no clock on `wasm32-unknown-unknown`: by default the
+  scripts' time limit counts work (a deterministic budget of operations) instead of
+  time. Set `ScriptOptions::clock` to a host clock to limit wall time.
+- **Depth.** Documents nest at most 256 levels (512 natively), and the JavaScript
+  stack is 512 KiB (1 MiB natively): the stack of the engine that runs the module
+  (about 1 MB in V8) cannot grow. The module itself links a 16 MiB stack
+  (`tools/wasm-check/build.rs`): embedders need as much.
+- **Panics trap.** A bug that panics, which a native build reports as a script error
+  and carries on from, traps the module: make a new instance after a trap
+  (`tools/wasm-check` keeps the panic's message in its report for the host).
+
+Size and speed (`wasm-release` profile, measured on Node 22):
+
+| | Size | Gzipped |
+| --- | --- | --- |
+| With scripts | 12.5 MiB | 5.0 MiB |
+| Without scripts | 11.5 MiB | 4.7 MiB |
+
+Of that, 5.7 MiB are the bundled Noto fonts (the `noto` feature). The script corpus
+renders 1.4 to 1.8 times slower than natively once V8 has compiled the module, and 2
+to 3.5 times on the first render.
+
 ## Repository conventions
 
 - [`AGENTS.md`](AGENTS.md) — rules for agents (`CLAUDE.md` symlinks to it).

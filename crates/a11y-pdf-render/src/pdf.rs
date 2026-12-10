@@ -11,7 +11,6 @@ use std::collections::HashMap;
 use std::num::NonZeroU32;
 use std::sync::Arc;
 
-use a11y_pdf_fonts::Generic;
 use krilla::color::rgb;
 use krilla::configure::{Accessibility, ConfigurationBuilder, ValidationError};
 use krilla::error::KrillaError;
@@ -73,6 +72,15 @@ pub struct PdfOutput {
 /// PDF/UA-1; when `krilla`'s validator still rejects it, the PDF is written again without
 /// PDF/UA-1 and the reasons are added to the issues.
 pub fn write_pdf(
+    doc: &StyledDocument,
+    tree: &BoxTree,
+    layout: &PagedLayout,
+    options: &PdfOptions,
+) -> Result<PdfOutput, String> {
+    crate::with_phase_stack(|| write_pdf_in(doc, tree, layout, options))
+}
+
+fn write_pdf_in(
     doc: &StyledDocument,
     tree: &BoxTree,
     layout: &PagedLayout,
@@ -166,6 +174,9 @@ fn write(
         canvas_box: None,
         page_index: 0,
         slices: background_slices(tree, &layout.pages),
+        table_slices: table_slices(tree, &layout.pages),
+        cell_layers: layout.cell_layers.clone(),
+        table_stack: Vec::new(),
         transformed: HashMap::new(),
         paged_transforms: paged_transforms(tree, &layout.pages),
         page_tops: layout.pages.iter().map(|p| p.geometry.margin_top).collect(),
@@ -480,13 +491,17 @@ fn background_slices(
     tree: &BoxTree,
     pages: &[crate::layout::Page],
 ) -> HashMap<BoxId, Vec<(usize, f32, f32, f32)>> {
+    // (Not inside repeated copies, of table headers and footers: each is whole.)
     fn walk(
         tree: &BoxTree,
         f: &Fragment,
         page: usize,
         out: &mut HashMap<BoxId, Vec<(usize, f32, f32, f32)>>,
     ) {
-        if matches!(f.kind, FragmentKind::Box) && !f.repeated {
+        if f.repeated {
+            return;
+        }
+        if matches!(f.kind, FragmentKind::Box) {
             let s = &tree.get(f.id).style;
             if s.background_image.is_some() && s.box_decoration_break != BoxDecorationBreak::Clone {
                 let r = f.rect;
@@ -506,6 +521,53 @@ fn background_slices(
         }
     }
     out.retain(|_, v| v.len() > 1);
+    out
+}
+
+/// The fragments of the tables whose columns, column groups or row groups have a
+/// background, as [`background_slices`] gives them.
+fn table_slices(
+    tree: &BoxTree,
+    pages: &[crate::layout::Page],
+) -> HashMap<BoxId, Vec<(usize, f32, f32, f32)>> {
+    fn walk(
+        tree: &BoxTree,
+        f: &Fragment,
+        page: usize,
+        out: &mut HashMap<BoxId, Vec<(usize, f32, f32, f32)>>,
+    ) {
+        let b = tree.get(f.id);
+        if matches!(f.kind, FragmentKind::Box) && !f.repeated && b.kind == BoxKind::Table {
+            let decorated = b.children.iter().any(|&c| {
+                let k = tree.get(c);
+                matches!(
+                    k.kind,
+                    BoxKind::TableColumn | BoxKind::TableColumnGroup | BoxKind::TableRowGroup
+                ) && (has_background(&k.style)
+                    || k.children
+                        .iter()
+                        .any(|&g| has_background(&tree.get(g).style)))
+            });
+            if decorated {
+                let r = f.rect;
+                out.entry(f.id)
+                    .or_default()
+                    .push((page, r.x, r.y, r.height));
+            }
+        }
+        for c in &f.children {
+            walk(tree, c, page, out);
+        }
+    }
+    fn has_background(s: &ComputedStyle) -> bool {
+        s.background_color.a > 0.0 || s.background_image.is_some()
+    }
+    let mut out = HashMap::new();
+    for (i, p) in pages.iter().enumerate() {
+        for f in &p.fragments {
+            walk(tree, f, i, &mut out);
+        }
+    }
     out
 }
 
@@ -609,7 +671,9 @@ fn paint_background_image(
                     surface.draw_image(image.clone(), size);
                 }
                 BackgroundSource::Image(LoadedImage::Svg(tree)) => {
-                    surface.draw_svg(tree, size, SvgSettings::default());
+                    crate::with_large_stack(|| {
+                        surface.draw_svg(tree, size, SvgSettings::default())
+                    });
                 }
                 BackgroundSource::Image(LoadedImage::Gradient(g)) => {
                     paint_linear_gradient(surface, g, tw, th);
@@ -714,10 +778,34 @@ fn paint_linear_gradient(
         }
     };
     let (first, last) = (g.stops[0].0, g.stops[n - 1].0);
-    band(surface, -far, pos[0], fill(first));
-    for k in 0..n - 1 {
+    // A repeating gradient repeats its stops, from the first to the last, over the
+    // whole line (CSS Images 3, section 3.6).
+    let period = pos[n - 1] - pos[0];
+    let repeats: Vec<f32> = if g.repeating && period > 0.01 {
+        let from = ((-far - pos[0]) / period).floor() as i64;
+        let to = ((far + len - pos[0]) / period).ceil() as i64;
+        if to - from > 100_000 {
+            Vec::new()
+        } else {
+            (from..=to).map(|k| k as f32 * period).collect()
+        }
+    } else {
+        Vec::new()
+    };
+    if repeats.is_empty() {
+        band(surface, -far, pos[0], fill(first));
+    }
+    let segments = (0..n - 1).flat_map(|k| {
+        let shifts = if repeats.is_empty() {
+            vec![0.0]
+        } else {
+            repeats.clone()
+        };
+        shifts.into_iter().map(move |d| (k, d))
+    });
+    for (k, shift) in segments {
         let (c0, c1) = (g.stops[k].0, g.stops[k + 1].0);
-        let (p0, p1) = (pos[k], pos[k + 1]);
+        let (p0, p1) = (pos[k] + shift, pos[k + 1] + shift);
         if c0 == c1 || p1 - p0 < 0.01 {
             band(surface, p0, p1, fill(c0));
             continue;
@@ -748,7 +836,9 @@ fn paint_linear_gradient(
             },
         );
     }
-    band(surface, pos[n - 1], far + len, fill(last));
+    if repeats.is_empty() {
+        band(surface, pos[n - 1], far + len, fill(last));
+    }
     surface.pop();
 }
 
@@ -781,6 +871,15 @@ struct Painter<'a, 't> {
     /// The fragments of sliced boxes with a background image, in order: their page,
     /// position and height (the image is positioned over the whole box).
     slices: HashMap<BoxId, Vec<(usize, f32, f32, f32)>>,
+    /// The fragments of tables with columns or row groups that have backgrounds, the
+    /// same way.
+    table_slices: HashMap<BoxId, Vec<(usize, f32, f32, f32)>>,
+    /// See [`PagedLayout::cell_layers`].
+    cell_layers: HashMap<BoxId, Vec<(BoxId, crate::layout::Rect)>>,
+    /// The fragments (without children) of the table, row group and row being
+    /// painted, outermost first: the backgrounds of row groups and rows are painted
+    /// in their cells.
+    table_stack: Vec<Fragment>,
     /// The fragments on this page of each box with a transform to paint.
     transformed: HashMap<BoxId, Vec<crate::layout::Rect>>,
     /// The fragments on every page (page index, rect) of each box with a transform
@@ -837,6 +936,25 @@ fn clip_path(s: &ComputedStyle, f: &Fragment) -> Option<krilla::geom::Path> {
     let mut pb = PathBuilder::new();
     pb.push_rect(KRect::from_xywh(x, y, w.max(0.001), h.max(0.001))?);
     pb.finish()
+}
+
+/// `t`, or no transform when it would take the current one out of range: nested
+/// transforms each of them finite (`scale(10)` a few dozen levels deep) can compose to
+/// one that overflows, and the PDF writer cannot place anything under it. Such a box
+/// would be too large to see; it is painted untransformed instead.
+fn bounded(surface: &Surface, t: &Transform) -> Transform {
+    // The current transform times `t` (`t` applies first).
+    let m = surface.ctm();
+    let composed = [
+        m.sx() * t.sx() + m.kx() * t.ky(),
+        m.ky() * t.sx() + m.sy() * t.ky(),
+        m.sx() * t.kx() + m.kx() * t.sy(),
+        m.ky() * t.kx() + m.sy() * t.sy(),
+        m.sx() * t.tx() + m.kx() * t.ty() + m.tx(),
+        m.ky() * t.tx() + m.sy() * t.ty() + m.ty(),
+    ];
+    let ok = composed.iter().all(|v| v.is_finite() && v.abs() < 1e12);
+    if ok { *t } else { Transform::identity() }
 }
 
 /// The transform of box style `s` for its fragment at `r`, if it has one to paint
@@ -1237,7 +1355,7 @@ impl Painter<'_, '_> {
                 cur = self.tree.get(a).parent;
             }
             for (a, t) in chain.iter().rev() {
-                surface.push_transform(t);
+                surface.push_transform(&bounded(surface, t));
                 self.applied.push(*a);
             }
             // The clips of the boxes around its containing block.
@@ -1333,7 +1451,7 @@ impl Painter<'_, '_> {
             .flatten();
         let transformed = transform.is_some();
         if let Some(t) = transform {
-            surface.push_transform(&t);
+            surface.push_transform(&bounded(surface, &t));
             self.applied.push(f.id);
         }
         let visible = s.visibility == Visibility::Visible;
@@ -1436,13 +1554,26 @@ impl Painter<'_, '_> {
                         };
                         let (x0, y0) = (snap(c.x), snap(c.y));
                         let (x1, y1) = (snap(c.x + c.width), snap(c.y + c.height));
-                        fill_rect(surface, x0, y0, x1 - x0, y1 - y0, s.background_color);
-                        self.paint_box_image(surface, deco, cb_width);
+                        // Row groups and rows are painted in their cells.
+                        if !matches!(b.kind, BoxKind::TableRow | BoxKind::TableRowGroup) {
+                            if b.kind == BoxKind::TableCell {
+                                let of = |k: BoxKind| {
+                                    self.table_stack
+                                        .iter()
+                                        .rev()
+                                        .find(|t| self.tree.get(t.id).kind == k)
+                                };
+                                let (table, row) = (of(BoxKind::Table), of(BoxKind::TableRow));
+                                self.paint_cell_layers(surface, f, cb_width, table, row);
+                            }
+                            fill_rect(surface, x0, y0, x1 - x0, y1 - y0, s.background_color);
+                            self.paint_box_image(surface, deco, cb_width, None);
+                        }
                     }
                     if b.kind == BoxKind::Table && s.border_collapse == BorderCollapse::Collapse {
                         // Collapsed borders go over every background of the table.
-                        self.paint_table_parts(surface, f, false);
-                        self.paint_table_parts(surface, f, true);
+                        self.paint_table_parts(surface, f, f, None, false);
+                        self.paint_table_parts(surface, f, f, None, true);
                     }
                     // The top border leaves a gap for the rendered legend.
                     let gap = self.legend_gap(f, r).and_then(|(x, w)| {
@@ -1493,7 +1624,9 @@ impl Painter<'_, '_> {
                         match image {
                             LoadedImage::Raster(image) => surface.draw_image(image.clone(), size),
                             LoadedImage::Svg(tree) => {
-                                surface.draw_svg(tree, size, SvgSettings::default());
+                                crate::with_large_stack(|| {
+                                    surface.draw_svg(tree, size, SvgSettings::default())
+                                });
                             }
                             LoadedImage::Gradient(g) => paint_linear_gradient(surface, g, w, h),
                         }
@@ -1519,10 +1652,29 @@ impl Painter<'_, '_> {
             surface.push_clip_path(path, &krilla::paint::FillRule::NonZero);
             self.applied_clips.push(f.id);
         }
+        let part = matches!(f.kind, FragmentKind::Box)
+            && matches!(
+                b.kind,
+                BoxKind::Table | BoxKind::TableRowGroup | BoxKind::TableRow
+            );
+        if part {
+            self.table_stack.push(Fragment {
+                id: f.id,
+                rect: f.rect,
+                kind: FragmentKind::Box,
+                children: Vec::new(),
+                continues_before: f.continues_before,
+                continues_after: f.continues_after,
+                repeated: f.repeated,
+            });
+        }
         for c in &f.children {
             if self.layer(c).is_none() {
                 self.paint(surface, c, f.rect.width);
             }
+        }
+        if part {
+            self.table_stack.pop();
         }
         if clip.is_some() {
             surface.pop();
@@ -1576,7 +1728,15 @@ impl Painter<'_, '_> {
 
     /// Backgrounds (`borders` false) or borders of the rows and cells of a table with
     /// collapsed borders.
-    fn paint_table_parts(&self, surface: &mut Surface, f: &Fragment, borders: bool) {
+    /// `table` is the table's fragment and `row` the row `f` is in.
+    fn paint_table_parts(
+        &self,
+        surface: &mut Surface,
+        f: &Fragment,
+        table: &Fragment,
+        row: Option<&Fragment>,
+        borders: bool,
+    ) {
         for c in &f.children {
             let b = self.tree.get(c.id);
             if !matches!(c.kind, FragmentKind::Box)
@@ -1590,7 +1750,10 @@ impl Painter<'_, '_> {
             if b.style.visibility == Visibility::Visible {
                 if borders {
                     self.paint_borders(surface, c);
-                } else {
+                } else if b.kind == BoxKind::TableCell {
+                    // Row groups and rows are painted in their cells, over the
+                    // columns.
+                    self.paint_cell_layers(surface, c, f.rect.width, Some(table), row);
                     let r = c.rect;
                     fill_rect(
                         surface,
@@ -1600,9 +1763,15 @@ impl Painter<'_, '_> {
                         r.height,
                         b.style.background_color,
                     );
+                    self.paint_box_image(surface, c, f.rect.width, None);
                 }
             }
-            self.paint_table_parts(surface, c, borders);
+            let row = if b.kind == BoxKind::TableRow {
+                Some(c)
+            } else {
+                row
+            };
+            self.paint_table_parts(surface, c, table, row, borders);
         }
     }
 
@@ -1631,7 +1800,65 @@ impl Painter<'_, '_> {
 
     /// The background image of a box fragment: positioned in the padding box (of the
     /// whole box when it is sliced across fragments) and drawn over the border box.
-    fn paint_box_image(&self, surface: &mut Surface, f: &Fragment, cb_width: f32) {
+    /// The backgrounds of the column groups, columns, row groups and row over cell
+    /// fragment `f`, in that order, painted in it (CSS 2.1, section 17.5.1).
+    /// `table` and `row` are the fragments of its table and row it is painted in.
+    fn paint_cell_layers(
+        &self,
+        surface: &mut Surface,
+        f: &Fragment,
+        cb_width: f32,
+        table: Option<&Fragment>,
+        row: Option<&Fragment>,
+    ) {
+        let r = f.rect;
+        let clip = [r.x, r.y, r.width, r.height];
+        if let Some(parts) = self.cell_layers.get(&f.id)
+            && let Some(table) = table
+        {
+            // The table as laid out in one piece, from its fragments.
+            let mut top = table.rect.y;
+            if let Some(list) = self.table_slices.get(&table.id)
+                && let Some(at) = list.iter().position(|&(p, x, y, _)| {
+                    p == self.page_index
+                        && (x - table.rect.x).abs() < 0.01
+                        && (y - table.rect.y).abs() < 0.01
+                })
+            {
+                top -= list[..at].iter().map(|p| p.3).sum::<f32>();
+            }
+            for &(id, rect) in parts {
+                let s = &self.tree.get(id).style;
+                if s.visibility != Visibility::Visible {
+                    continue;
+                }
+                fill_rect(surface, r.x, r.y, r.width, r.height, s.background_color);
+                if let Some(layer) = s.background_layer()
+                    && let Some(image) = background_source(&layer, self.images)
+                {
+                    let area = [table.rect.x + rect.x, top + rect.y, rect.width, rect.height];
+                    paint_background_image(surface, image, &layer, area, clip);
+                }
+            }
+        }
+        if let Some(part) = row
+            && self.tree.get(part.id).style.visibility == Visibility::Visible
+        {
+            let s = &self.tree.get(part.id).style;
+            fill_rect(surface, r.x, r.y, r.width, r.height, s.background_color);
+            self.paint_box_image(surface, part, cb_width, Some(r));
+        }
+    }
+
+    /// The background image of fragment `f`, positioned over the whole box when it is
+    /// sliced, and painted over its border box or `clip`.
+    fn paint_box_image(
+        &self,
+        surface: &mut Surface,
+        f: &Fragment,
+        cb_width: f32,
+        clip: Option<crate::layout::Rect>,
+    ) {
         let s = &self.tree.get(f.id).style;
         let Some(layer) = s.background_layer() else {
             return;
@@ -1672,7 +1899,8 @@ impl Painter<'_, '_> {
             ),
         };
         let area = [r.x + l, y + t, r.width - l - rr, height - t - b];
-        paint_background_image(surface, image, &layer, area, [r.x, r.y, r.width, r.height]);
+        let c = clip.unwrap_or(r);
+        paint_background_image(surface, image, &layer, area, [c.x, c.y, c.width, c.height]);
     }
 
     fn paint_borders(&self, surface: &mut Surface, f: &Fragment) {
@@ -1805,6 +2033,12 @@ pub struct RenderOptions<'a> {
     pub load: Option<&'a ResourceLoadFn<'a>>,
     /// Bundled and added fonts; [`FontDb::new`] when `None`.
     pub fonts: Option<FontDb>,
+    /// Run the document's inline scripts before styling it (off by default; needs the
+    /// `scripts` feature: see `crate::script`).
+    pub scripts: bool,
+    /// Limits for the scripts, and the clock they are measured with.
+    #[cfg(feature = "scripts")]
+    pub script_options: crate::script::ScriptOptions,
 }
 
 /// What [`render_html`] produced and what it could not use.
@@ -1826,11 +2060,43 @@ pub struct RenderOutput {
     pub pdf_ua: bool,
     /// Accessibility problems of the document.
     pub accessibility: Vec<AccessibilityIssue>,
+    /// Uncaught exceptions and other problems of the document's scripts, when they
+    /// were run.
+    pub script_errors: Vec<String>,
+}
+
+/// Parses the document and, when asked to, runs its scripts on it.
+fn parse_and_run_scripts(
+    html: &str,
+    options: &RenderOptions,
+    load: &dyn Fn(&str) -> Option<String>,
+) -> (crate::dom::Document, Vec<String>) {
+    if !options.scripts {
+        return (crate::dom::Document::parse(html), Vec::new());
+    }
+    #[cfg(feature = "scripts")]
+    {
+        let dom = crate::dom::Document::parse_with_scripting(html, true);
+        let (dom, report) = crate::script::run_scripts(dom, Some(load), &options.script_options);
+        (dom, report.errors)
+    }
+    #[cfg(not(feature = "scripts"))]
+    {
+        let _ = load;
+        (
+            crate::dom::Document::parse(html),
+            vec!["scripts were not run: built without the `scripts` feature".to_owned()],
+        )
+    }
 }
 
 /// Renders an HTML document to PDF: parse, style, build boxes, lay out into pages and
 /// write tagged PDF, as PDF/UA-1 when the document has no accessibility errors.
 pub fn render_html(html: &str, options: &RenderOptions) -> Result<RenderOutput, String> {
+    crate::with_phase_stack(|| render_html_in(html, options))
+}
+
+fn render_html_in(html: &str, options: &RenderOptions) -> Result<RenderOutput, String> {
     // `data:` URLs are decoded here; other URLs go to the caller's loader.
     let load = |url: &str| {
         if url
@@ -1849,7 +2115,8 @@ pub fn render_html(html: &str, options: &RenderOptions) -> Result<RenderOutput, 
         load: Some(&load_text),
         ..StyleOptions::default()
     };
-    let doc = style_document(crate::dom::Document::parse(html), &style_options);
+    let (dom, script_errors) = parse_and_run_scripts(html, options, &load_text);
+    let doc = style_document(dom, &style_options);
     let mut tree = crate::boxes::build_box_tree(&doc);
 
     let mut fonts = options.fonts.clone().unwrap_or_default();
@@ -1879,7 +2146,7 @@ pub fn render_html(html: &str, options: &RenderOptions) -> Result<RenderOutput, 
         if !images.contains_key(&src) && !unloaded_images.contains(&src) {
             let decoded = match crate::style::properties::parse_gradient_url(&src) {
                 Some(g) => Some(LoadedImage::Gradient(g)),
-                None => load(&src).and_then(decode_image),
+                None => load(&src).and_then(|d| decode_image_with(d, &fonts)),
             };
             match decoded {
                 Some(image) => {
@@ -1897,7 +2164,10 @@ pub fn render_html(html: &str, options: &RenderOptions) -> Result<RenderOutput, 
         {
             let c = b.style.color;
             let style = format!("color:rgba({},{},{},{})", c.r, c.g, c.b, c.a);
-            if let Some(svg) = decode_svg(doc.document.to_xml(node, &style).as_bytes()) {
+            if let Some(svg) = decode_svg(
+                doc.document.to_xml(node, &style).as_bytes(),
+                fonts.svg_fonts(),
+            ) {
                 images.insert(inline_svg_key(node), LoadedImage::Svg(svg));
             }
         }
@@ -1931,6 +2201,7 @@ pub fn render_html(html: &str, options: &RenderOptions) -> Result<RenderOutput, 
         }
     }
     layout_margin_boxes(&doc, &mut tree, &mut layout, &mut text, &layout_options);
+    layout.unfonted = std::mem::take(&mut text.unfonted);
     let missing_glyphs = missing_glyphs(&layout);
     let out = write_pdf(
         &doc,
@@ -1950,6 +2221,7 @@ pub fn render_html(html: &str, options: &RenderOptions) -> Result<RenderOutput, 
         fonts: font_faces,
         unloaded_images,
         unloaded_stylesheets: doc.diagnostics.unloaded_stylesheets.clone(),
+        script_errors,
     })
 }
 
@@ -1988,10 +2260,17 @@ fn margin_box_images(doc: &StyledDocument) -> Vec<String> {
     out
 }
 
-/// Decodes a PNG, JPEG, GIF or WebP image.
+/// Decodes a PNG, JPEG, GIF, WebP or SVG image (text in SVG drawn with the bundled
+/// fonts).
 pub fn decode_image(data: Vec<u8>) -> Option<LoadedImage> {
+    static BUNDLED: std::sync::OnceLock<FontDb> = std::sync::OnceLock::new();
+    decode_image_with(data, BUNDLED.get_or_init(FontDb::new))
+}
+
+/// [`decode_image`], with text in SVG drawn with `fonts`.
+fn decode_image_with(data: Vec<u8>, fonts: &FontDb) -> Option<LoadedImage> {
     if is_svg(&data) {
-        return decode_svg(&data).map(LoadedImage::Svg);
+        return decode_svg(&data, fonts.svg_fonts()).map(LoadedImage::Svg);
     }
     let kind = match data.get(..12)? {
         [0x89, b'P', b'N', b'G', ..] => 0,
@@ -2049,30 +2328,13 @@ fn is_svg(data: &[u8]) -> bool {
     head.starts_with('<') && head.contains("<svg")
 }
 
-/// Parses an SVG image. Text in it is drawn with the bundled fonts.
-fn decode_svg(data: &[u8]) -> Option<Arc<usvg::Tree>> {
-    static FONTS: std::sync::OnceLock<Arc<usvg::fontdb::Database>> = std::sync::OnceLock::new();
-    let fontdb = FONTS.get_or_init(|| {
-        let mut db = usvg::fontdb::Database::new();
-        for font in a11y_pdf_fonts::bundled() {
-            db.load_font_source(usvg::fontdb::Source::Binary(Arc::new(font.data)));
-        }
-        for generic in [Generic::Serif, Generic::SansSerif, Generic::Monospace] {
-            if let Some(family) = a11y_pdf_fonts::families_for(generic).first() {
-                match generic {
-                    Generic::Serif => db.set_serif_family(*family),
-                    Generic::SansSerif => db.set_sans_serif_family(*family),
-                    Generic::Monospace => db.set_monospace_family(*family),
-                }
-            }
-        }
-        Arc::new(db)
-    });
+/// Parses an SVG image; text in it is drawn with `fonts`.
+fn decode_svg(data: &[u8], fonts: Arc<usvg::fontdb::Database>) -> Option<Arc<usvg::Tree>> {
     let options = usvg::Options {
-        fontdb: fontdb.clone(),
+        fontdb: fonts,
         ..usvg::Options::default()
     };
-    usvg::Tree::from_data(data, &options).ok().map(Arc::new)
+    crate::with_large_stack(|| usvg::Tree::from_data(data, &options).ok().map(Arc::new))
 }
 
 /// The characters without a glyph in a laid-out document, without repeats.
@@ -2100,6 +2362,11 @@ pub(crate) fn missing_glyphs(layout: &PagedLayout) -> Vec<char> {
     for page in &layout.pages {
         for f in &page.fragments {
             walk(f, &mut out);
+        }
+    }
+    for &c in &layout.unfonted {
+        if !out.contains(&c) {
+            out.push(c);
         }
     }
     out

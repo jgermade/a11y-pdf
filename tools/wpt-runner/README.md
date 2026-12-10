@@ -17,7 +17,10 @@ cargo run --release -p wpt-runner        # run, compare with expectations.json
   margins). The test's own `@page` rules win over both.
 - Resources load from the checkout only (`/` is its root); network URLs do not load.
   The Ahem test font (`fonts/Ahem.ttf`) is installed, as WPT expects of a system font.
-- Suites: `css/css-page`, `css/css-break`, `css/css-content` and `css/css-multicol`
+- The tests' scripts run (the renderer's `scripts` option: QuickJS with a minimal DOM,
+  before styling and layout; geometry reads as 0). `--no-scripts` turns them off.
+  `common/` is fetched for the shared helpers (`reftest-wait.js` and others).
+- Suites: `css/css-page`, `css/css-break`, `css/css-content`, `css/css-multicol`, `css/css-shadow` and `shadow-dom`
   (`--suite` to choose). `css/css-gcpm` has no reftests. Many multicol and fragmentation
   tests are written for screen media: rendered as print (paged media), some results
   differ by design (for example, extra columns from forced breaks go to the next page).
@@ -40,3 +43,6 @@ cargo run --release -p wpt-runner -- --update
 - `--results <file>`: every result as JSON, with the reason of each failure.
 - `--artifacts <dir>`: the pages of failing tests and of their references as PNG files.
 - `--jobs <n>`, `--timeout <seconds>`.
+- `--no-scripts`: do not run the tests' scripts (the expectations assume they run).
+- `WPT_SCRIPT_ERRORS=1` (environment): print the uncaught exceptions of the tests'
+  scripts, by test, on standard error.

@@ -7,6 +7,8 @@
 //! border that meets it and cells overlap on their shared lines; row-group and column
 //! backgrounds are not painted; a row taller than a page is split between lines.
 
+use std::collections::HashMap;
+
 use super::pieces::{Piece, bottom_of};
 use super::{
     BreakInside, Edges, Engine, Flow, Fragment, FragmentKind, Open, Rect, border_widths,
@@ -429,6 +431,18 @@ impl Engine<'_> {
 
     /// Lays out a cell at a border-box width, unfragmented, with its top-left at 0.
     pub(super) fn layout_cell(&mut self, cell: BoxId, width: f32) -> Fragment {
+        if self.box_layouts > 0 {
+            return self.layout_cell_in(cell, width);
+        }
+        if let Some(f) = self.spent_cells.get(&cell) {
+            return f.clone();
+        }
+        let f = self.layout_cell_in(cell, width);
+        self.spent_cells.insert(cell, f.clone());
+        f
+    }
+
+    fn layout_cell_in(&mut self, cell: BoxId, width: f32) -> Fragment {
         self.forced_width.insert(cell, width);
         let mut flow = Flow::unfragmented();
         self.layout_block(&mut flow, cell, 0.0, width, true, None);
@@ -471,6 +485,54 @@ impl Engine<'_> {
             .chain(group_start)
             .any(|c| avoid(tree.get(c).style.break_before));
         after || before
+    }
+
+    /// A forced break between rows `a` and `b` (CSS Fragmentation 3, section 3.1): by
+    /// `break-after` on `a`, its row group when `a` ends it, a cell of `a` or the last
+    /// box in a cell, or `break-before` on `b`, its group when it starts it, a cell of
+    /// `b` or the first box in a cell.
+    fn rows_forced_break(&self, flow: &Flow, a: BoxId, b: BoxId) -> Option<BreakBetween> {
+        let tree = self.tree;
+        let (ga, gb) = (tree.get(a).parent, tree.get(b).parent);
+        let mut values = Vec::new();
+        for (row, after) in [(a, true), (b, false)] {
+            let group = tree.get(row).parent.filter(|&g| {
+                tree.get(g).kind == BoxKind::TableRowGroup && ga != gb && {
+                    let rows = &tree.get(g).children;
+                    if after {
+                        rows.last() == Some(&row)
+                    } else {
+                        rows.first() == Some(&row)
+                    }
+                }
+            });
+            for c in group.into_iter().chain(self.row_edge_chain(row, after)) {
+                let s = &tree.get(c).style;
+                values.push(if after { s.break_after } else { s.break_before });
+            }
+        }
+        values.into_iter().find(|&v| flow.forces(v))
+    }
+
+    /// Row `row`, its cells and, in each, the chain of its first (or `last`) in-flow
+    /// block-level boxes: the boxes whose breaks propagate to the row's edge.
+    fn row_edge_chain(&self, row: BoxId, last: bool) -> Vec<BoxId> {
+        let in_flow = |b: BoxId| -> Option<BoxId> {
+            let mut c = self.tree.get(b).children.iter().copied().filter(|&c| {
+                let k = self.tree.get(c);
+                !k.is_out_of_flow() && !k.is_inline_level()
+            });
+            if last { c.next_back() } else { c.next() }
+        };
+        let mut out = vec![row];
+        for &cell in &self.tree.get(row).children {
+            let mut b = Some(cell);
+            while let Some(c) = b {
+                out.push(c);
+                b = in_flow(c);
+            }
+        }
+        out
     }
 
     /// The break before (or after) table `id`: its own, or a forced break of its first
@@ -802,6 +864,86 @@ impl Engine<'_> {
             f.rect.height = height;
         }
 
+        // The column groups, columns and row groups over each cell, for their
+        // backgrounds: columns as wide as their cells and as tall as the rows, row
+        // groups as wide as the rows and as tall as their own.
+        let columns = col_x.len().saturating_sub(1);
+        if columns > 0 && rows > 0 {
+            let head = border.top + padding.top;
+            let gap = if collapse { 0.0 } else { vs };
+            let column = |col: usize| {
+                cell_box(&Cell {
+                    id,
+                    row: 0,
+                    col: col.min(columns - 1),
+                    rows: 1,
+                    cols: 1,
+                })
+            };
+            // From the left of the first column's cells to the right of the last's.
+            let span = |first: usize, n: usize| -> (f32, f32) {
+                let (l, _) = column(first);
+                let (r, w) = column(first + n.max(1) - 1);
+                (l - x, r + w - l)
+            };
+            // From the top of the first row to the bottom of the last.
+            let band = |first: usize, last: usize| -> (f32, f32) {
+                let top = head + row_top[first] + gap;
+                (top, head + row_top[last + 1] - top)
+            };
+            let rect = |(l, w): (f32, f32), (t, h): (f32, f32)| Rect {
+                x: l,
+                y: t,
+                width: w.max(0.0),
+                height: h.max(0.0),
+            };
+            // (Column groups: as wide as all their columns.)
+            let mut groups: HashMap<BoxId, (usize, usize)> = HashMap::new();
+            for &(first, n, c) in &grid.column_boxes {
+                if let Some(g) = self.tree.get(c).parent
+                    && self.tree.get(g).kind == BoxKind::TableColumnGroup
+                {
+                    let e = groups.entry(g).or_insert((first, first + n));
+                    e.0 = e.0.min(first);
+                    e.1 = e.1.max(first + n);
+                }
+            }
+            // The rows of each row group.
+            let mut sections: HashMap<BoxId, (usize, usize)> = HashMap::new();
+            for (r, &row) in grid.rows.iter().enumerate() {
+                if let Some(g) = self.tree.get(row).parent
+                    && self.tree.get(g).kind == BoxKind::TableRowGroup
+                {
+                    let e = sections.entry(g).or_insert((r, r));
+                    e.1 = e.1.max(r);
+                }
+            }
+            let all_rows = band(0, rows - 1);
+            for cell in &grid.cells {
+                let mut parts = Vec::new();
+                for &(first, n, c) in &grid.column_boxes {
+                    if cell.col < first || cell.col >= first + n {
+                        continue;
+                    }
+                    if let Some(g) = self.tree.get(c).parent
+                        && let Some(&(a, b)) = groups.get(&g)
+                    {
+                        parts.push((g, rect(span(a, b - a), all_rows)));
+                    }
+                    parts.push((c, rect(span(first, n), all_rows)));
+                }
+                if let Some(&row) = grid.rows.get(cell.row)
+                    && let Some(g) = self.tree.get(row).parent
+                    && let Some(&(a, b)) = sections.get(&g)
+                {
+                    parts.push((g, rect(span(0, columns), band(a, b))));
+                }
+                if !parts.is_empty() {
+                    self.cell_layers.insert(cell.id, parts);
+                }
+            }
+        }
+
         // Pieces: rows joined by row-spanning cells, with their row fragments.
         let mut cells_by_row: Vec<Vec<Fragment>> = vec![Vec::new(); rows];
         let mut span_end = vec![0usize; rows];
@@ -825,7 +967,15 @@ impl Engine<'_> {
                 end = end.max(span_end[k]);
                 k += 1;
             }
-            let top = row_top[r];
+            // The border spacing above the rows of the body is a gap before them,
+            // dropped at the top of a fragmentainer; a header's or footer's, which are
+            // placed whole, stays in them.
+            let gap = if collapse || grid.sections[r] != Section::Body {
+                0.0
+            } else {
+                vs
+            };
+            let top = row_top[r] + gap;
             let mut fragments = Vec::new();
             for i in r..=end {
                 let (rt, rh) = if collapse {
@@ -855,13 +1005,19 @@ impl Engine<'_> {
             // A break avoided after the row before or before this one, by the rows or
             // their cells.
             let avoid_before = r > 0 && self.rows_avoid_break(grid.rows[r - 1], grid.rows[r]);
+            // A forced break between rows of the body.
+            let break_before = (r > 0
+                && grid.sections[r] == Section::Body
+                && grid.sections[r - 1] == Section::Body)
+                .then(|| self.rows_forced_break(flow, grid.rows[r - 1], grid.rows[r]))
+                .flatten();
             pieces.push((
                 grid.sections[r],
                 Piece {
-                    gap_before: 0.0,
+                    gap_before: gap,
                     height: height.max(bottom_of(&fragments)),
                     fragments,
-                    break_before: None,
+                    break_before,
                     avoid_before,
                     keep_gap: false,
                     break_gap: None,
@@ -939,7 +1095,34 @@ impl Engine<'_> {
                     head + header_h + body.iter().map(|p| p.height).sum::<f32>() + footer_h + tail;
             }
             let page = flow.geometry.content_height();
-            if needed + flow.margin.collapsed() > flow.remaining() && needed <= page {
+            // A first row group that avoids breaks inside and does not fit here moves on
+            // whole up to its first forced break, even if it does not fit in a page
+            // either: the break before the table is better than one inside it.
+            let group_of = |p: &Piece| {
+                p.fragments
+                    .first()
+                    .and_then(|f| self.tree.get(f.id).parent)
+                    .filter(|&g| self.tree.get(g).kind == BoxKind::TableRowGroup)
+            };
+            let group = body.first().filter(|p| group_avoids(p)).and_then(group_of);
+            let group_run: f32 = body
+                .iter()
+                .enumerate()
+                .take_while(|(i, p)| {
+                    group.is_some() && group_of(p) == group && (*i == 0 || p.break_before.is_none())
+                })
+                .map(|(i, p)| {
+                    if i == 0 {
+                        p.height
+                    } else {
+                        p.gap_before + p.height
+                    }
+                })
+                .sum();
+            let group_needed = head + header_h + group_run + footer_h;
+            if needed + flow.margin.collapsed() > flow.remaining() && needed <= page
+                || group_needed + flow.margin.collapsed() > flow.remaining()
+            {
                 flow.page_break(self.page_rules);
             }
         }
@@ -984,6 +1167,7 @@ impl Engine<'_> {
                 side_by_side: false,
                 fits_whole: false,
                 lanes: false,
+                header_lift: if collapse { 0.0 } else { vs },
             },
         );
         // A definite height with no rows to grow: the empty grid takes it, across
@@ -1003,6 +1187,12 @@ impl Engine<'_> {
                 flow.page_break(self.page_rules);
             }
             flow.y += extra.max(0.0);
+        }
+        // The last border spacing is cut short at the end of the fragmentainer, as
+        // spacing between rows is.
+        let mut tail = tail;
+        if flow.fragmentable && !collapse && flow.y <= flow.limit + 0.01 {
+            tail -= (flow.y + tail_grid - flow.limit).clamp(0.0, tail_grid);
         }
         flow.y += tail;
 

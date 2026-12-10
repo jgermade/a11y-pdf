@@ -47,6 +47,9 @@ pub(super) struct Container {
     pub fits_whole: bool,
     /// Whether the items are in grid lanes (see [`Splitter::lanes`]).
     pub lanes: bool,
+    /// How far up a repeated header goes in its room: the border spacing above it
+    /// (in a table with separated borders), which then goes below it.
+    pub header_lift: f32,
 }
 
 /// How an item sits in the cross size of its flex line (or grid row) when the line
@@ -174,6 +177,15 @@ impl Splitter<'_> {
     /// fragmentainer: content there that moves whole stays, overflowing it, since
     /// moving it would gain nothing.
     fn split_in(
+        self,
+        fragments: Vec<Fragment>,
+        cut: f32,
+        at_top: bool,
+    ) -> (Vec<Fragment>, Vec<Fragment>) {
+        crate::with_stack(|| self.split_in_deep(fragments, cut, at_top))
+    }
+
+    fn split_in_deep(
         self,
         fragments: Vec<Fragment>,
         cut: f32,
@@ -591,6 +603,7 @@ impl Engine<'_> {
             side_by_side,
             fits_whole,
             lanes,
+            header_lift,
         } = container;
         let header_h: f32 = header.iter().map(|p| p.height).sum();
         let footer_h: f32 = footer.iter().map(|p| p.height).sum();
@@ -607,6 +620,17 @@ impl Engine<'_> {
         for p in header {
             place(flow, p, false);
         }
+        let repeated_header: Vec<Piece> = header
+            .iter()
+            .map(|p| {
+                let mut p = p.clone();
+                for f in &mut p.fragments {
+                    f.translate(0.0, -header_lift);
+                }
+                p
+            })
+            .collect();
+        let header = &repeated_header[..];
         let mut body_on_page = false;
         // Whether the pieces broke across pages.
         let mut broke = false;
@@ -627,7 +651,7 @@ impl Engine<'_> {
                 lead = 0.0;
             }
             if flow.limit.is_finite() {
-                self.push_forced_breaks(flow, &mut piece, flow.y + gap);
+                self.push_forced_breaks(flow, &mut piece, flow.y + gap, header_h, footer_h);
             }
             // Pieces kept together by avoided breaks between them go to the next page
             // together when they do not fit here but fit there.
@@ -1035,10 +1059,18 @@ impl Engine<'_> {
     /// Forced breaks between the boxes inside the items of a piece about to be placed
     /// at `top`: the content after each break moves down to the start of the next
     /// fragmentainer. A box of auto height grows with it; one of fixed height keeps its
-    /// height, the moved content overflowing it.
-    fn push_forced_breaks(&self, flow: &Flow, piece: &mut Piece, top: f32) {
-        let page = flow.next_page_height(self.page_rules).max(1.0);
-        let limit = flow.limit;
+    /// height, the moved content overflowing it. The repeated header (`header_h`) and footer (`footer_h`) of a table take room
+    /// in every fragmentainer.
+    fn push_forced_breaks(
+        &self,
+        flow: &Flow,
+        piece: &mut Piece,
+        top: f32,
+        header_h: f32,
+        footer_h: f32,
+    ) {
+        let page = (flow.next_page_height(self.page_rules) - header_h - footer_h).max(1.0);
+        let limit = flow.limit - footer_h;
         let boundary = |y: f32| {
             if y <= limit + 0.01 {
                 limit

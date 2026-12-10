@@ -17,6 +17,7 @@ use parley::{
     YieldData,
 };
 
+pub use a11y_pdf_fonts::Generic;
 pub use fonts::{FontDb, FontFaceDiagnostics, FontLoadFn};
 
 use crate::boxes::{BoxId, BoxKind, BoxTree};
@@ -185,6 +186,9 @@ pub struct TextContext {
     /// The fonts.
     pub fonts: FontDb,
     layout: LayoutContext<Brush>,
+    /// Characters laid out so far that no font could lay out (no glyph run covers
+    /// them): with no font at all, text has no runs and would vanish unreported.
+    pub unfonted: Vec<char>,
 }
 
 impl std::fmt::Debug for TextContext {
@@ -201,8 +205,18 @@ impl TextContext {
         Self {
             fonts,
             layout: LayoutContext::new(),
+            unfonted: Vec::new(),
         }
     }
+}
+
+/// Whether a character of paragraph text needs a glyph (not white space, a control or
+/// format character, or the placeholder of an atomic inline).
+fn is_drawn_char(c: char) -> bool {
+    !c.is_whitespace()
+        && !c.is_control()
+        && !matches!(c, OBJECT | '\u{ad}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{2064}' | '\u{feff}')
 }
 
 /// A styled range of the paragraph text.
@@ -488,7 +502,7 @@ fn language(doc: &Document, node: Option<NodeId>) -> Option<Language> {
         {
             return Language::parse(lang).ok();
         }
-        cur = n.parent;
+        cur = doc.flat_parent(id);
     }
     None
 }
@@ -619,6 +633,24 @@ pub fn layout_paragraph_in(
         }
         out.inline_boxes = inline_fragments(tree, &collected, &out, &edges, width);
         paragraph.lines.push(out);
+    }
+    // Text that no glyph run covers had no font at all.
+    let mut drawn: std::collections::HashMap<char, usize> = Default::default();
+    for line in &paragraph.lines {
+        for item in &line.items {
+            if let LineItem::Glyphs(run) = item {
+                for c in run.text.chars() {
+                    *drawn.entry(c).or_default() += 1;
+                }
+            }
+        }
+    }
+    for c in collected.text.chars() {
+        match drawn.get_mut(&c) {
+            Some(n) if *n > 0 => *n -= 1,
+            _ if is_drawn_char(c) && !cx.unfonted.contains(&c) => cx.unfonted.push(c),
+            _ => {}
+        }
     }
     // Only the first and last fragments of a box have its start and end edges.
     let mut seen = std::collections::HashSet::new();
@@ -856,7 +888,7 @@ fn shape_pattern(cx: &mut TextContext, tree: &BoxTree, id: BoxId) -> Option<(Gly
         return None;
     };
     let fallback = cx.fonts.fallback_families().to_vec();
-    let TextContext { fonts, layout } = cx;
+    let TextContext { fonts, layout, .. } = cx;
     let mut builder = layout.ranged_builder(&mut fonts.cx, pattern, 1.0, false);
     for property in text_properties(&b.style, &fallback, false) {
         builder.push_default(property);
@@ -940,7 +972,7 @@ fn build(
 ) -> Layout<Brush> {
     let fallback = cx.fonts.fallback_families().to_vec();
     let block_box = tree.get(block);
-    let TextContext { fonts, layout } = cx;
+    let TextContext { fonts, layout, .. } = cx;
     let mut builder = layout.ranged_builder(&mut fonts.cx, &collected.text, 1.0, false);
 
     // Defaults from the block container (for the strut and empty ranges).

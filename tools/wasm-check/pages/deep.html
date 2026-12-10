@@ -1,0 +1,13 @@
+<!doctype html>
+<html lang="en">
+<title>Deep recursion</title>
+<p id="out">Recursion:</p>
+<script>
+  function f(n) { return n === 0 ? 0 : 1 + f(n - 1); }
+  let caught = "none";
+  try { f(1e7); } catch (e) { caught = e.name; }
+  out.textContent += " " + caught + "; " + f(1000);
+  let d = document.body;
+  for (let i = 0; i < 2000; i++) { const c = document.createElement("div"); try { d.appendChild(c); d = c; } catch (e) { break; } }
+  d.textContent = "deepest";
+</script>

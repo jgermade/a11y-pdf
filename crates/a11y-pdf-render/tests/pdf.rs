@@ -121,3 +121,31 @@ fn sliced_content_is_tagged_once() {
     assert!(out.accessibility.is_empty(), "{:?}", out.accessibility);
     assert!(report.passed(), "{}", report.to_text());
 }
+
+#[test]
+fn transforms_that_compose_out_of_range_do_not_break_the_render() {
+    // Each scale is finite; sixty of them nested overflow, and clipping under the
+    // composed transform used to panic in the PDF writer.
+    let open = "<div style='transform: scale(10); overflow: hidden'>".repeat(60);
+    let close = "</div>".repeat(60);
+    let out = render(&format!(
+        "<!doctype html><html lang=en><title>T</title>{open}<p>deep</p>{close}"
+    ));
+    assert_eq!(out.pages, 1);
+}
+
+#[test]
+fn text_without_any_font_is_reported() {
+    // A build without bundled fonts and none added: the text cannot be drawn, and the
+    // PDF must not claim PDF/UA.
+    let out = render_html(
+        "<!doctype html><html lang=en><title>T</title><p>Text</p>",
+        &RenderOptions {
+            fonts: Some(a11y_pdf_render::text::FontDb::empty()),
+            ..RenderOptions::default()
+        },
+    )
+    .expect("render");
+    assert_eq!(out.missing_glyphs, ['T', 'e', 'x', 't']);
+    assert!(!out.pdf_ua);
+}

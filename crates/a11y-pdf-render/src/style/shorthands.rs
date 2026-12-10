@@ -127,6 +127,23 @@ pub fn expand(name: &str, value: &str) -> Option<Vec<(String, String)>> {
         "padding-block-end" => vec![("padding-bottom".into(), value.into())],
         "padding-inline-start" => vec![("padding-left".into(), value.into())],
         "padding-inline-end" => vec![("padding-right".into(), value.into())],
+        "inset-block-start" => vec![("top".into(), value.into())],
+        "inset-block-end" => vec![("bottom".into(), value.into())],
+        "inset-inline-start" => vec![("left".into(), value.into())],
+        "inset-inline-end" => vec![("right".into(), value.into())],
+        "inset-block" | "inset-inline" => {
+            let sides = if name == "inset-block" {
+                ["top", "bottom"]
+            } else {
+                ["left", "right"]
+            };
+            let (a, b) = match parts.as_slice() {
+                [a] => (a.clone(), a.clone()),
+                [a, b] => (a.clone(), b.clone()),
+                _ => return Some(Vec::new()),
+            };
+            vec![(sides[0].into(), a), (sides[1].into(), b)]
+        }
         "inline-size" => vec![("width".into(), value.into())],
         "block-size" => vec![("height".into(), value.into())],
         "min-inline-size" => vec![("min-width".into(), value.into())],

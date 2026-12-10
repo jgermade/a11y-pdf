@@ -1,0 +1,31 @@
+{
+  "name": "a11y-pdf-web",
+  "version": "0.2.1",
+  "private": true,
+  "description": "Accessible PDF (PDF/UA-1) from HTML and CSS, in the browser and in Node: the a11y-pdf renderer as WebAssembly",
+  "license": "MIT AND OFL-1.1",
+  "repository": "github:jgermade/a11y-pdf",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "default": "./index.js"
+    },
+    "./worker.js": "./worker.js",
+    "./a11y_pdf.wasm": "./a11y_pdf.wasm"
+  },
+  "files": [
+    "index.js",
+    "index.d.ts",
+    "worker.js",
+    "a11y_pdf.wasm",
+    "fonts/"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "build": "./build.sh",
+    "test": "node --test test/*.test.js"
+  }
+}
