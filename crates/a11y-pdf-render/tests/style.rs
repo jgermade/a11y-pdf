@@ -597,7 +597,7 @@ fn repeating_gradients_and_logical_insets() {
     assert_eq!(g.stops.len(), 4);
     let i = style(&s, "i");
     assert_eq!(i.top, px(5.0));
-    assert_eq!((i.left.clone(), i.right.clone()), (px(1.0), px(2.0)));
+    assert_eq!((i.left, i.right), (px(1.0), px(2.0)));
     let b = style(&s, "b");
-    assert_eq!((b.top.clone(), b.bottom.clone()), (px(7.0), px(7.0)));
+    assert_eq!((b.top, b.bottom), (px(7.0), px(7.0)));
 }

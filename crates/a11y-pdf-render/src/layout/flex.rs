@@ -1750,6 +1750,7 @@ impl Engine<'_> {
                 side_by_side: b_kind == BoxKind::Flex && !column,
                 fits_whole,
                 lanes,
+                header_lift: 0.0,
             },
         );
 

@@ -47,6 +47,9 @@ pub(super) struct Container {
     pub fits_whole: bool,
     /// Whether the items are in grid lanes (see [`Splitter::lanes`]).
     pub lanes: bool,
+    /// How far up a repeated header goes in its room: the border spacing above it
+    /// (in a table with separated borders), which then goes below it.
+    pub header_lift: f32,
 }
 
 /// How an item sits in the cross size of its flex line (or grid row) when the line
@@ -591,6 +594,7 @@ impl Engine<'_> {
             side_by_side,
             fits_whole,
             lanes,
+            header_lift,
         } = container;
         let header_h: f32 = header.iter().map(|p| p.height).sum();
         let footer_h: f32 = footer.iter().map(|p| p.height).sum();
@@ -607,6 +611,17 @@ impl Engine<'_> {
         for p in header {
             place(flow, p, false);
         }
+        let repeated_header: Vec<Piece> = header
+            .iter()
+            .map(|p| {
+                let mut p = p.clone();
+                for f in &mut p.fragments {
+                    f.translate(0.0, -header_lift);
+                }
+                p
+            })
+            .collect();
+        let header = &repeated_header[..];
         let mut body_on_page = false;
         // Whether the pieces broke across pages.
         let mut broke = false;

@@ -907,7 +907,15 @@ impl Engine<'_> {
                 end = end.max(span_end[k]);
                 k += 1;
             }
-            let top = row_top[r];
+            // The border spacing above the rows of the body is a gap before them,
+            // dropped at the top of a fragmentainer; a header's or footer's, which are
+            // placed whole, stays in them.
+            let gap = if collapse || grid.sections[r] != Section::Body {
+                0.0
+            } else {
+                vs
+            };
+            let top = row_top[r] + gap;
             let mut fragments = Vec::new();
             for i in r..=end {
                 let (rt, rh) = if collapse {
@@ -940,7 +948,7 @@ impl Engine<'_> {
             pieces.push((
                 grid.sections[r],
                 Piece {
-                    gap_before: 0.0,
+                    gap_before: gap,
                     height: height.max(bottom_of(&fragments)),
                     fragments,
                     break_before: None,
@@ -1066,6 +1074,7 @@ impl Engine<'_> {
                 side_by_side: false,
                 fits_whole: false,
                 lanes: false,
+                header_lift: if collapse { 0.0 } else { vs },
             },
         );
         // A definite height with no rows to grow: the empty grid takes it, across
@@ -1085,6 +1094,12 @@ impl Engine<'_> {
                 flow.page_break(self.page_rules);
             }
             flow.y += extra.max(0.0);
+        }
+        // The last border spacing is cut short at the end of the fragmentainer, as
+        // spacing between rows is.
+        let mut tail = tail;
+        if flow.fragmentable && !collapse && flow.y <= flow.limit + 0.01 {
+            tail -= (flow.y + tail_grid - flow.limit).clamp(0.0, tail_grid);
         }
         flow.y += tail;
 
