@@ -2002,6 +2002,9 @@ pub struct RenderOptions<'a> {
     pub load: Option<&'a ResourceLoadFn<'a>>,
     /// Bundled and added fonts; [`FontDb::new`] when `None`.
     pub fonts: Option<FontDb>,
+    /// Run the document's inline scripts before styling it (off by default; needs the
+    /// `scripts` feature: see `crate::script`).
+    pub scripts: bool,
 }
 
 /// What [`render_html`] produced and what it could not use.
@@ -2023,6 +2026,35 @@ pub struct RenderOutput {
     pub pdf_ua: bool,
     /// Accessibility problems of the document.
     pub accessibility: Vec<AccessibilityIssue>,
+    /// Uncaught exceptions and other problems of the document's scripts, when they
+    /// were run.
+    pub script_errors: Vec<String>,
+}
+
+/// Parses the document and, when asked to, runs its scripts on it.
+fn parse_and_run_scripts(
+    html: &str,
+    scripts: bool,
+    load: &dyn Fn(&str) -> Option<String>,
+) -> (crate::dom::Document, Vec<String>) {
+    if !scripts {
+        return (crate::dom::Document::parse(html), Vec::new());
+    }
+    #[cfg(feature = "scripts")]
+    {
+        let dom = crate::dom::Document::parse_with_scripting(html, true);
+        let options = crate::script::ScriptOptions::default();
+        let (dom, report) = crate::script::run_scripts(dom, Some(load), &options);
+        (dom, report.errors)
+    }
+    #[cfg(not(feature = "scripts"))]
+    {
+        let _ = load;
+        (
+            crate::dom::Document::parse(html),
+            vec!["scripts were not run: built without the `scripts` feature".to_owned()],
+        )
+    }
 }
 
 /// Renders an HTML document to PDF: parse, style, build boxes, lay out into pages and
@@ -2046,7 +2078,8 @@ pub fn render_html(html: &str, options: &RenderOptions) -> Result<RenderOutput, 
         load: Some(&load_text),
         ..StyleOptions::default()
     };
-    let doc = style_document(crate::dom::Document::parse(html), &style_options);
+    let (dom, script_errors) = parse_and_run_scripts(html, options.scripts, &load_text);
+    let doc = style_document(dom, &style_options);
     let mut tree = crate::boxes::build_box_tree(&doc);
 
     let mut fonts = options.fonts.clone().unwrap_or_default();
@@ -2147,6 +2180,7 @@ pub fn render_html(html: &str, options: &RenderOptions) -> Result<RenderOutput, 
         fonts: font_faces,
         unloaded_images,
         unloaded_stylesheets: doc.diagnostics.unloaded_stylesheets.clone(),
+        script_errors,
     })
 }
 

@@ -67,6 +67,10 @@ enum Command {
         /// Load only files inside this directory (for documents you do not trust).
         #[arg(long)]
         root: Option<PathBuf>,
+        /// Run the document's scripts before rendering (QuickJS, a minimal DOM, no
+        /// network; external scripts load like the other resources). Off by default.
+        #[arg(long)]
+        scripts: bool,
         /// Report format, on standard output.
         #[arg(short, long, value_enum, default_value_t = Format::Text)]
         format: Format,
@@ -173,6 +177,7 @@ struct RenderArgs<'a> {
     allow_inaccessible: bool,
     base: Option<&'a Path>,
     root: Option<&'a Path>,
+    scripts: bool,
     format: Format,
 }
 
@@ -200,6 +205,7 @@ fn render(args: &RenderArgs) -> ExitCode {
     let load = |url: &str| load_local(&base, root.as_deref(), url);
     let options = RenderOptions {
         load: Some(&load),
+        scripts: args.scripts,
         ..RenderOptions::default()
     };
     let out = match render_html(&html, &options) {
@@ -253,6 +259,9 @@ fn render(args: &RenderArgs) -> ExitCode {
             for (url, reason) in &out.fonts.unloaded {
                 eprintln!("  font not loaded: {} ({reason})", shorten(url));
             }
+            for error in &out.script_errors {
+                eprintln!("  script error: {error}");
+            }
         }
     }
     if out.pdf_ua {
@@ -298,6 +307,7 @@ fn render_report(out: &a11y_pdf_render::pdf::RenderOutput, written: bool) -> Str
         "unloaded_stylesheets": out.unloaded_stylesheets,
         "unloaded_images": out.unloaded_images,
         "unloaded_fonts": fonts,
+        "script_errors": out.script_errors,
     });
     serde_json::to_string_pretty(&report).expect("report serializes")
 }
@@ -331,6 +341,7 @@ fn main() -> ExitCode {
             allow_inaccessible,
             base,
             root,
+            scripts,
             format,
         } => render(&RenderArgs {
             input: &input,
@@ -338,6 +349,7 @@ fn main() -> ExitCode {
             allow_inaccessible,
             base: base.as_deref(),
             root: root.as_deref(),
+            scripts,
             format,
         }),
     }

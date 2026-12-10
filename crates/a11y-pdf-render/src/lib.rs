@@ -12,6 +12,8 @@ pub mod css;
 pub mod dom;
 pub mod layout;
 pub mod pdf;
+#[cfg(feature = "scripts")]
+pub mod script;
 pub mod style;
 pub mod tagging;
 pub mod text;

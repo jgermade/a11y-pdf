@@ -11,6 +11,11 @@ publish.workspace = true
 name = "a11y-pdf"
 path = "src/main.rs"
 
+[features]
+default = ["scripts"]
+# Accept `render --scripts` (runs the document's scripts with QuickJS).
+scripts = ["a11y-pdf-render/scripts"]
+
 [dependencies]
 a11y-pdf-check = { path = "../a11y-pdf-check" }
 a11y-pdf-model = { path = "../a11y-pdf-model" }

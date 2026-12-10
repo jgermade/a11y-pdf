@@ -236,6 +236,34 @@ pub fn parse_selector_list<'i>(
     SelectorList::parse(&SelectorParser, input, ParseRelative::No)
 }
 
+/// The elements below `root` (not `root` itself) that a selector list matches, in
+/// document order, as `querySelectorAll` finds them; `None` for an invalid list.
+pub fn select_all(doc: &Document, root: NodeId, selectors: &str) -> Option<Vec<NodeId>> {
+    let mut parser = CssParser::new(selectors);
+    let list = parser.parse_entirely(parse_selector_list).ok()?;
+    let mut caches = SelectorCaches::default();
+    Some(
+        doc.descendants(root)
+            .skip(1)
+            .filter(|&id| doc.element(id).is_some())
+            .filter(|&id| {
+                let e = ElementRef { doc, id };
+                list.slice().iter().any(|s| e.matches(s, &mut caches))
+            })
+            .collect(),
+    )
+}
+
+/// Whether element `id` matches a selector list; `None` for an invalid list.
+pub fn element_matches(doc: &Document, id: NodeId, selectors: &str) -> Option<bool> {
+    let mut parser = CssParser::new(selectors);
+    let list = parser.parse_entirely(parse_selector_list).ok()?;
+    let mut caches = SelectorCaches::default();
+    doc.element(id)?;
+    let e = ElementRef { doc, id };
+    Some(list.slice().iter().any(|s| e.matches(s, &mut caches)))
+}
+
 /// An element of a [`Document`] as seen by the selector engine.
 #[derive(Clone, Copy)]
 pub struct ElementRef<'a> {

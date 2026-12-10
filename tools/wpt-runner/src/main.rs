@@ -65,7 +65,13 @@ struct Args {
     /// Tests run at the same time (default: the number of CPUs).
     #[arg(long)]
     jobs: Option<usize>,
+    /// Does not run the tests' scripts.
+    #[arg(long)]
+    no_scripts: bool,
 }
+
+/// Whether the tests' scripts run (`--no-scripts` turns them off).
+static SCRIPTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 /// A reftest.
 #[derive(Debug, Clone)]
@@ -128,6 +134,7 @@ struct Expectations {
 
 fn main() -> ExitCode {
     let args = Args::parse();
+    SCRIPTS.store(!args.no_scripts, std::sync::atomic::Ordering::Relaxed);
     let Ok(root) = args.wpt.canonicalize() else {
         eprintln!(
             "wpt-runner: no WPT checkout at {} (run tools/wpt-runner/fetch-wpt.sh)",
@@ -503,9 +510,15 @@ fn render_pages(root: &Path, path: &str, print: bool) -> Result<Vec<Pixmap>, Str
     let options = RenderOptions {
         load: Some(&load),
         fonts: Some(fonts),
+        scripts: SCRIPTS.load(std::sync::atomic::Ordering::Relaxed),
         ..RenderOptions::default()
     };
     let out = render_html(&html, &options)?;
+    if std::env::var_os("WPT_SCRIPT_ERRORS").is_some() {
+        for e in &out.script_errors {
+            eprintln!("{path}: {e}");
+        }
+    }
     let pages = rasterize(out.pdf)?;
     // `<meta name="reftest-pages">` picks the pages to compare.
     let selected = tags(&html, "meta").into_iter().find_map(|tag| {

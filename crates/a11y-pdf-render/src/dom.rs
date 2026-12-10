@@ -1,14 +1,16 @@
 //! Arena DOM built by `html5ever`.
 //!
 //! HTML is parsed with scripting disabled: `<script>` is inert and the content of
-//! `<noscript>` is parsed as markup, as the renderer does not run JavaScript.
+//! `<noscript>` is parsed as markup, as the renderer does not run JavaScript by
+//! default. When scripts are run (the `scripts` feature), the document is parsed
+//! with scripting enabled and changed through the methods that edit the tree.
 
 use std::borrow::Cow;
 use std::cell::{Ref, RefCell};
 
 use html5ever::interface::{ElementFlags, NodeOrText, QuirksMode, TreeSink};
 use html5ever::tendril::{StrTendril, TendrilSink};
-use html5ever::{Attribute, ParseOpts, QualName, ns};
+use html5ever::{Attribute, LocalName, ParseOpts, QualName, ns};
 
 /// Index of a node in a [`Document`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -90,9 +92,197 @@ impl Document {
 
     /// Parses an HTML document with scripting disabled.
     pub fn parse(html: &str) -> Document {
+        Self::parse_with_scripting(html, false)
+    }
+
+    /// Parses an HTML document; with `scripting`, the content of `<noscript>` is text.
+    pub fn parse_with_scripting(html: &str, scripting: bool) -> Document {
         let mut opts = ParseOpts::default();
-        opts.tree_builder.scripting_enabled = false;
+        opts.tree_builder.scripting_enabled = scripting;
         html5ever::parse_document(Sink::default(), opts).one(html)
+    }
+
+    /// Parses `html` as the content of an HTML element named `context` (as
+    /// `innerHTML` does) into new nodes of this document, detached; returns them.
+    pub fn parse_fragment(&mut self, context: &str, html: &str) -> Vec<NodeId> {
+        let mut opts = ParseOpts::default();
+        opts.tree_builder.scripting_enabled = true;
+        let name = QualName::new(None, ns!(html), LocalName::from(context));
+        let fragment: Document =
+            html5ever::parse_fragment(Sink::default(), opts, name, Vec::new(), false).one(html);
+        // The parser puts the content in an `<html>` element under the root.
+        let Some(html) = fragment.document_element() else {
+            return Vec::new();
+        };
+        let children: Vec<NodeId> = fragment.children(html).collect();
+        children
+            .into_iter()
+            .map(|c| self.import(&fragment, c))
+            .collect()
+    }
+
+    /// A copy of node `id` of `other` and its descendants in this document, detached.
+    pub fn import(&mut self, other: &Document, id: NodeId) -> NodeId {
+        let data = match &other.nodes[id.0].data {
+            NodeData::Element(e) => NodeData::Element(Element {
+                name: e.name.clone(),
+                attrs: e.attrs.clone(),
+                template_contents: None,
+            }),
+            d => d.clone(),
+        };
+        let copy = self.push(data);
+        let children: Vec<NodeId> = other.children(id).collect();
+        for c in children {
+            let c = self.import(other, c);
+            self.append_child(copy, c);
+        }
+        copy
+    }
+
+    /// A copy of node `id` (with its descendants when `deep`), detached.
+    pub fn clone_node(&mut self, id: NodeId, deep: bool) -> NodeId {
+        let data = match &self.nodes[id.0].data {
+            NodeData::Element(e) => NodeData::Element(Element {
+                name: e.name.clone(),
+                attrs: e.attrs.clone(),
+                template_contents: None,
+            }),
+            d => d.clone(),
+        };
+        let copy = self.push(data);
+        if deep {
+            let children: Vec<NodeId> = self.children(id).collect();
+            for c in children {
+                let c = self.clone_node(c, true);
+                self.append_child(copy, c);
+            }
+        }
+        copy
+    }
+
+    fn push(&mut self, data: NodeData) -> NodeId {
+        self.nodes.push(new_node(data));
+        NodeId(self.nodes.len() - 1)
+    }
+
+    /// A new HTML element, detached.
+    pub fn create_element(&mut self, local: &str) -> NodeId {
+        let name = QualName::new(None, ns!(html), LocalName::from(local.to_ascii_lowercase()));
+        self.push(NodeData::Element(Element {
+            name,
+            attrs: Vec::new(),
+            template_contents: None,
+        }))
+    }
+
+    /// A new text node, detached.
+    pub fn create_text(&mut self, text: &str) -> NodeId {
+        self.push(NodeData::Text(text.to_owned()))
+    }
+
+    /// A new comment node, detached.
+    pub fn create_comment(&mut self) -> NodeId {
+        self.push(NodeData::Comment)
+    }
+
+    /// Whether `ancestor` is `id` or one of its ancestors.
+    pub fn is_inclusive_ancestor(&self, ancestor: NodeId, id: NodeId) -> bool {
+        let mut cur = Some(id);
+        while let Some(c) = cur {
+            if c == ancestor {
+                return true;
+            }
+            cur = self.nodes[c.0].parent;
+        }
+        false
+    }
+
+    /// Moves `child` to the end of `parent`'s children; returns false (and changes
+    /// nothing) when that would put a node inside itself.
+    pub fn append_child(&mut self, parent: NodeId, child: NodeId) -> bool {
+        if self.is_inclusive_ancestor(child, parent) {
+            return false;
+        }
+        append_node(&mut self.nodes, parent, child);
+        true
+    }
+
+    /// Moves `child` before `reference`, a child of `parent` (at the end without
+    /// one); returns false (and changes nothing) when that is not possible.
+    pub fn insert_before(
+        &mut self,
+        parent: NodeId,
+        child: NodeId,
+        reference: Option<NodeId>,
+    ) -> bool {
+        match reference {
+            None => self.append_child(parent, child),
+            Some(r) if r == child => true,
+            Some(r) => {
+                if self.nodes[r.0].parent != Some(parent)
+                    || self.is_inclusive_ancestor(child, parent)
+                {
+                    return false;
+                }
+                insert_before(&mut self.nodes, r, child);
+                true
+            }
+        }
+    }
+
+    /// Takes a node out of its parent.
+    pub fn remove(&mut self, id: NodeId) {
+        detach(&mut self.nodes, id);
+    }
+
+    /// Sets an attribute without namespace.
+    pub fn set_attr(&mut self, id: NodeId, name: &str, value: &str) {
+        if let NodeData::Element(e) = &mut self.nodes[id.0].data {
+            match e
+                .attrs
+                .iter_mut()
+                .find(|a| a.name.ns == ns!() && &*a.name.local == name)
+            {
+                Some(a) => a.value = value.into(),
+                None => e.attrs.push(Attribute {
+                    name: QualName::new(None, ns!(), LocalName::from(name)),
+                    value: value.into(),
+                }),
+            }
+        }
+    }
+
+    /// Removes an attribute without namespace.
+    pub fn remove_attr(&mut self, id: NodeId, name: &str) {
+        if let NodeData::Element(e) = &mut self.nodes[id.0].data {
+            e.attrs
+                .retain(|a| !(a.name.ns == ns!() && &*a.name.local == name));
+        }
+    }
+
+    /// Sets the data of a text node.
+    pub fn set_text(&mut self, id: NodeId, text: &str) {
+        if let NodeData::Text(t) = &mut self.nodes[id.0].data {
+            *t = text.to_owned();
+        }
+    }
+
+    /// Replaces the children of a node with one text node (none for empty text), as
+    /// setting `textContent` does.
+    pub fn set_text_content(&mut self, id: NodeId, text: &str) {
+        if let NodeData::Text(t) = &mut self.nodes[id.0].data {
+            *t = text.to_owned();
+            return;
+        }
+        let children: Vec<NodeId> = self.children(id).collect();
+        for c in children {
+            self.remove(c);
+        }
+        if !text.is_empty() {
+            let t = self.create_text(text);
+            self.append_child(id, t);
+        }
     }
 
     /// A node by id.
@@ -318,6 +508,55 @@ fn new_node(data: NodeData) -> Node {
     }
 }
 
+/// Takes a node out of its parent.
+fn detach(nodes: &mut [Node], id: NodeId) {
+    let (parent, prev, next) = {
+        let n = &nodes[id.0];
+        (n.parent, n.prev_sibling, n.next_sibling)
+    };
+    let Some(parent) = parent else { return };
+    match prev {
+        Some(p) => nodes[p.0].next_sibling = next,
+        None => nodes[parent.0].first_child = next,
+    }
+    match next {
+        Some(n) => nodes[n.0].prev_sibling = prev,
+        None => nodes[parent.0].last_child = prev,
+    }
+    let n = &mut nodes[id.0];
+    n.parent = None;
+    n.prev_sibling = None;
+    n.next_sibling = None;
+}
+
+/// Moves `child` to the end of `parent`'s children.
+fn append_node(nodes: &mut [Node], parent: NodeId, child: NodeId) {
+    detach(nodes, child);
+    let last = nodes[parent.0].last_child;
+    nodes[child.0].parent = Some(parent);
+    nodes[child.0].prev_sibling = last;
+    match last {
+        Some(l) => nodes[l.0].next_sibling = Some(child),
+        None => nodes[parent.0].first_child = Some(child),
+    }
+    nodes[parent.0].last_child = Some(child);
+}
+
+/// Moves `child` before `sibling`, which has a parent.
+fn insert_before(nodes: &mut [Node], sibling: NodeId, child: NodeId) {
+    detach(nodes, child);
+    let parent = nodes[sibling.0].parent.expect("sibling has a parent");
+    let prev = nodes[sibling.0].prev_sibling;
+    nodes[child.0].parent = Some(parent);
+    nodes[child.0].prev_sibling = prev;
+    nodes[child.0].next_sibling = Some(sibling);
+    nodes[sibling.0].prev_sibling = Some(child);
+    match prev {
+        Some(p) => nodes[p.0].next_sibling = Some(child),
+        None => nodes[parent.0].first_child = Some(child),
+    }
+}
+
 impl Sink {
     fn push(&self, data: NodeData) -> NodeId {
         let mut nodes = self.nodes.borrow_mut();
@@ -326,52 +565,15 @@ impl Sink {
     }
 
     fn detach(&self, id: NodeId) {
-        let mut nodes = self.nodes.borrow_mut();
-        let (parent, prev, next) = {
-            let n = &nodes[id.0];
-            (n.parent, n.prev_sibling, n.next_sibling)
-        };
-        let Some(parent) = parent else { return };
-        match prev {
-            Some(p) => nodes[p.0].next_sibling = next,
-            None => nodes[parent.0].first_child = next,
-        }
-        match next {
-            Some(n) => nodes[n.0].prev_sibling = prev,
-            None => nodes[parent.0].last_child = prev,
-        }
-        let n = &mut nodes[id.0];
-        n.parent = None;
-        n.prev_sibling = None;
-        n.next_sibling = None;
+        detach(&mut self.nodes.borrow_mut(), id);
     }
 
     fn append_node(&self, parent: NodeId, child: NodeId) {
-        self.detach(child);
-        let mut nodes = self.nodes.borrow_mut();
-        let last = nodes[parent.0].last_child;
-        nodes[child.0].parent = Some(parent);
-        nodes[child.0].prev_sibling = last;
-        match last {
-            Some(l) => nodes[l.0].next_sibling = Some(child),
-            None => nodes[parent.0].first_child = Some(child),
-        }
-        nodes[parent.0].last_child = Some(child);
+        append_node(&mut self.nodes.borrow_mut(), parent, child);
     }
 
     fn insert_before(&self, sibling: NodeId, child: NodeId) {
-        self.detach(child);
-        let mut nodes = self.nodes.borrow_mut();
-        let parent = nodes[sibling.0].parent.expect("sibling has a parent");
-        let prev = nodes[sibling.0].prev_sibling;
-        nodes[child.0].parent = Some(parent);
-        nodes[child.0].prev_sibling = prev;
-        nodes[child.0].next_sibling = Some(sibling);
-        nodes[sibling.0].prev_sibling = Some(child);
-        match prev {
-            Some(p) => nodes[p.0].next_sibling = Some(child),
-            None => nodes[parent.0].first_child = Some(child),
-        }
+        insert_before(&mut self.nodes.borrow_mut(), sibling, child);
     }
 
     /// Appends text, merging it into a preceding text node as the HTML spec requires.
