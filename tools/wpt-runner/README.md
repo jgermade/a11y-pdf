@@ -20,7 +20,7 @@ cargo run --release -p wpt-runner        # run, compare with expectations.json
 - The tests' scripts run (the renderer's `scripts` option: QuickJS with a minimal DOM,
   before styling and layout; geometry reads as 0). `--no-scripts` turns them off.
   `common/` is fetched for the shared helpers (`reftest-wait.js` and others).
-- Suites: `css/css-page`, `css/css-break`, `css/css-content` and `css/css-multicol`
+- Suites: `css/css-page`, `css/css-break`, `css/css-content`, `css/css-multicol`, `css/css-shadow` and `shadow-dom`
   (`--suite` to choose). `css/css-gcpm` has no reftests. Many multicol and fragmentation
   tests are written for screen media: rendered as print (paged media), some results
   differ by design (for example, extra columns from forced breaks go to the next page).

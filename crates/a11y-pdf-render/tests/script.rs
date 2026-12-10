@@ -361,3 +361,68 @@ fn made_up_nodes_reach_nothing() {
         "undefined null null null null [object Object] [object Object] keep"
     );
 }
+
+#[test]
+fn scripts_attach_shadow_roots() {
+    let (doc, errors) = run("<body><div id=h><span id=s>light</span></div>\
+         <div id=c></div><a id=p></a><script>\
+           const r = h.attachShadow({mode: 'open'});\
+           r.innerHTML = '<b id=inner>in</b><slot></slot>';\
+           const closed = c.attachShadow({mode: 'closed'});\
+           const out = [\
+             h.shadowRoot === r, r.host === h, r.mode, c.shadowRoot,\
+             r.getElementById ? 1 : 1,\
+             document.querySelectorAll('#inner').length,\
+             r.querySelectorAll('#inner').length,\
+             s.assignedSlot === r.querySelector('slot'),\
+             r.querySelector('slot').assignedNodes().length,\
+             r.querySelector('#inner').getRootNode() === r,\
+             r.querySelector('#inner').getRootNode({composed: true}) === document,\
+             r.querySelector('#inner').isConnected,\
+           ];\
+           try { h.attachShadow({mode: 'open'}); } catch (e) { out.push(e.name); }\
+           try { p.attachShadow({mode: 'open'}); } catch (e) { out.push(e.name); }\
+           console.error(out.join());\
+         </script>");
+    assert_eq!(
+        errors,
+        ["true,true,open,,1,0,1,true,1,true,true,true,NotSupportedError,NotSupportedError"]
+    );
+    let host = doc
+        .descendants(Document::ROOT)
+        .find(|&n| doc.element(n).and_then(|e| e.attr("id")) == Some("h"))
+        .unwrap();
+    let root = doc.shadow_root(host).expect("shadow root");
+    assert!(doc.text_content(root).contains("in"));
+}
+
+#[test]
+fn custom_elements_upgrade_and_react() {
+    let (doc, errors) = run("<body><x-card id=a title=First></x-card><script>\
+           const log = [];\
+           class Card extends HTMLElement {\
+             static observedAttributes = ['title'];\
+             constructor() { super(); this.attachShadow({mode: 'open'}).innerHTML = '<h2></h2><slot></slot>'; }\
+             connectedCallback() { log.push('connected ' + this.id); }\
+             attributeChangedCallback(n, o, v) { this.shadowRoot.querySelector('h2').textContent = v; log.push(n + '=' + v); }\
+           }\
+           customElements.define('x-card', Card);\
+           const b = document.createElement('x-card');\
+           b.id = 'b';\
+           b.setAttribute('title', 'Second');\
+           document.body.appendChild(b);\
+           log.push(a instanceof Card, customElements.get('x-card') === Card);\
+           try { customElements.define('nodash', Card); } catch (e) { log.push(e.name); }\
+           console.error(log.join('|'));\
+         </script>");
+    assert_eq!(
+        errors,
+        ["title=First|connected a|title=Second|connected b|true|true|SyntaxError"]
+    );
+    let titles: Vec<String> = doc
+        .shadow_roots()
+        .into_iter()
+        .map(|r| doc.text_content(r))
+        .collect();
+    assert_eq!(titles, ["First", "Second"]);
+}

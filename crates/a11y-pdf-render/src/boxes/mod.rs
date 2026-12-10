@@ -193,7 +193,7 @@ fn quote_pairs(doc: &StyledDocument, id: NodeId, quotes: &Quotes) -> Option<Vec<
     let mut id = id;
     let mut quotes = quotes.clone();
     loop {
-        let parent = doc.document.node(id).parent;
+        let parent = doc.document.flat_parent(id);
         match quotes {
             Quotes::None => return None,
             Quotes::Pairs(pairs) => return Some(pairs),
@@ -234,7 +234,7 @@ fn lang_of(doc: &crate::dom::Document, id: NodeId) -> Option<&str> {
                 return Some(lang);
             }
         }
-        cur = doc.node(n).parent;
+        cur = doc.flat_parent(n);
     }
     None
 }
@@ -876,7 +876,8 @@ impl Builder<'_> {
                 ));
             }
         } else {
-            let kids: Vec<NodeId> = doc.document.children(id).collect();
+            // The flat tree: a shadow host's shadow tree, a slot's assigned nodes.
+            let kids: Vec<NodeId> = doc.document.flat_children(id);
             for c in kids {
                 let built = self.build_node(c, &style);
                 children.extend(built);

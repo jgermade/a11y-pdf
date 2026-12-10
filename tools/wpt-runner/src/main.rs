@@ -38,7 +38,7 @@ struct Args {
     /// Directories of the checkout to run, relative to it.
     #[arg(
         long = "suite",
-        default_values = ["css/css-page", "css/css-break", "css/css-content", "css/css-multicol"]
+        default_values = ["css/css-page", "css/css-break", "css/css-content", "css/css-multicol", "css/css-shadow", "shadow-dom"]
     )]
     suites: Vec<String>,
     /// Only the tests whose path contains this.

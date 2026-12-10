@@ -658,6 +658,71 @@ fn host<'js>(
         }
         num(d.template_contents(id(n)))
     });
+    // Shadow trees.
+    let d = doc.clone();
+    let a = allow.clone();
+    def!("attachShadow", move |n: i32, open: bool| -> i32 {
+        let mut d = d.borrow_mut();
+        if !valid(&d, n) {
+            return -1;
+        }
+        if !a(&d, 1, 0) {
+            return -2;
+        }
+        num(d.attach_shadow(id(n), open))
+    });
+    let d = doc.clone();
+    // The root of the node tree a node is in (the document, a shadow root, ...).
+    def!("root", move |n: i32| -> i32 {
+        let d = d.borrow();
+        if !valid(&d, n) {
+            return -1;
+        }
+        d.tree_root(id(n)).0 as i32
+    });
+    let d = doc.clone();
+    def!("shadowRoot", move |n: i32| -> i32 {
+        let d = d.borrow();
+        if !valid(&d, n) {
+            return -1;
+        }
+        num(d.shadow_root(id(n)))
+    });
+    let d = doc.clone();
+    // The host of a shadow root, -1 for other nodes; and whether the root is open.
+    def!("shadowHost", move |n: i32| -> i32 {
+        let d = d.borrow();
+        if !valid(&d, n) {
+            return -1;
+        }
+        num(d.shadow(id(n)).map(|s| s.host))
+    });
+    let d = doc.clone();
+    def!("shadowOpen", move |n: i32| -> bool {
+        let d = d.borrow();
+        valid(&d, n) && d.shadow(id(n)).is_some_and(|s| s.open)
+    });
+    let d = doc.clone();
+    def!("assignedSlot", move |n: i32| -> i32 {
+        let mut d = d.borrow_mut();
+        if !valid(&d, n) {
+            return -1;
+        }
+        d.update_flat_tree();
+        num(d.assigned_slot(id(n)))
+    });
+    let d = doc.clone();
+    def!("assignedNodes", move |n: i32| -> Vec<i32> {
+        let mut d = d.borrow_mut();
+        if !valid(&d, n) {
+            return Vec::new();
+        }
+        d.update_flat_tree();
+        d.assigned_nodes(id(n))
+            .into_iter()
+            .map(|c| c.0 as i32)
+            .collect()
+    });
     let d = doc.clone();
     let (a, f) = (allow.clone(), fits.clone());
     def!("parseDocument", move |html: String| -> i32 {
@@ -722,7 +787,9 @@ fn host<'js>(
         if !valid(&d, n) {
             return 1;
         }
-        let Some(context) = d.element(id(n)).map(|e| e.name.clone()) else {
+        // (A shadow root's markup is parsed in the context of its host.)
+        let context_node = d.shadow(id(n)).map_or(id(n), |s| s.host);
+        let Some(context) = d.element(context_node).map(|e| e.name.clone()) else {
             return 1;
         };
         if !a(&d, 1, html.len()) {

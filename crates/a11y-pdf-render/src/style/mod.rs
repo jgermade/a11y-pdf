@@ -102,11 +102,13 @@ struct IndexedRule<'s> {
     layer: i64,
 }
 
-/// Cascade priority of a declaration: origin and importance, then whether it is in a
-/// `style` attribute, then its cascade layer, specificity and order of appearance.
+/// Cascade priority of a declaration: origin and importance, then its context (the
+/// tree it comes from), whether it is in a `style` attribute, its cascade layer,
+/// specificity and order of appearance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct Priority {
     rank: u8,
+    context: i32,
     attached: bool,
     layer: i64,
     specificity: u32,
@@ -119,6 +121,14 @@ fn layer_priority(layer: i64, important: bool) -> i64 {
     if important { -layer } else { layer }
 }
 
+/// The context part of a priority (CSS Cascade 4, section 6.1): of declarations from
+/// different trees, an outer tree's win when normal, an inner tree's when important.
+/// `depth` counts the shadow trees around the rule's tree (0 for the document).
+fn context_priority(depth: u32, important: bool) -> i32 {
+    let depth = depth as i32;
+    if important { depth } else { -depth }
+}
+
 fn rank(origin: Origin, important: bool) -> u8 {
     match (origin, important) {
         (Origin::UserAgent, false) => 0,
@@ -129,7 +139,8 @@ fn rank(origin: Origin, important: bool) -> u8 {
 }
 
 /// Collects the document's style sheets and computes the style of every element.
-pub fn style_document(document: Document, options: &StyleOptions) -> StyledDocument {
+pub fn style_document(mut document: Document, options: &StyleOptions) -> StyledDocument {
+    document.update_flat_tree();
     let mut diagnostics = StyleDiagnostics::default();
     let mut author = collect_author_sheets(&document, options, &mut diagnostics);
     // Viewport units and media features refer to the page area (CSS Paged Media 3,
@@ -155,7 +166,8 @@ pub fn style_document(document: Document, options: &StyleOptions) -> StyledDocum
             author = collect_author_sheets(&document, &again, &mut diagnostics);
         }
     }
-    let (mut styles, mut pseudo, mut custom) = cascade(&document, &author, media, &mut diagnostics);
+    let (mut styles, mut pseudo, mut custom) =
+        cascade(&document, &author, options.load, media, &mut diagnostics);
     // The page context inherits from the root element (section 3.3): its `em` and
     // `rem` are known only now. The sheets are read and applied again if they change
     // the first page's area.
@@ -182,7 +194,8 @@ pub fn style_document(document: Document, options: &StyleOptions) -> StyledDocum
             };
             diagnostics = StyleDiagnostics::default();
             author = collect_author_sheets(&document, &again, &mut diagnostics);
-            (styles, pseudo, custom) = cascade(&document, &author, media, &mut diagnostics);
+            (styles, pseudo, custom) =
+                cascade(&document, &author, options.load, media, &mut diagnostics);
         }
     }
 
@@ -286,6 +299,7 @@ fn start_page_name(document: &Document, styles: &[Option<Arc<ComputedStyle>>]) -
 fn cascade(
     document: &Document,
     author: &[Stylesheet],
+    load: Option<&LoadFn>,
     media: MediaContext,
     diagnostics: &mut StyleDiagnostics,
 ) -> (
@@ -294,38 +308,41 @@ fn cascade(
     HashMap<String, String>,
 ) {
     let ua = Stylesheet::parse(USER_AGENT_CSS, &media);
-
-    let layer_rank = crate::css::layer_ranks(author);
-    let mut rules = Vec::new();
     let mut order = 0;
-    for (origin, sheet) in
-        std::iter::once((Origin::UserAgent, &ua)).chain(author.iter().map(|s| (Origin::Author, s)))
-    {
-        for rule in &sheet.rules {
-            for selector in rule.selectors.slice() {
-                rules.push(IndexedRule {
-                    selector,
-                    specificity: selector.specificity(),
-                    origin,
-                    order,
-                    declarations: &rule.declarations,
-                    layer: layer_rank(&rule.layer),
-                });
-                order += 1;
-            }
-        }
+    let ua_rules = Scope::new(Origin::UserAgent, std::slice::from_ref(&ua), 0, &mut order);
+    // The style sheets of each shadow tree apply to it alone (CSS Scoping 1).
+    let shadow_roots = document.shadow_roots();
+    let shadow_sheets: Vec<Vec<Stylesheet>> = shadow_roots
+        .iter()
+        .map(|&r| collect_sheets_in(document, r, &[], load, media, diagnostics))
+        .collect();
+    let mut scopes = vec![Scope::new(Origin::Author, author, 0, &mut order)];
+    let mut scope_of = HashMap::from([(Document::ROOT, 0)]);
+    for (i, &root) in shadow_roots.iter().enumerate() {
+        // Hosts come before the shadow trees inside them.
+        let host = document.shadow(root).map(|s| s.host);
+        let outer = host
+            .and_then(|h| scope_of.get(&document.tree_root(h)))
+            .map_or(0, |&o: &usize| scopes[o].depth);
+        scopes.push(Scope::new(
+            Origin::Author,
+            &shadow_sheets[i],
+            outer + 1,
+            &mut order,
+        ));
+        scope_of.insert(root, scopes.len() - 1);
     }
-    for sheet in author {
+    for sheet in author.iter().chain(shadow_sheets.iter().flatten()) {
         diagnostics
             .dropped_rules
             .extend(sheet.errors.iter().cloned());
     }
 
-    let index = RuleIndex::new(&rules);
     let mut styler = Styler {
         doc: document,
-        rules: &rules,
-        index: &index,
+        ua: &ua_rules,
+        scopes: &scopes,
+        scope_of,
         media,
         caches: SelectorCaches::default(),
         styles: vec![None; document.len()],
@@ -356,8 +373,33 @@ fn collect_author_sheets(
     options: &StyleOptions,
     diagnostics: &mut StyleDiagnostics,
 ) -> Vec<Stylesheet> {
+    collect_sheets_in(
+        doc,
+        Document::ROOT,
+        &options.stylesheets,
+        options.load,
+        options.media,
+        diagnostics,
+    )
+}
+
+/// The style sheets of one tree (the document or a shadow tree): its `<style>`
+/// elements and stylesheet links, then `extra`.
+fn collect_sheets_in(
+    doc: &Document,
+    tree: NodeId,
+    extra: &[String],
+    load: Option<&LoadFn>,
+    media: MediaContext,
+    diagnostics: &mut StyleDiagnostics,
+) -> Vec<Stylesheet> {
+    let options = &StyleOptions {
+        media,
+        stylesheets: Vec::new(),
+        load,
+    };
     let mut sheets = Vec::new();
-    for id in doc.descendants(Document::ROOT) {
+    for id in doc.descendants(tree) {
         let Some(e) = doc.element(id) else { continue };
         let media_ok = |e: &crate::dom::Element| {
             options
@@ -391,7 +433,7 @@ fn collect_author_sheets(
             }
         }
     }
-    for css in &options.stylesheets {
+    for css in extra {
         let sheet = Stylesheet::parse(css, &options.media);
         push_with_imports(sheet, options, diagnostics, &mut sheets, 0);
     }
@@ -417,10 +459,97 @@ fn push_with_imports(
     out.push(sheet);
 }
 
+/// The rules of one tree's style sheets (or of the user agent's), indexed.
+struct Scope<'s> {
+    rules: Vec<IndexedRule<'s>>,
+    index: RuleIndex,
+    /// Rules whose subject is `:host`: they match the tree's host.
+    host_rules: Vec<usize>,
+    /// Rules whose subject is `::slotted()`: they match nodes assigned to its slots.
+    slotted_rules: Vec<usize>,
+    /// How many shadow trees are around the tree (0 for the document).
+    depth: u32,
+}
+
+impl<'s> Scope<'s> {
+    fn new(origin: Origin, sheets: &'s [Stylesheet], depth: u32, order: &mut usize) -> Scope<'s> {
+        use selectors::parser::Component;
+        let layer_rank = crate::css::layer_ranks(sheets);
+        let mut rules = Vec::new();
+        for sheet in sheets {
+            for rule in &sheet.rules {
+                for selector in rule.selectors.slice() {
+                    rules.push(IndexedRule {
+                        selector,
+                        specificity: selector.specificity(),
+                        origin,
+                        order: *order,
+                        declarations: &rule.declarations,
+                        layer: layer_rank(&rule.layer),
+                    });
+                    *order += 1;
+                }
+            }
+        }
+        let (mut host_rules, mut slotted_rules) = (Vec::new(), Vec::new());
+        for (i, r) in rules.iter().enumerate() {
+            // The subject's compound selector (for `:host::before`, the one before the
+            // pseudo-element).
+            let mut iter = r.selector.iter();
+            let mut subject: Vec<&Component<_>> = iter.by_ref().collect();
+            if iter.next_sequence() == Some(selectors::parser::Combinator::PseudoElement) {
+                subject.extend(iter.by_ref());
+            }
+            if subject.iter().any(|c| matches!(c, Component::Slotted(_))) {
+                slotted_rules.push(i);
+            }
+            if subject.iter().any(|&c| has_host(c)) {
+                host_rules.push(i);
+            }
+        }
+        host_rules.dedup();
+        slotted_rules.dedup();
+        let index = RuleIndex::new(&rules);
+        Scope {
+            rules,
+            index,
+            host_rules,
+            slotted_rules,
+            depth,
+        }
+    }
+}
+
+/// Which rules of a scope to match.
+/// Whether a simple selector of a subject compound can match a featureless shadow host:
+/// `:host`, also inside `:is()`, `:where()` or `:not()` (`:is(div, :host)`).
+fn has_host(c: &selectors::parser::Component<Impl>) -> bool {
+    use selectors::parser::Component;
+    match c {
+        Component::Host(_) => true,
+        Component::Is(list) | Component::Where(list) | Component::Negation(list) => {
+            list.slice().iter().any(|s| s.iter().any(has_host))
+        }
+        _ => false,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Which {
+    /// The rules for the scope's own elements (not `::slotted()`).
+    Own,
+    /// `:host` rules, for the host.
+    Host,
+    /// `::slotted()` rules, for slotted nodes.
+    Slotted,
+}
+
 struct Styler<'a, 's> {
     doc: &'a Document,
-    rules: &'a [IndexedRule<'s>],
-    index: &'a RuleIndex,
+    ua: &'a Scope<'s>,
+    scopes: &'a [Scope<'s>],
+    /// The scope of each tree, by its root (the document node or a shadow root).
+    scope_of: HashMap<NodeId, usize>,
     media: MediaContext,
     caches: SelectorCaches,
     styles: Vec<Option<Arc<ComputedStyle>>>,
@@ -439,37 +568,66 @@ struct Matched<'d> {
 
 impl Styler<'_, '_> {
     fn run(&mut self) {
-        let ids: Vec<NodeId> = self
-            .doc
-            .descendants(Document::ROOT)
-            .filter(|&id| self.doc.element(id).is_some())
+        let doc = self.doc;
+        // In flat tree order, so that parents (in that tree) come first; then the
+        // elements outside it (light children no slot takes), which do not render.
+        let mut done = vec![false; doc.len()];
+        let mut ids: Vec<NodeId> = doc
+            .flat_descendants(Document::ROOT)
+            .into_iter()
+            .filter(|&id| doc.element(id).is_some())
             .collect();
+        for &id in &ids {
+            done[id.0] = true;
+        }
+        if doc.has_shadow_roots() {
+            let trees = std::iter::once(Document::ROOT).chain(doc.shadow_roots());
+            let rest: Vec<NodeId> = trees
+                .flat_map(|t| doc.descendants(t).collect::<Vec<_>>())
+                .filter(|&id| doc.element(id).is_some() && !done[id.0])
+                .collect();
+            ids.extend(rest);
+        }
         for id in ids {
             self.style_element(id);
         }
     }
 
-    fn style_element(&mut self, id: NodeId) {
+    /// Adds the declarations of the rules of `scope` that match element `id`.
+    #[allow(clippy::too_many_arguments)]
+    fn collect<'d>(
+        &mut self,
+        scope: &'d Scope<'d>,
+        which: Which,
+        id: NodeId,
+        host: Option<NodeId>,
+        normal: &mut Vec<Matched<'d>>,
+        pseudo: &mut HashMap<PseudoElement, Vec<Matched<'d>>>,
+    ) {
         let doc = self.doc;
         let element = ElementRef { doc, id };
-        let parent = doc.node(id).parent.filter(|&p| doc.element(p).is_some());
-        let is_root = parent.is_none() && doc.node(id).parent == Some(Document::ROOT);
-
-        let mut normal: Vec<Matched> = Vec::new();
-        let mut pseudo: HashMap<PseudoElement, Vec<Matched>> = HashMap::new();
-        for i in self.index.candidates(doc.element(id).expect("element")) {
-            let rule = &self.rules[i];
-            if !element.matches(rule.selector, &mut self.caches) {
+        let candidates = match which {
+            Which::Own => scope.index.candidates(doc.element(id).expect("element")),
+            Which::Host => scope.host_rules.clone(),
+            Which::Slotted => scope.slotted_rules.clone(),
+        };
+        for i in candidates {
+            let rule = &scope.rules[i];
+            if which == Which::Own && scope.slotted_rules.binary_search(&i).is_ok() {
+                continue;
+            }
+            if !element.matches_in(rule.selector, &mut self.caches, host, which == Which::Host) {
                 continue;
             }
             let target = match rule.selector.pseudo_element() {
-                None => &mut normal,
+                None => &mut *normal,
                 Some(pe) => pseudo.entry(*pe).or_default(),
             };
             for d in rule.declarations {
                 target.push(Matched {
                     priority: Priority {
                         rank: rank(rule.origin, d.important),
+                        context: context_priority(scope.depth, d.important),
                         attached: false,
                         layer: layer_priority(rule.layer, d.important),
                         specificity: rule.specificity,
@@ -480,6 +638,61 @@ impl Styler<'_, '_> {
                 });
             }
         }
+    }
+
+    fn style_element(&mut self, id: NodeId) {
+        let doc = self.doc;
+        // Inheritance follows the flat tree: slotted elements inherit from their slot,
+        // the top of a shadow tree from its host.
+        let parent = doc.flat_parent(id).filter(|&p| doc.element(p).is_some());
+        let is_root = parent.is_none() && doc.node(id).parent == Some(Document::ROOT);
+
+        let (ua, scopes) = (self.ua, self.scopes);
+        let tree = doc.tree_root(id);
+        let own = self.scope_of.get(&tree).copied();
+        let tree_host = doc.shadow(tree).map(|s| s.host);
+        let own_depth = own.map_or(0, |o| scopes[o].depth);
+        let mut normal: Vec<Matched> = Vec::new();
+        let mut pseudo: HashMap<PseudoElement, Vec<Matched>> = HashMap::new();
+        self.collect(ua, Which::Own, id, tree_host, &mut normal, &mut pseudo);
+        if let Some(o) = own {
+            self.collect(
+                &scopes[o],
+                Which::Own,
+                id,
+                tree_host,
+                &mut normal,
+                &mut pseudo,
+            );
+        }
+        // `:host` rules of its own shadow tree.
+        if let Some(&inner) = doc.shadow_root(id).and_then(|r| self.scope_of.get(&r)) {
+            self.collect(
+                &scopes[inner],
+                Which::Host,
+                id,
+                Some(id),
+                &mut normal,
+                &mut pseudo,
+            );
+        }
+        // `::slotted()` rules of the shadow trees of the slots it is assigned to.
+        let mut slot = doc.assigned_slot(id);
+        while let Some(s) = slot {
+            let t = doc.tree_root(s);
+            if let Some(&o) = self.scope_of.get(&t) {
+                let host = doc.shadow(t).map(|x| x.host);
+                self.collect(
+                    &scopes[o],
+                    Which::Slotted,
+                    id,
+                    host,
+                    &mut normal,
+                    &mut pseudo,
+                );
+            }
+            slot = doc.assigned_slot(s);
+        }
 
         let e = doc.element(id).expect("element");
         let hints = presentational_hints(e);
@@ -487,6 +700,7 @@ impl Styler<'_, '_> {
             normal.push(Matched {
                 priority: Priority {
                     rank: rank(Origin::Author, false),
+                    context: context_priority(own_depth, false),
                     attached: false,
                     // (Presentational hints come before every author rule.)
                     layer: i64::MIN,
@@ -505,6 +719,7 @@ impl Styler<'_, '_> {
             normal.push(Matched {
                 priority: Priority {
                     rank: rank(Origin::Author, d.important),
+                    context: context_priority(own_depth, d.important),
                     attached: true,
                     layer: 0,
                     specificity: u32::MAX,

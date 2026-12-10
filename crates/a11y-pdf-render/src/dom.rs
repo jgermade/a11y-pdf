@@ -7,6 +7,7 @@
 
 use std::borrow::Cow;
 use std::cell::{Ref, RefCell};
+use std::collections::HashMap;
 
 use html5ever::interface::{ElementFlags, NodeOrText, QuirksMode, TreeSink};
 use html5ever::tendril::{StrTendril, TendrilSink};
@@ -49,6 +50,9 @@ pub struct Element {
     pub attrs: Vec<Attribute>,
     /// For `<template>`, the document fragment holding its contents.
     pub template_contents: Option<NodeId>,
+    /// The shadow root attached to the element, if any (a node like a document
+    /// fragment, outside the element's children).
+    pub shadow_root: Option<NodeId>,
 }
 
 impl Element {
@@ -83,6 +87,29 @@ pub struct Node {
     pub data: NodeData,
 }
 
+/// A shadow root: its host and whether it is open (`mode: "open"`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Shadow {
+    /// The element the shadow root is attached to.
+    pub host: NodeId,
+    /// Whether scripts outside can reach it (`element.shadowRoot`).
+    pub open: bool,
+}
+
+/// The flat tree (CSS Scoping 1, section 2.1) where it differs from the node tree:
+/// a shadow host shows its shadow root's children instead of its own, and a slot the
+/// nodes assigned to it (its own children when none are). Light children of a host
+/// that no slot takes are not in it.
+#[derive(Debug, Clone, Default)]
+pub struct FlatTree {
+    /// The flat children of shadow hosts and slots.
+    children: HashMap<NodeId, Vec<NodeId>>,
+    /// The flat parent of nodes whose parent differs (`None`: not in the flat tree).
+    parent: HashMap<NodeId, Option<NodeId>>,
+    /// The slot each slotted node is assigned to.
+    slot: HashMap<NodeId, NodeId>,
+}
+
 /// A parsed HTML document.
 #[derive(Debug, Clone)]
 pub struct Document {
@@ -91,6 +118,11 @@ pub struct Document {
     pub quirks_mode: QuirksMode,
     /// Parse errors reported by `html5ever`.
     pub errors: Vec<String>,
+    /// The shadow roots, by root node.
+    shadows: HashMap<NodeId, Shadow>,
+    /// The flat tree, once computed ([`Document::update_flat_tree`]); changes to the
+    /// tree drop it.
+    flat: Option<FlatTree>,
 }
 
 impl Document {
@@ -106,7 +138,11 @@ impl Document {
     pub fn parse_with_scripting(html: &str, scripting: bool) -> Document {
         let mut opts = ParseOpts::default();
         opts.tree_builder.scripting_enabled = scripting;
-        html5ever::parse_document(Sink::default(), opts).one(html)
+        let sink = Sink {
+            declarative_shadow: true,
+            ..Sink::default()
+        };
+        html5ever::parse_document(sink, opts).one(html)
     }
 
     /// Parses `html` as the content of an element named `context` (as `innerHTML`
@@ -190,6 +226,7 @@ impl Document {
             name,
             attrs: Vec::new(),
             template_contents: None,
+            shadow_root: None,
         }))
     }
 
@@ -262,6 +299,7 @@ impl Document {
             return false;
         }
         append_node(&mut self.nodes, parent, child);
+        self.flat = None;
         true
     }
 
@@ -320,6 +358,7 @@ impl Document {
                     return false;
                 }
                 insert_before(&mut self.nodes, r, child);
+                self.flat = None;
                 true
             }
         }
@@ -328,6 +367,7 @@ impl Document {
     /// Takes a node out of its parent.
     pub fn remove(&mut self, id: NodeId) {
         detach(&mut self.nodes, id);
+        self.flat = None;
     }
 
     /// Sets the data of a text or comment node.
@@ -350,6 +390,7 @@ impl Document {
     /// Sets the first attribute with the qualified name `name`, or adds one without
     /// namespace (as `setAttribute` does).
     pub fn set_attr_qualified(&mut self, id: NodeId, name: &str, value: &str) {
+        self.flat = None;
         if let NodeData::Element(e) = &mut self.nodes[id.0].data {
             match e.attrs.iter_mut().find(|a| qualified(&a.name) == name) {
                 Some(a) => a.value = value.into(),
@@ -363,6 +404,7 @@ impl Document {
 
     /// Removes the first attribute with the qualified name `name`.
     pub fn remove_attr_qualified(&mut self, id: NodeId, name: &str) {
+        self.flat = None;
         if let NodeData::Element(e) = &mut self.nodes[id.0].data
             && let Some(i) = e.attrs.iter().position(|a| qualified(&a.name) == name)
         {
@@ -381,6 +423,7 @@ impl Document {
 
     /// Sets the attribute named `name` (`prefix:local` or `local`) in namespace `ns`.
     pub fn set_attr_ns(&mut self, id: NodeId, ns: &Namespace, name: &str, value: &str) {
+        self.flat = None;
         let (prefix, local) = split_qualified(name);
         if let NodeData::Element(e) = &mut self.nodes[id.0].data {
             match e
@@ -403,6 +446,7 @@ impl Document {
 
     /// Removes the attribute `local` in namespace `ns`.
     pub fn remove_attr_ns(&mut self, id: NodeId, ns: &Namespace, local: &str) {
+        self.flat = None;
         if let NodeData::Element(e) = &mut self.nodes[id.0].data {
             e.attrs
                 .retain(|a| !(a.name.ns == *ns && &*a.name.local == local));
@@ -455,6 +499,228 @@ impl Document {
             doc: self,
             next: self.nodes[id.0].first_child,
         }
+    }
+
+    /// Attaches a new, empty shadow root to `host` (DOM, `attachShadow()`); `None`
+    /// when the element cannot host one or already has one.
+    pub fn attach_shadow(&mut self, host: NodeId, open: bool) -> Option<NodeId> {
+        let e = self.element(host)?;
+        if e.shadow_root.is_some() || !can_host_shadow(e) {
+            return None;
+        }
+        let root = self.push(NodeData::Document);
+        if let NodeData::Element(e) = &mut self.nodes[host.0].data {
+            e.shadow_root = Some(root);
+        }
+        self.shadows.insert(root, Shadow { host, open });
+        self.flat = None;
+        Some(root)
+    }
+
+    /// The shadow root attached to an element.
+    pub fn shadow_root(&self, host: NodeId) -> Option<NodeId> {
+        self.element(host)?.shadow_root
+    }
+
+    /// The host and mode of a shadow root; `None` for other nodes.
+    pub fn shadow(&self, root: NodeId) -> Option<Shadow> {
+        self.shadows.get(&root).copied()
+    }
+
+    /// Whether the document has shadow roots.
+    pub fn has_shadow_roots(&self) -> bool {
+        !self.shadows.is_empty()
+    }
+
+    /// The shadow roots whose hosts are in the document (also inside other shadow
+    /// trees), in the order of their hosts in the flat tree.
+    pub fn shadow_roots(&self) -> Vec<NodeId> {
+        let mut out = Vec::new();
+        if self.shadows.is_empty() {
+            return out;
+        }
+        let mut stack = vec![Self::ROOT];
+        while let Some(scope) = stack.pop() {
+            for n in self.descendants(scope) {
+                if let Some(r) = self.element(n).and_then(|e| e.shadow_root) {
+                    out.push(r);
+                    stack.push(r);
+                }
+            }
+        }
+        out
+    }
+
+    /// The root of the node tree `id` is in: the document node, a shadow root, or a
+    /// detached node.
+    pub fn tree_root(&self, id: NodeId) -> NodeId {
+        let mut cur = id;
+        while let Some(p) = self.nodes[cur.0].parent {
+            cur = p;
+        }
+        cur
+    }
+
+    /// The host of the shadow tree `id` is in, if it is in one.
+    pub fn containing_shadow_host(&self, id: NodeId) -> Option<NodeId> {
+        if self.shadows.is_empty() {
+            return None;
+        }
+        self.shadow(self.tree_root(id)).map(|s| s.host)
+    }
+
+    /// Computes the flat tree, after the last change to the document.
+    pub fn update_flat_tree(&mut self) {
+        if self.flat.is_none() && !self.shadows.is_empty() {
+            self.flat = Some(self.build_flat_tree());
+        }
+    }
+
+    /// The slot `id` is assigned to, in the flat tree last computed.
+    pub fn assigned_slot(&self, id: NodeId) -> Option<NodeId> {
+        self.flat.as_ref()?.slot.get(&id).copied()
+    }
+
+    /// The nodes assigned to a slot (not its fallback children), in the flat tree last
+    /// computed.
+    pub fn assigned_nodes(&self, slot: NodeId) -> Vec<NodeId> {
+        let Some(flat) = &self.flat else {
+            return Vec::new();
+        };
+        let mut out: Vec<NodeId> = flat
+            .slot
+            .iter()
+            .filter(|&(_, s)| *s == slot)
+            .map(|(&n, _)| n)
+            .collect();
+        out.sort_by_key(|n| self.index_in_parent(*n));
+        out
+    }
+
+    fn index_in_parent(&self, id: NodeId) -> usize {
+        let mut i = 0;
+        let mut cur = self.nodes[id.0].prev_sibling;
+        while let Some(p) = cur {
+            i += 1;
+            cur = self.nodes[p.0].prev_sibling;
+        }
+        i
+    }
+
+    /// The children of a node in the flat tree (the node tree's without shadow roots,
+    /// or before [`Document::update_flat_tree`]).
+    pub fn flat_children(&self, id: NodeId) -> Vec<NodeId> {
+        if let Some(c) = self.flat.as_ref().and_then(|f| f.children.get(&id)) {
+            return c.clone();
+        }
+        self.children(id).collect()
+    }
+
+    /// The parent of a node in the flat tree.
+    pub fn flat_parent(&self, id: NodeId) -> Option<NodeId> {
+        if let Some(&p) = self.flat.as_ref().and_then(|f| f.parent.get(&id)) {
+            return p;
+        }
+        self.nodes[id.0].parent
+    }
+
+    /// Whether a node is in the flat tree of the document (light children of a host
+    /// that no slot takes, and template contents, are not).
+    pub fn in_flat_tree(&self, id: NodeId) -> bool {
+        let mut cur = id;
+        loop {
+            match self.flat_parent(cur) {
+                Some(p) => cur = p,
+                None => return cur == Self::ROOT,
+            }
+        }
+    }
+
+    /// The node and its descendants in the flat tree, in order.
+    pub fn flat_descendants(&self, id: NodeId) -> Vec<NodeId> {
+        let mut out = Vec::new();
+        let mut stack = vec![id];
+        while let Some(n) = stack.pop() {
+            out.push(n);
+            let kids = self.flat_children(n);
+            stack.extend(kids.into_iter().rev());
+        }
+        out
+    }
+
+    fn build_flat_tree(&self) -> FlatTree {
+        let mut flat = FlatTree::default();
+        for (&root, shadow) in &self.shadows {
+            let host = shadow.host;
+            // Only roots still attached to their host count.
+            if self.shadow_root(host) != Some(root) {
+                continue;
+            }
+            // The slots of the shadow tree, in tree order; the first of each name.
+            let mut slots: Vec<(String, NodeId)> = Vec::new();
+            for n in self.descendants(root) {
+                if let Some(e) = self.element(n)
+                    && e.is_html("slot")
+                {
+                    let name = e.attr("name").unwrap_or("").to_owned();
+                    if !slots.iter().any(|(s, _)| *s == name) {
+                        slots.push((name, n));
+                    }
+                }
+            }
+            let mut assigned: HashMap<NodeId, Vec<NodeId>> = HashMap::new();
+            for c in self.children(host) {
+                let name = match &self.nodes[c.0].data {
+                    NodeData::Element(e) => e.attr("slot").unwrap_or(""),
+                    NodeData::Text(_) => "",
+                    _ => {
+                        flat.parent.insert(c, None);
+                        continue;
+                    }
+                };
+                match slots.iter().find(|(s, _)| s == name) {
+                    Some(&(_, slot)) => {
+                        assigned.entry(slot).or_default().push(c);
+                        flat.slot.insert(c, slot);
+                        flat.parent.insert(c, Some(slot));
+                    }
+                    None => {
+                        flat.parent.insert(c, None);
+                    }
+                }
+            }
+            for (slot, nodes) in assigned {
+                // The fallback content of a slot with assigned nodes is not shown.
+                for c in self.children(slot) {
+                    flat.parent.insert(c, None);
+                }
+                flat.children.insert(slot, nodes);
+            }
+            let kids: Vec<NodeId> = self.children(root).collect();
+            for &c in &kids {
+                flat.parent.insert(c, Some(host));
+            }
+            flat.children.insert(host, kids);
+        }
+        // Deeper than `MAX_DEPTH` in the flat tree (slotted content below deep slots,
+        // nested shadow trees): left out, as the recursive layout could not take it.
+        let mut stack = vec![(Self::ROOT, 0usize)];
+        while let Some((n, level)) = stack.pop() {
+            let kids = match flat.children.get(&n) {
+                Some(c) => c.clone(),
+                None => self.children(n).collect(),
+            };
+            if level >= MAX_DEPTH {
+                for c in kids {
+                    flat.parent.insert(c, None);
+                    flat.slot.remove(&c);
+                }
+                flat.children.insert(n, Vec::new());
+                continue;
+            }
+            stack.extend(kids.into_iter().map(|c| (c, level + 1)));
+        }
+        flat
     }
 
     /// The element children of a node, in order.
@@ -626,6 +892,10 @@ struct Sink {
     nodes: RefCell<Vec<Node>>,
     quirks_mode: RefCell<QuirksMode>,
     errors: RefCell<Vec<String>>,
+    shadows: RefCell<HashMap<NodeId, Shadow>>,
+    /// Whether `<template shadowrootmode>` attaches a shadow root (whole documents;
+    /// not `innerHTML` or `DOMParser`, as in browsers).
+    declarative_shadow: bool,
 }
 
 impl Default for Sink {
@@ -634,6 +904,8 @@ impl Default for Sink {
             nodes: RefCell::new(vec![new_node(NodeData::Document)]),
             quirks_mode: RefCell::new(QuirksMode::NoQuirks),
             errors: RefCell::new(Vec::new()),
+            shadows: RefCell::new(HashMap::new()),
+            declarative_shadow: false,
         }
     }
 }
@@ -663,11 +935,43 @@ fn shallow_copy(data: &NodeData) -> (NodeData, Option<NodeId>) {
                 name: e.name.clone(),
                 attrs: e.attrs.clone(),
                 template_contents: None,
+                shadow_root: None,
             }),
             e.template_contents,
         ),
         d => (d.clone(), None),
     }
+}
+
+/// Whether an element can have a shadow root (DOM, `attachShadow()`): a custom
+/// element name, or one of the HTML elements listed there.
+fn can_host_shadow(e: &Element) -> bool {
+    if e.name.ns != ns!(html) {
+        return false;
+    }
+    let local = &*e.name.local;
+    local.contains('-')
+        || matches!(
+            local,
+            "article"
+                | "aside"
+                | "blockquote"
+                | "body"
+                | "div"
+                | "footer"
+                | "h1"
+                | "h2"
+                | "h3"
+                | "h4"
+                | "h5"
+                | "h6"
+                | "header"
+                | "main"
+                | "nav"
+                | "p"
+                | "section"
+                | "span"
+        )
 }
 
 fn new_node(data: NodeData) -> Node {
@@ -807,6 +1111,8 @@ impl TreeSink for Sink {
             nodes: self.nodes.into_inner(),
             quirks_mode: self.quirks_mode.into_inner(),
             errors: self.errors.into_inner(),
+            shadows: self.shadows.into_inner(),
+            flat: None,
         }
     }
 
@@ -831,6 +1137,7 @@ impl TreeSink for Sink {
             name,
             attrs,
             template_contents,
+            shadow_root: None,
         }))
     }
 
@@ -911,6 +1218,46 @@ impl TreeSink for Sink {
 
     fn remove_from_parent(&self, target: &NodeId) {
         self.detach(*target);
+    }
+
+    fn allow_declarative_shadow_roots(&self, _intended_parent: &NodeId) -> bool {
+        self.declarative_shadow
+    }
+
+    /// `<template shadowrootmode>`: its contents become the shadow root of `host`
+    /// (HTML, "attach a shadow root"); the template itself is not inserted.
+    fn attach_declarative_shadow(
+        &self,
+        host: &NodeId,
+        template: &NodeId,
+        attrs: &[Attribute],
+    ) -> bool {
+        let open = match attrs
+            .iter()
+            .find(|a| a.name.ns == ns!() && &*a.name.local == "shadowrootmode")
+            .map(|a| a.value.to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("open") => true,
+            Some("closed") => false,
+            _ => return false,
+        };
+        let mut nodes = self.nodes.borrow_mut();
+        let contents = match &nodes[template.0].data {
+            NodeData::Element(e) => e.template_contents,
+            _ => None,
+        };
+        let (Some(root), NodeData::Element(e)) = (contents, &mut nodes[host.0].data) else {
+            return false;
+        };
+        if e.shadow_root.is_some() || !can_host_shadow(e) {
+            return false;
+        }
+        e.shadow_root = Some(root);
+        self.shadows
+            .borrow_mut()
+            .insert(root, Shadow { host: *host, open });
+        true
     }
 
     fn reparent_children(&self, node: &NodeId, new_parent: &NodeId) {

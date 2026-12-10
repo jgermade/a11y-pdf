@@ -45,6 +45,22 @@ What scripts can reach:
   External scripts, style sheets and images load like any resource of the document:
   relative paths and `file:` URLs, inside `--root` when it is given.
 
+Shadow DOM and custom elements:
+
+- Declarative shadow roots (`<template shadowrootmode="open|closed">`) attach while
+  parsing, with or without scripts; scripts can call `attachShadow()`.
+- Rendering follows the flat tree: a host shows its shadow tree, slots show the nodes
+  assigned to them by name (or their fallback content), and unassigned nodes are not
+  rendered. Inheritance, the structure tree, quotes and `lang` follow it too.
+- Styles are scoped: a shadow tree's sheets reach only that tree, plus `:host`,
+  `:host()` and `::slotted()` (with `::before`, `::after` and `::marker`). Between
+  trees, the outer tree's normal declarations win and the inner tree's `!important`
+  ones do.
+- `customElements` (`define`, `get`, `getName`, `whenDefined`, `upgrade`) with
+  constructors, `connectedCallback` and `attributeChangedCallback`.
+- Not supported: `::part()`, `:host-context()`, `:has-slotted`, manual slot assignment,
+  `adoptedStyleSheets`, `disconnectedCallback` and customized built-in elements.
+
 Limits (`ScriptOptions`; a script that reaches one is stopped or refused, the error is
 reported, and rendering goes on with the document as the scripts left it):
 

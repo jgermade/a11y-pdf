@@ -15,16 +15,24 @@
     let w = cache.get(id);
     if (w) return w;
     const k = h.kind(id);
-    w =
-      k === 1
-        ? new Element(id)
-        : k === 3
-          ? new Text(id)
-          : k === 8
-            ? new Comment(id)
-            : k === 9
-              ? new DocumentFragment(id)
-              : new Node(id);
+    if (k === 1 && h.ns(id) === HTML_NS) {
+      // (HTMLElement's constructor is for custom elements: wrappers are made without it.)
+      w = Object.create(HTMLElement.prototype);
+      Object.defineProperty(w, "__id", { value: id });
+    } else {
+      w =
+        k === 1
+          ? new Element(id)
+          : k === 3
+            ? new Text(id)
+            : k === 8
+              ? new Comment(id)
+              : k === 9
+                ? h.shadowHost(id) >= 0
+                  ? new ShadowRoot(id)
+                  : new DocumentFragment(id)
+                : new Node(id);
+    }
     cache.set(id, w);
     return w;
   }
@@ -120,7 +128,9 @@
     event = event || new Event(type, { bubbles: type === "DOMContentLoaded" || type === "click" });
     event.target = target;
     const path = [];
-    for (let n = target; n; n = n instanceof Node ? n.parentNode : null) path.push(n);
+    // (A composed event goes on from a shadow root to its host.)
+    const up = (n) => n.parentNode || (event.composed && n instanceof ShadowRoot ? n.host : null);
+    for (let n = target; n; n = n instanceof Node ? up(n) : null) path.push(n);
     // An event at the document reaches the window, except `load` (HTML, 8.1.8.1).
     if (path[path.length - 1] === document && event.type !== "load") path.push(g);
     event._path = path;
@@ -225,8 +235,13 @@
       return n;
     }
     get isConnected() {
-      for (let n = this; n; n = n.parentNode) if (n === document) return true;
+      // (Shadow-including: a shadow tree is connected when its host is.)
+      for (let n = this; n; n = n.parentNode || (n instanceof ShadowRoot ? n.host : null)) if (n === document) return true;
       return false;
+    }
+    get assignedSlot() {
+      const s = wrap(h.assignedSlot(this.__id));
+      return s && h.shadowOpen(h.root(s.__id)) ? s : null;
     }
     get textContent() {
       return h.textContent(this.__id);
@@ -251,6 +266,7 @@
       }
       if (!h.append(this.__id, idOf(child)))
         throw new DOMException("the node cannot go there (inside itself, too deep, or not a child this node can hold)", "HierarchyRequestError");
+      connected(child);
       return child;
     }
     insertBefore(child, ref) {
@@ -261,6 +277,7 @@
       if (ref && ref.parentNode !== this) throw new DOMException("the reference node is not a child of this node", "NotFoundError");
       if (!h.insertBefore(this.__id, idOf(child), ref ? idOf(ref) : -1))
         throw new DOMException("the node cannot go there (inside itself, too deep, or not a child this node can hold)", "HierarchyRequestError");
+      connected(child);
       return child;
     }
     removeChild(child) {
@@ -306,10 +323,13 @@
       this.before(...nodes);
       if (this.parentNode === p) p.removeChild(this);
     }
-    getRootNode() {
+    getRootNode(options) {
       let n = this;
-      while (n.parentNode) n = n.parentNode;
-      return n;
+      for (;;) {
+        while (n.parentNode) n = n.parentNode;
+        if (!(options && options.composed && n instanceof ShadowRoot)) return n;
+        n = n.host;
+      }
     }
     get baseURI() {
       return g.location.href;
@@ -682,10 +702,15 @@
     setAttribute(name, value) {
       name = attrName(this, name);
       if (!name || /[\s"'>\/=]/.test(name)) throw new DOMException("invalid attribute name", "InvalidCharacterError");
+      const old = upgraded.has(this.__id) ? this.getAttribute(name) : null;
       stored(h.setAttr(this.__id, name, String(value)));
+      attributeChanged(this, name, old, String(value));
     }
     removeAttribute(name) {
-      h.removeAttr(this.__id, attrName(this, name));
+      name = attrName(this, name);
+      const old = upgraded.has(this.__id) ? this.getAttribute(name) : null;
+      h.removeAttr(this.__id, name);
+      if (old !== null) attributeChanged(this, name, old, null);
     }
     hasAttribute(name) {
       return this.getAttribute(name) !== null;
@@ -818,6 +843,7 @@
       const r = h.setInner(this.__id, String(v));
       stored(r);
       if (r === 0) throw new DOMException("the markup is nested too deeply: part of it was left out", "HierarchyRequestError");
+      for (const c of this.childNodes) connected(c);
     }
     get outerHTML() {
       return serialize(this, "");
@@ -995,8 +1021,33 @@
     animate() {
       return { finished: Promise.resolve(), cancel() {}, finish() {}, play() {}, pause() {} };
     }
-    attachShadow() {
-      throw new DOMException("shadow trees are not supported", "NotSupportedError");
+    attachShadow(init) {
+      const mode = init && init.mode;
+      if (mode !== "open" && mode !== "closed") throw new TypeError("attachShadow: mode must be \"open\" or \"closed\"");
+      const r = h.attachShadow(this.__id, mode === "open");
+      if (r === -1) throw new DOMException("this element cannot have a shadow root, or already has one", "NotSupportedError");
+      return made(r);
+    }
+    get shadowRoot() {
+      const r = h.shadowRoot(this.__id);
+      return r >= 0 && h.shadowOpen(r) ? wrap(r) : null;
+    }
+    assignedNodes(options) {
+      const out = [];
+      const add = (slot) => {
+        const nodes = h.assignedNodes(slot.__id).map(wrap);
+        // Without assigned nodes, `flatten` gives the fallback content.
+        const list = nodes.length || !(options && options.flatten) ? nodes : slot.childNodes;
+        for (const n of list) {
+          if (options && options.flatten && n.nodeType === 1 && n.localName === "slot") add(n);
+          else out.push(n);
+        }
+      };
+      if (this.localName === "slot") add(this);
+      return out;
+    }
+    assignedElements(options) {
+      return this.assignedNodes(options).filter((n) => n.nodeType === 1);
     }
   }
 
@@ -1108,6 +1159,175 @@
     }
   }
 
+  class ShadowRoot extends DocumentFragment {
+    get host() {
+      return wrap(h.shadowHost(this.__id));
+    }
+    get mode() {
+      return h.shadowOpen(this.__id) ? "open" : "closed";
+    }
+    get delegatesFocus() {
+      return false;
+    }
+    get slotAssignment() {
+      return "named";
+    }
+    get clonable() {
+      return false;
+    }
+    get serializable() {
+      return false;
+    }
+    get activeElement() {
+      return null;
+    }
+    getHTML() {
+      return this.innerHTML;
+    }
+  }
+
+  Object.defineProperty(ShadowRoot.prototype, "innerHTML", Object.getOwnPropertyDescriptor(Element.prototype, "innerHTML"));
+
+  // Custom elements (HTML, section 4.13): definitions, upgrades and the callbacks
+  // that matter before rendering (constructor, connected, attribute changes).
+  const definitions = new Map();
+  const definedClasses = new Map();
+  const whenDefined = new Map();
+  const upgraded = new Set();
+  let upgrading = null;
+
+  class HTMLElement extends Element {
+    constructor() {
+      // Upgrading an element: the constructor runs on its existing wrapper.
+      if (upgrading) {
+        const w = upgrading;
+        upgrading = null;
+        Object.setPrototypeOf(w, new.target.prototype);
+        return w;
+      }
+      const name = definedClasses.get(new.target);
+      if (!name) throw new TypeError("Illegal constructor");
+      const w = made(h.create(name, HTML_NS));
+      Object.setPrototypeOf(w, new.target.prototype);
+      upgraded.add(w.__id);
+      return w;
+    }
+  }
+
+  function reportError(e) {
+    h.error(String(e && e.stack ? e + "\n" + e.stack : e));
+  }
+
+  function upgrade(el) {
+    if (upgraded.has(el.__id) || el.namespaceURI !== HTML_NS) return;
+    const def = definitions.get(el.localName);
+    if (!def) return;
+    upgraded.add(el.__id);
+    upgrading = el;
+    try {
+      const made = new def.cls();
+      if (made !== el) throw new TypeError("a custom element constructor must not return another object");
+    } catch (e) {
+      reportError(e);
+      return;
+    } finally {
+      upgrading = null;
+    }
+    if (typeof el.attributeChangedCallback === "function") {
+      for (const name of def.observed) {
+        const v = el.getAttribute(name);
+        if (v !== null) callback(el, "attributeChangedCallback", name, null, v);
+      }
+    }
+    if (el.isConnected) callback(el, "connectedCallback");
+  }
+
+  function callback(el, name, ...args) {
+    if (typeof el[name] !== "function") return;
+    try {
+      el[name](...args);
+    } catch (e) {
+      reportError(e);
+    }
+  }
+
+  // After `node` was inserted: upgrades the custom elements in it (shadow trees
+  // included) and calls `connectedCallback` of those already upgraded.
+  function connected(node) {
+    if (!definitions.size || !node.isConnected) return;
+    const visit = (n) => {
+      if (n.nodeType === 1) {
+        if (upgraded.has(n.__id)) callback(n, "connectedCallback");
+        else upgrade(n);
+        const r = h.shadowRoot(n.__id);
+        if (r >= 0) for (const c of wrap(r).childNodes) visit(c);
+      }
+      for (const c of n.childNodes) visit(c);
+    };
+    visit(node);
+  }
+
+  function attributeChanged(el, name, old, value) {
+    if (!upgraded.has(el.__id) || old === value) return;
+    const def = definitions.get(el.localName);
+    if (def && def.observed.includes(name)) callback(el, "attributeChangedCallback", name, old, value);
+  }
+
+  const customElements = {
+    define(name, cls, options) {
+      name = String(name);
+      if (!/^[a-z][a-z0-9._\u00b7\u00c0-\uffff]*-[-a-z0-9._\u00b7\u00c0-\uffff]*$/.test(name))
+        throw new DOMException(`"${name}" is not a valid custom element name`, "SyntaxError");
+      if (definitions.has(name)) throw new DOMException(`"${name}" is already defined`, "NotSupportedError");
+      if (typeof cls !== "function") throw new TypeError("customElements.define needs a class");
+      if (options && options.extends) throw new DOMException("customized built-in elements are not supported", "NotSupportedError");
+      const observed = Array.from(cls.observedAttributes || [], String);
+      definitions.set(name, { cls, observed });
+      definedClasses.set(cls, name);
+      // Elements already in the document are upgraded in tree order.
+      const all = [];
+      const visit = (n) => {
+        if (n.nodeType === 1 && n.localName === name) all.push(n);
+        if (n.nodeType === 1) {
+          const r = h.shadowRoot(n.__id);
+          if (r >= 0) for (const c of wrap(r).childNodes) visit(c);
+        }
+        for (const c of n.childNodes) visit(c);
+      };
+      visit(document);
+      for (const el of all) upgrade(el);
+      const waiting = whenDefined.get(name);
+      if (waiting) waiting.resolve(cls);
+    },
+    get(name) {
+      const def = definitions.get(String(name));
+      return def ? def.cls : undefined;
+    },
+    getName(cls) {
+      return definedClasses.get(cls) || null;
+    },
+    whenDefined(name) {
+      name = String(name);
+      const def = definitions.get(name);
+      if (def) return Promise.resolve(def.cls);
+      let w = whenDefined.get(name);
+      if (!w) {
+        let resolve;
+        const promise = new Promise((r) => (resolve = r));
+        w = { promise, resolve };
+        whenDefined.set(name, w);
+      }
+      return w.promise;
+    },
+    upgrade(root) {
+      const visit = (n) => {
+        if (n.nodeType === 1) upgrade(n);
+        for (const c of n.childNodes) visit(c);
+      };
+      visit(root);
+    },
+  };
+
   class Document extends Node {
     get nodeName() {
       return "#document";
@@ -1194,7 +1414,10 @@
     createElement(name) {
       name = String(name);
       if (!name || /[\s"'>\/=<]/.test(name)) throw new DOMException("invalid element name", "InvalidCharacterError");
-      return made(h.create(name, HTML_NS));
+      const el = made(h.create(name, HTML_NS));
+      // A defined custom element is constructed at once.
+      if (definitions.size) upgrade(el);
+      return el;
     }
     createElementNS(ns, name) {
       name = String(name);
@@ -2185,7 +2408,10 @@
     document,
     Node,
     Element,
-    HTMLElement: Element,
+    HTMLElement,
+    ShadowRoot,
+    customElements,
+    HTMLSlotElement: HTMLElement,
     SVGElement: Element,
     Text,
     Comment,

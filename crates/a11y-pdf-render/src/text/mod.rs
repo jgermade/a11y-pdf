@@ -488,7 +488,7 @@ fn language(doc: &Document, node: Option<NodeId>) -> Option<Language> {
         {
             return Language::parse(lang).ok();
         }
-        cur = n.parent;
+        cur = doc.flat_parent(id);
     }
     None
 }
