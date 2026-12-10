@@ -121,3 +121,15 @@ fn sliced_content_is_tagged_once() {
     assert!(out.accessibility.is_empty(), "{:?}", out.accessibility);
     assert!(report.passed(), "{}", report.to_text());
 }
+
+#[test]
+fn transforms_that_compose_out_of_range_do_not_break_the_render() {
+    // Each scale is finite; sixty of them nested overflow, and clipping under the
+    // composed transform used to panic in the PDF writer.
+    let open = "<div style='transform: scale(10); overflow: hidden'>".repeat(60);
+    let close = "</div>".repeat(60);
+    let out = render(&format!(
+        "<!doctype html><html lang=en><title>T</title>{open}<p>deep</p>{close}"
+    ));
+    assert_eq!(out.pages, 1);
+}

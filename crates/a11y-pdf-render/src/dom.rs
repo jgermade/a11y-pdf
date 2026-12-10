@@ -18,7 +18,15 @@ use html5ever::{Attribute, LocalName, Namespace, ParseOpts, Prefix, QualName, ns
 /// As in browsers' parsers (Blink caps at 512), the parser attaches what would be
 /// deeper to the ancestor at this depth instead; insertions that would go deeper
 /// fail.
-pub const MAX_DEPTH: usize = 512;
+///
+/// 256 on `wasm32`: there is no growing the stack there (no `stacker`), and each
+/// level also takes room on the stack of the engine that runs the module, which a page
+/// cannot enlarge (V8 gives about 1 MB; nested grids need some 2.4 KB of it a level).
+pub const MAX_DEPTH: usize = if cfg!(target_arch = "wasm32") {
+    256
+} else {
+    512
+};
 
 /// Index of a node in a [`Document`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]

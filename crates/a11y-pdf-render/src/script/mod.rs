@@ -11,10 +11,14 @@
 //! order on a virtual clock (no real waiting). A time and a memory limit stop scripts
 //! that run away.
 
+mod clock;
+
+pub use clock::monotonic;
+
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use rquickjs::context::EvalOptions;
 use rquickjs::function::Func;
@@ -38,6 +42,15 @@ pub struct ScriptOptions {
     pub max_nodes: usize,
     /// The most bytes of text and attribute values the scripts may add.
     pub max_text: usize,
+    /// The most stack the JavaScript engine may use, in bytes; deeper recursion throws a
+    /// `RangeError`. 1 MiB by default; 512 KiB on `wasm32`, where each frame also takes
+    /// room on the stack of the engine that runs the module (V8 gives about 1 MB), and
+    /// running out of that one traps the whole module instead of throwing.
+    pub max_stack: usize,
+    /// The clock the time limit is measured with: the time since any fixed origin.
+    /// [`monotonic`] by default, which on `wasm32-unknown-unknown` (no clock there)
+    /// counts work instead of time; set a host clock to limit wall time.
+    pub clock: fn() -> Duration,
 }
 
 impl Default for ScriptOptions {
@@ -48,6 +61,12 @@ impl Default for ScriptOptions {
             max_timers: 10_000,
             max_nodes: 500_000,
             max_text: 64 << 20,
+            max_stack: if cfg!(target_arch = "wasm32") {
+                512 << 10
+            } else {
+                1 << 20
+            },
+            clock: monotonic,
         }
     }
 }
@@ -184,9 +203,10 @@ fn run(
 ) -> rquickjs::Result<usize> {
     let rt = Runtime::new()?;
     rt.set_memory_limit(options.memory_limit);
-    rt.set_max_stack_size(1 << 20);
-    let deadline = Instant::now() + options.time_limit;
-    rt.set_interrupt_handler(Some(Box::new(move || Instant::now() > deadline)));
+    rt.set_max_stack_size(options.max_stack);
+    let clock = options.clock;
+    let deadline = clock().saturating_add(options.time_limit);
+    rt.set_interrupt_handler(Some(Box::new(move || clock() > deadline)));
     // Rejected promises without a handler, by an id set on the promise: reported if
     // still unhandled when the promise jobs have run (as browsers do).
     let rejected: Rc<RefCell<BTreeMap<u32, String>>> = Rc::default();
@@ -234,7 +254,7 @@ fn run(
         ctx.globals().remove("__host")?;
         let report = |e: String| errors.borrow_mut().push(e);
         let drain = |ctx: &Ctx<'_>| {
-            drain(ctx, deadline, &report);
+            drain(ctx, clock, deadline, &report);
             for (_, reason) in std::mem::take(&mut *rejected.borrow_mut()) {
                 report(format!("unhandled promise rejection: {reason}"));
             }
@@ -257,7 +277,7 @@ fn run(
             ran += 1;
             let _ = current.call::<_, ()>((-1,));
             drain(&ctx);
-            if Instant::now() > deadline {
+            if clock() > deadline {
                 report("scripts stopped: time limit".into());
                 return Ok(());
             }
@@ -283,7 +303,7 @@ fn run(
                     break;
                 }
             }
-            if Instant::now() > deadline {
+            if clock() > deadline {
                 report("timers stopped: time limit".into());
                 ran_out = false;
                 break;
@@ -301,12 +321,12 @@ fn run(
 }
 
 /// Runs the pending promise jobs.
-fn drain(ctx: &Ctx<'_>, deadline: Instant, report: &dyn Fn(String)) {
+fn drain(ctx: &Ctx<'_>, clock: fn() -> Duration, deadline: Duration, report: &dyn Fn(String)) {
     for _ in 0..10_000 {
         match ctx.drain_jobs() {
             Ok(()) => return,
             // Interrupted: the time limit is reported by the caller.
-            Err(_) if Instant::now() > deadline => return,
+            Err(_) if clock() > deadline => return,
             Err(_) => {
                 // The job's exception is pending in the context.
                 let e = rquickjs::CaughtError::from_error(ctx, rquickjs::Error::Exception);

@@ -361,6 +361,22 @@ fn fixed_boxes_repeat_on_every_page() {
 }
 
 #[test]
+fn nested_fixed_boxes_are_placed_once_per_page() {
+    // Each fixed box is on every page once, however deep fixed boxes nest (placing
+    // the inner ones again from every copy of the outer ones grew as pages^depth).
+    let open = "<div style='position: fixed; top: 0'>".repeat(12);
+    let close = "</div>".repeat(12);
+    let (s, tree, layout) = run(&format!(
+        "<div style='height: 500px'></div>{open}<div class=in style='height: 5px'></div>{close}\
+         <div style='height: 100px'></div>"
+    ));
+    assert_eq!(layout.pages.len(), 3);
+    let copies = find(&layout, &s, &tree, "in");
+    let pages: Vec<usize> = copies.iter().map(|(page, _)| *page).collect();
+    assert_eq!(pages, [0, 1, 2]);
+}
+
+#[test]
 fn no_placeholders_remain() {
     let (_, _, layout) = run("<div style='position: absolute'>
            <div style='position: absolute'><span style='position: absolute'>x</span></div>

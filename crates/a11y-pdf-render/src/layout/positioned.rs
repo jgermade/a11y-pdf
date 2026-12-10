@@ -352,6 +352,12 @@ impl Engine<'_> {
                 }
                 continue;
             }
+            // A fixed box in a repeated copy (of a fixed box, or of a table header or
+            // footer) is already on every page from the original copy: placing it again
+            // from each copy would multiply it by the pages at each level of nesting.
+            if fixed && p.repeated.is_some() {
+                continue;
+            }
             // An absolutely positioned box in a repeated copy (a table header or footer)
             // is repeated only when its containing block is repeated with it.
             if !fixed

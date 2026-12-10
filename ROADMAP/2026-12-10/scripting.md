@@ -226,3 +226,46 @@ gantt
     S5 layout-dependent reads            :s5, after s4, 5d
     S7 Intl                              :s7, after s4, 3d
 ```
+
+## Update after S4
+
+S4 (WASM build with scripts) is done. The renderer builds and runs for
+`wasm32-unknown-unknown` with scripts (rquickjs vendors a libc for that target; the
+build needs clang, which the CI runners have). `tools/wasm-check` is a minimal module
+and a Node runner; CI builds it, renders the check pages and compares the PDFs with
+native ones (byte for byte the same). Measured: 12.5 MiB (5.0 MiB gzipped) with
+scripts, 1 MiB of it for QuickJS; 1.4 to 1.8 times slower than native once compiled.
+
+Next candidates, none started:
+
+- **Packaging for the web**: a `wasm-bindgen` (or plain ESM) package with a typed API,
+  fonts loaded on demand instead of bundled (5.7 MiB of the module), and a worker so a
+  render does not block the page. Needs a decision on how fonts ship.
+- **S5 layout reads** and **S7 Intl**: still to decide, as before.
+
+| Phase | State |
+| --- | --- |
+| S1 prototype | done |
+| S2 DOM coverage | done |
+| S3 hardening: fuzzing, limits review, security notes in the docs | done |
+| S6 shadow DOM (flat tree, scoped styles, declarative shadow roots) | done |
+| S4 WASM build with scripts | done |
+| Web package (bindings, fonts on demand, worker) | to decide |
+| S5 layout-dependent reads (two passes) | to decide |
+| S7 Intl (number and date formatting by locale) | to decide |
+
+```mermaid
+gantt
+    title Scripting track (after S4)
+    dateFormat YYYY-MM-DD
+    section Done
+    S1 rquickjs prototype, CLI, WPT      :done, s1, 2026-12-10, 1d
+    S2 DOM coverage                      :done, s2, 2026-12-10, 1d
+    S3 fuzzing, limits, docs             :done, s3, 2026-12-10, 1d
+    S6 shadow DOM                        :done, s6, 2026-12-10, 1d
+    S4 WASM build with scripts           :done, s4, 2026-12-10, 1d
+    section Decisions
+    Web package                          :w1, 2026-12-11, 5d
+    S5 layout-dependent reads            :s5, 2026-12-11, 5d
+    S7 Intl                              :s7, 2026-12-11, 3d
+```

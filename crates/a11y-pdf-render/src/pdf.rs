@@ -939,6 +939,25 @@ fn clip_path(s: &ComputedStyle, f: &Fragment) -> Option<krilla::geom::Path> {
     pb.finish()
 }
 
+/// `t`, or no transform when it would take the current one out of range: nested
+/// transforms each of them finite (`scale(10)` a few dozen levels deep) can compose to
+/// one that overflows, and the PDF writer cannot place anything under it. Such a box
+/// would be too large to see; it is painted untransformed instead.
+fn bounded(surface: &Surface, t: &Transform) -> Transform {
+    // The current transform times `t` (`t` applies first).
+    let m = surface.ctm();
+    let composed = [
+        m.sx() * t.sx() + m.kx() * t.ky(),
+        m.ky() * t.sx() + m.sy() * t.ky(),
+        m.sx() * t.kx() + m.kx() * t.sy(),
+        m.ky() * t.kx() + m.sy() * t.sy(),
+        m.sx() * t.tx() + m.kx() * t.ty() + m.tx(),
+        m.ky() * t.tx() + m.sy() * t.ty() + m.ty(),
+    ];
+    let ok = composed.iter().all(|v| v.is_finite() && v.abs() < 1e12);
+    if ok { *t } else { Transform::identity() }
+}
+
 /// The transform of box style `s` for its fragment at `r`, if it has one to paint
 /// (translations are applied by layout).
 fn paint_transform(s: &ComputedStyle, r: crate::layout::Rect) -> Option<Transform> {
@@ -1337,7 +1356,7 @@ impl Painter<'_, '_> {
                 cur = self.tree.get(a).parent;
             }
             for (a, t) in chain.iter().rev() {
-                surface.push_transform(t);
+                surface.push_transform(&bounded(surface, t));
                 self.applied.push(*a);
             }
             // The clips of the boxes around its containing block.
@@ -1433,7 +1452,7 @@ impl Painter<'_, '_> {
             .flatten();
         let transformed = transform.is_some();
         if let Some(t) = transform {
-            surface.push_transform(&t);
+            surface.push_transform(&bounded(surface, &t));
             self.applied.push(f.id);
         }
         let visible = s.visibility == Visibility::Visible;
@@ -2018,6 +2037,9 @@ pub struct RenderOptions<'a> {
     /// Run the document's inline scripts before styling it (off by default; needs the
     /// `scripts` feature: see `crate::script`).
     pub scripts: bool,
+    /// Limits for the scripts, and the clock they are measured with.
+    #[cfg(feature = "scripts")]
+    pub script_options: crate::script::ScriptOptions,
 }
 
 /// What [`render_html`] produced and what it could not use.
@@ -2047,17 +2069,16 @@ pub struct RenderOutput {
 /// Parses the document and, when asked to, runs its scripts on it.
 fn parse_and_run_scripts(
     html: &str,
-    scripts: bool,
+    options: &RenderOptions,
     load: &dyn Fn(&str) -> Option<String>,
 ) -> (crate::dom::Document, Vec<String>) {
-    if !scripts {
+    if !options.scripts {
         return (crate::dom::Document::parse(html), Vec::new());
     }
     #[cfg(feature = "scripts")]
     {
         let dom = crate::dom::Document::parse_with_scripting(html, true);
-        let options = crate::script::ScriptOptions::default();
-        let (dom, report) = crate::script::run_scripts(dom, Some(load), &options);
+        let (dom, report) = crate::script::run_scripts(dom, Some(load), &options.script_options);
         (dom, report.errors)
     }
     #[cfg(not(feature = "scripts"))]
@@ -2095,7 +2116,7 @@ fn render_html_in(html: &str, options: &RenderOptions) -> Result<RenderOutput, S
         load: Some(&load_text),
         ..StyleOptions::default()
     };
-    let (dom, script_errors) = parse_and_run_scripts(html, options.scripts, &load_text);
+    let (dom, script_errors) = parse_and_run_scripts(html, options, &load_text);
     let doc = style_document(dom, &style_options);
     let mut tree = crate::boxes::build_box_tree(&doc);
 

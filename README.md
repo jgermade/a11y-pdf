@@ -71,7 +71,8 @@ reported, and rendering goes on with the document as the scripts left it):
 | Timers and animation frames after the scripts | 10,000 |
 | Nodes the scripts may add to the document | 500,000 |
 | Text and attribute bytes the scripts may add | 64 MiB |
-| Depth of the document tree (also without scripts) | 512 |
+| JavaScript stack | 1 MiB (512 KiB on wasm32) |
+| Depth of the document tree (also without scripts) | 512 (256 on wasm32) |
 
 Deeper markup is attached at the deepest allowed level, as browsers' parsers do;
 a script that would nest deeper gets a `HierarchyRequestError`. Uncaught exceptions,
@@ -91,6 +92,43 @@ Security notes:
   grid items again at each width they are measured at, past which they are sized
   less exactly), but a hostile document can still take seconds, or ask for thousands
   of pages: keep a wall-clock timeout and an output size limit around the process.
+
+## WebAssembly
+
+The renderer, the checker and the model build for `wasm32-unknown-unknown`, scripts
+included (QuickJS is C: the build needs clang). `tools/wasm-check` is a minimal module
+around the renderer, without `wasm-bindgen`, and a Node runner:
+
+```bash
+tools/wasm-check/run.sh   # build, render on Node and natively, compare the PDFs
+```
+
+The module imports three functions from `env`: `__rquickjs_host_now_us` (the clock
+QuickJS needs, microseconds since the epoch), and `a11y_load` / `a11y_load_into` (the
+resource loader); see `tools/wasm-check/src/lib.rs`. Its PDFs are byte for byte the
+same as native ones built with the same features. Differences from native builds:
+
+- **Time limit.** There is no clock on `wasm32-unknown-unknown`: by default the
+  scripts' time limit counts work (a deterministic budget of operations) instead of
+  time. Set `ScriptOptions::clock` to a host clock to limit wall time.
+- **Depth.** Documents nest at most 256 levels (512 natively), and the JavaScript
+  stack is 512 KiB (1 MiB natively): the stack of the engine that runs the module
+  (about 1 MB in V8) cannot grow. The module itself links a 16 MiB stack
+  (`tools/wasm-check/build.rs`): embedders need as much.
+- **Panics trap.** A bug that panics, which a native build reports as a script error
+  and carries on from, traps the module: make a new instance after a trap
+  (`tools/wasm-check` keeps the panic's message in its report for the host).
+
+Size and speed (`wasm-release` profile, measured on Node 22):
+
+| | Size | Gzipped |
+| --- | --- | --- |
+| With scripts | 12.5 MiB | 5.0 MiB |
+| Without scripts | 11.5 MiB | 4.7 MiB |
+
+Of that, 5.7 MiB are the bundled Noto fonts (the `noto` feature). The script corpus
+renders 1.4 to 1.8 times slower than natively once V8 has compiled the module, and 2
+to 3.5 times on the first render.
 
 ## Repository conventions
 
