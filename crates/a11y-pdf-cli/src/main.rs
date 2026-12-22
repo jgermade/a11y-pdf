@@ -87,6 +87,10 @@ enum Command {
         /// title="...">` too. Of the PDF/A levels, only 3a, 3b and 3u allow them.
         #[arg(long, value_name = "FILE[=DESCRIPTION]")]
         attach: Vec<String>,
+        /// Make text fields, menus, lists, check boxes and radio buttons fillable. Without
+        /// it, they are drawn with their values.
+        #[arg(long)]
+        fillable_forms: bool,
         /// Report format, on standard output.
         #[arg(short, long, value_enum, default_value_t = Format::Text)]
         format: Format,
@@ -197,6 +201,7 @@ struct RenderArgs<'a> {
     pdf_a: Option<PdfA>,
     date: Option<Date>,
     attach: &'a [String],
+    fillable_forms: bool,
     format: Format,
 }
 
@@ -282,6 +287,7 @@ fn render(args: &RenderArgs) -> ExitCode {
         pdf_a: args.pdf_a,
         date,
         attachments,
+        fillable_forms: args.fillable_forms,
         ..RenderOptions::default()
     };
     let out = match render_html(&html, &options) {
@@ -345,6 +351,9 @@ fn render(args: &RenderArgs) -> ExitCode {
             for url in &out.unloaded_images {
                 eprintln!("  image not loaded: {}", shorten(url));
             }
+            for reason in &out.unfillable {
+                eprintln!("  not fillable: {reason}");
+            }
             for url in &out.unloaded_attachments {
                 eprintln!("  attachment not loaded: {}", shorten(url));
             }
@@ -400,6 +409,8 @@ fn render_report(out: &a11y_pdf_render::pdf::RenderOutput, written: bool) -> Str
         "missing_glyphs": out.missing_glyphs.iter().collect::<String>(),
         "unloaded_stylesheets": out.unloaded_stylesheets,
         "unloaded_images": out.unloaded_images,
+        "fields": out.fields,
+        "unfillable": out.unfillable,
         "unloaded_attachments": out.unloaded_attachments,
         "unloaded_fonts": fonts,
         "script_errors": out.script_errors,
@@ -440,6 +451,7 @@ fn main() -> ExitCode {
             pdf_a,
             date,
             attach,
+            fillable_forms,
             format,
         } => render(&RenderArgs {
             input: &input,
@@ -451,6 +463,7 @@ fn main() -> ExitCode {
             pdf_a,
             date,
             attach: &attach,
+            fillable_forms,
             format,
         }),
     }

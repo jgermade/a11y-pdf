@@ -166,6 +166,21 @@ impl FontDb {
         names
     }
 
+    /// The font of fillable form fields: the regular sans-serif one, if it is TrueType.
+    pub(crate) fn form_font(&mut self) -> Option<crate::acroform::FormFont> {
+        let families: Vec<_> = self
+            .cx
+            .collection
+            .generic_families(GenericFamily::SansSerif)
+            .collect();
+        families.into_iter().find_map(|id| {
+            let family = self.cx.collection.family(id)?;
+            let info = family.default_font()?;
+            let data = info.load(Some(&mut self.cx.source_cache))?;
+            crate::acroform::FormFont::new(data.as_ref(), info.index())
+        })
+    }
+
     /// Maps the CSS generic families to the bundled families.
     fn set_generics(&mut self) {
         let ids = |db: &mut Self, generic: Generic| {

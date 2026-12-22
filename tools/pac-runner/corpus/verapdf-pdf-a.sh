@@ -47,6 +47,8 @@ for level in 2a 2b 2u 3a 3b 3u; do
             -o "$OUT/$level/with-attachment.pdf"
         ;;
     esac
+    "$BIN" render "$CORPUS/forms.html" --pdf-a "$level" --date 2026-12-22 \
+        --fillable-forms -o "$OUT/$level/forms-fillable.pdf"
     expect "$level" "$level"
 done
 expect 2a ua1

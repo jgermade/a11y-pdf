@@ -160,6 +160,7 @@ pub unsafe extern "C" fn a11y_render(
         pdf_a,
         date,
         attachments,
+        fillable_forms: options.fillable_forms,
     };
     match render_html(&html, &render) {
         Ok(out) => {

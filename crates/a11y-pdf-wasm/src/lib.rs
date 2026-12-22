@@ -42,6 +42,8 @@ pub struct Options {
     pub date: Option<String>,
     /// Files to attach.
     pub attachments: Vec<AttachmentOptions>,
+    /// Make the form controls fillable.
+    pub fillable_forms: bool,
 }
 
 /// A file to attach: the host gives its bytes as those of a resource.
@@ -112,6 +114,8 @@ pub fn report(out: &a11y_pdf_render::pdf::RenderOutput, missing: &[String]) -> s
         "missingGlyphs": out.missing_glyphs.iter().collect::<String>(),
         "unloadedImages": out.unloaded_images,
         "unloadedStylesheets": out.unloaded_stylesheets,
+        "fields": out.fields,
+        "unfillable": out.unfillable,
         "unloadedAttachments": out.unloaded_attachments,
         "unloadedFonts": out.fonts.unloaded.iter().map(|(u, why)| serde_json::json!({"url": u, "reason": why})).collect::<Vec<_>>(),
         "missing": missing,

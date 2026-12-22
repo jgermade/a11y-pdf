@@ -159,3 +159,14 @@ test("attaches files", async () => {
     TypeError,
   );
 });
+
+test("makes forms fillable", async () => {
+  const text = (pdf) => new TextDecoder("latin1").decode(pdf);
+  const html = doc('<p><label>Name <input name="who" value="Ana"></label> <label>City <input name="city" value="Łódź"></label></p>');
+  const { pdf, report } = await renderer.render(html, { fillableForms: true });
+  assert.equal(report.pdfUa, true, JSON.stringify(report.accessibility));
+  assert.equal(report.fields, 1);
+  assert.equal(report.unfillable.length, 1);
+  assert.ok(text(pdf).includes("/T(who)/TU(Name)"));
+  assert.ok(!text((await renderer.render(html)).pdf).includes("/AcroForm"));
+});

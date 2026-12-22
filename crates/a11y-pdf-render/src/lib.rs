@@ -7,6 +7,7 @@
 //! the structure tree and accessibility diagnostics ([`tagging`]), PDF/UA-1 output
 //! ([`pdf`]), PDF/A ([`archival`]) and attached files ([`attachments`]).
 
+mod acroform;
 pub mod archival;
 pub mod attachments;
 pub mod boxes;
