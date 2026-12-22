@@ -30,10 +30,12 @@ missing_docs = "warn"
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
 
-# For WebAssembly builds (`tools/wasm-check`): smaller code, no symbol names.
+# For WebAssembly builds: one unit, no symbol names. `opt-level = "s"` would make the module
+# 10% smaller, but long documents take about 30% longer; with 3 the first render, which
+# includes compiling the module, is slower.
 [profile.wasm-release]
 inherits = "release"
-opt-level = "s"
+opt-level = 2
 lto = true
 codegen-units = 1
 strip = true
