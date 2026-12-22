@@ -196,9 +196,9 @@ Size and speed (`wasm-release` profile, measured on Node 22):
 | With scripts | 12.5 MiB | 5.0 MiB |
 | Without scripts | 11.5 MiB | 4.7 MiB |
 
-Of that, 5.7 MiB are the bundled Noto fonts (the `noto` feature). The script corpus
-renders 1.4 to 1.8 times slower than natively once V8 has compiled the module, and 2
-to 3.5 times on the first render.
+Of that, 5.7 MiB are the bundled Noto fonts (the `noto` feature). A report of
+121 pages takes 1.15 times as long as natively once V8 has compiled the module, and 2.1
+times on the first render (Chromium 156, without scripts).
 
 ## Repository conventions
 

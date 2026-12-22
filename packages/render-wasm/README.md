@@ -117,8 +117,10 @@ A bug in the renderer that panics stops the WebAssembly instance: `render` rejec
 | `a11y_pdf.wasm` | 8.2 MiB | 2.8 MiB |
 | `fonts/` (Noto, loaded on first render) | 4.3 MiB | 2.25 MiB |
 
-Rendering is 1.4 to 1.8 times slower than the native renderer once the module is
-compiled, and 2 to 3.5 times on the first render.
+A report of 121 pages takes 1.15 times as long as with the native renderer once the engine
+has compiled the module, and 2.1 times on the first render (measured in Chromium 156). The
+first render of a short document is mostly compilation, about 0.1 s: keep the renderer for
+the next ones.
 
 ## License
 
