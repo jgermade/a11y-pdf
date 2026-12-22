@@ -95,7 +95,7 @@ fn describe(stats: &ContentStats) -> String {
 /// (ISO 32000-1, 14.7.4.2), so assistive technology never reaches it. An element claims an
 /// MCID through its K entry or, for page content, through the parent tree (the page's
 /// StructParents entry), which is how PAC resolves it.
-fn untagged(c: &Context<'_>, s: &mut Sink) {
+pub(super) fn untagged(c: &Context<'_>, s: &mut Sink) {
     for p in &c.content.pages {
         let mut stats = p.untagged.clone();
         let mut unreferenced = 0;

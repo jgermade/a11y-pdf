@@ -32,18 +32,46 @@ enum Format {
     Json,
 }
 
+/// Standard to check against.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum StandardArg {
+    /// PDF/UA-2 when the file says it conforms to it, PDF/UA-1 otherwise.
+    Auto,
+    /// PDF/UA-1 (ISO 14289-1).
+    Ua1,
+    /// PDF/UA-2 (ISO 14289-2).
+    Ua2,
+}
+
+impl StandardArg {
+    fn resolve(self, doc: &a11y_pdf_model::Document) -> a11y_pdf_check::Standard {
+        match self {
+            StandardArg::Auto => a11y_pdf_check::declared_standard(doc),
+            StandardArg::Ua1 => a11y_pdf_check::Standard::Ua1,
+            StandardArg::Ua2 => a11y_pdf_check::Standard::Ua2,
+        }
+    }
+}
+
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Check a PDF against PDF/UA-1.
+    /// Check a PDF against PDF/UA-1 or PDF/UA-2.
     Check {
         /// PDF file to check.
         input: PathBuf,
+        /// Standard to check against.
+        #[arg(short, long, value_enum, default_value_t = StandardArg::Auto)]
+        standard: StandardArg,
         /// Report format.
         #[arg(short, long, value_enum, default_value_t = Format::Text)]
         format: Format,
     },
     /// List the rules of the checker.
-    Rules,
+    Rules {
+        /// Standard whose rules are listed (`auto` lists those of PDF/UA-1).
+        #[arg(short, long, value_enum, default_value_t = StandardArg::Auto)]
+        standard: StandardArg,
+    },
     /// Render an HTML document to a tagged PDF/UA-1 file.
     ///
     /// Style sheets, fonts and images are loaded from paths relative to the HTML file
@@ -97,7 +125,7 @@ enum Command {
     },
 }
 
-fn check(input: &Path, format: Format) -> ExitCode {
+fn check(input: &Path, standard: StandardArg, format: Format) -> ExitCode {
     let data = match std::fs::read(input) {
         Ok(d) => d,
         Err(e) => {
@@ -115,7 +143,7 @@ fn check(input: &Path, format: Format) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let report = a11y_pdf_check::check(&doc);
+    let report = a11y_pdf_check::check_against(&doc, standard.resolve(&doc));
     match format {
         Format::Text => emit(&report.to_text()),
         Format::Json => emit(&format!("{}\n", report.to_json())),
@@ -431,10 +459,18 @@ fn emit(text: &str) {
 
 fn main() -> ExitCode {
     match Cli::parse().command {
-        Command::Check { input, format } => check(&input, format),
-        Command::Rules => {
+        Command::Check {
+            input,
+            standard,
+            format,
+        } => check(&input, standard, format),
+        Command::Rules { standard } => {
+            let standard = match standard {
+                StandardArg::Ua2 => a11y_pdf_check::Standard::Ua2,
+                StandardArg::Auto | StandardArg::Ua1 => a11y_pdf_check::Standard::Ua1,
+            };
             let mut text = String::new();
-            for r in a11y_pdf_check::catalogue() {
+            for r in a11y_pdf_check::catalogue_of(standard) {
                 let matterhorn = r.matterhorn.join(",");
                 text += &format!("{:<16} {matterhorn:<22} {}\n", r.id, r.summary);
             }

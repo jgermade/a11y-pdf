@@ -55,6 +55,8 @@ fn main() {
             print(&tree, &tree.top_level, 0);
             let _ = ElemId(0);
         }
-        println!("{}", a11y_pdf_check::check(&doc).to_text());
+        let standard = a11y_pdf_check::declared_standard(&doc);
+        let report = a11y_pdf_check::check_against(&doc, standard);
+        println!("{}", report.to_text());
     }
 }

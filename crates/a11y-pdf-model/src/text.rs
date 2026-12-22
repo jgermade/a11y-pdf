@@ -93,6 +93,13 @@ fn strip_language_escapes(s: &str) -> String {
     out
 }
 
+/// Whether a string has characters of the private use areas of Unicode.
+pub fn has_private_use(s: &str) -> bool {
+    s.chars().any(|c| {
+        matches!(c, '\u{E000}'..='\u{F8FF}' | '\u{F0000}'..='\u{FFFFD}' | '\u{100000}'..='\u{10FFFD}')
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -96,7 +96,7 @@ pub(super) fn rules() -> Vec<Rule> {
 /// Clause 5 and 7.1 (paragraph 8) require properties *in* the XMP metadata, so a file
 /// without a Metadata stream, or with malformed XMP, fails them instead of being exempt
 /// (PAC reports these files the same way).
-fn identification(c: &Context<'_>, s: &mut Sink) {
+pub(super) fn identification(c: &Context<'_>, s: &mut Sink) {
     match &c.xmp {
         None => s.check(false, || {
             Finding::new(
@@ -121,7 +121,7 @@ fn part_is_one(c: &Context<'_>, s: &mut Sink) {
     }
 }
 
-fn prefix_rule(prop: Option<&crate::xmp::Property>, name: &str, s: &mut Sink) {
+pub(super) fn prefix_rule(prop: Option<&crate::xmp::Property>, name: &str, s: &mut Sink) {
     if let Some(p) = prop {
         let prefix = p.prefix.as_deref().unwrap_or("");
         s.check(prefix == "pdfuaid", || {
@@ -132,7 +132,7 @@ fn prefix_rule(prop: Option<&crate::xmp::Property>, name: &str, s: &mut Sink) {
     }
 }
 
-fn part_prefix(c: &Context<'_>, s: &mut Sink) {
+pub(super) fn part_prefix(c: &Context<'_>, s: &mut Sink) {
     prefix_rule(c.xmp().and_then(|x| x.part.as_ref()), "part", s);
 }
 
@@ -160,7 +160,7 @@ fn header(c: &Context<'_>, s: &mut Sink) {
     });
 }
 
-fn marked(c: &Context<'_>, s: &mut Sink) {
+pub(super) fn marked(c: &Context<'_>, s: &mut Sink) {
     s.check(c.catalog.marked == Some(true), || {
         Finding::new(match c.catalog.marked {
             None => "the catalog has no MarkInfo Marked entry".to_string(),
@@ -176,13 +176,13 @@ fn suspects(c: &Context<'_>, s: &mut Sink) {
     });
 }
 
-fn metadata(c: &Context<'_>, s: &mut Sink) {
+pub(super) fn metadata(c: &Context<'_>, s: &mut Sink) {
     s.check(c.catalog.xmp.is_some(), || {
         Finding::new("the catalog has no Metadata stream").object(c.catalog.obj)
     });
 }
 
-fn dc_title(c: &Context<'_>, s: &mut Sink) {
+pub(super) fn dc_title(c: &Context<'_>, s: &mut Sink) {
     match &c.xmp {
         None => s.check(false, || {
             Finding::new("the catalog has no Metadata stream, so there is no dc:title")
@@ -197,7 +197,7 @@ fn dc_title(c: &Context<'_>, s: &mut Sink) {
     }
 }
 
-fn display_doc_title(c: &Context<'_>, s: &mut Sink) {
+pub(super) fn display_doc_title(c: &Context<'_>, s: &mut Sink) {
     s.check(c.catalog.display_doc_title == Some(true), || {
         Finding::new(match c.catalog.display_doc_title {
             None => "the catalog has no ViewerPreferences DisplayDocTitle entry".to_string(),
@@ -207,7 +207,7 @@ fn display_doc_title(c: &Context<'_>, s: &mut Sink) {
     });
 }
 
-fn struct_tree_root(c: &Context<'_>, s: &mut Sink) {
+pub(super) fn struct_tree_root(c: &Context<'_>, s: &mut Sink) {
     s.check(c.catalog.has_struct_tree, || {
         Finding::new("the catalog has no StructTreeRoot").object(c.catalog.obj)
     });
@@ -230,7 +230,7 @@ pub(super) fn is_language_tag(tag: &str) -> bool {
     valid(primary, true) && parts.all(|p| valid(p, false))
 }
 
-fn lang_syntax(c: &Context<'_>, s: &mut Sink) {
+pub(super) fn lang_syntax(c: &Context<'_>, s: &mut Sink) {
     if let Some(lang) = &c.catalog.lang {
         s.check(is_language_tag(lang), || {
             Finding::new(format!(

@@ -68,6 +68,77 @@ pub const STANDARD_TYPES: &[&str] = &[
     "Form",
 ];
 
+/// Structure types of the PDF 2.0 namespace (ISO 32000-2, 14.8.4), besides `H1`, `H2`...
+pub const STANDARD_TYPES_2: &[&str] = &[
+    "Document",
+    "DocumentFragment",
+    "Part",
+    "Sect",
+    "Div",
+    "Aside",
+    "NonStruct",
+    "P",
+    "H",
+    "Title",
+    "FENote",
+    "Sub",
+    "Lbl",
+    "Span",
+    "Em",
+    "Strong",
+    "Link",
+    "Annot",
+    "Form",
+    "Ruby",
+    "RB",
+    "RT",
+    "RP",
+    "Warichu",
+    "WT",
+    "WP",
+    "L",
+    "LI",
+    "LBody",
+    "Table",
+    "TR",
+    "TH",
+    "TD",
+    "THead",
+    "TBody",
+    "TFoot",
+    "Caption",
+    "Figure",
+    "Formula",
+    "Artifact",
+];
+
+/// The namespaces with standard structure types (ISO 32000-2, 14.8.6).
+pub mod namespace {
+    /// PDF 1.7, the default of elements without a namespace.
+    pub const PDF1: &str = "http://iso.org/pdf/ssn";
+    /// PDF 2.0.
+    pub const PDF2: &str = "http://iso.org/pdf2/ssn";
+    /// MathML 3.0.
+    pub const MATHML: &str = "http://www.w3.org/1998/Math/MathML";
+}
+
+/// Whether `s` is a numbered heading: `H1`, `H2`... without a limit, as in PDF 2.0.
+pub fn is_numbered_heading(s: &str) -> bool {
+    s.strip_prefix('H').is_some_and(|n| {
+        !n.starts_with('0') && !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())
+    })
+}
+
+/// Whether `s` is a standard structure type of a namespace.
+pub fn is_standard_in(ns: &str, s: &str) -> bool {
+    match ns {
+        namespace::PDF1 => is_standard_type(s),
+        namespace::PDF2 => STANDARD_TYPES_2.contains(&s) || is_numbered_heading(s),
+        namespace::MATHML => true,
+        _ => false,
+    }
+}
+
 /// Whether `s` is a standard structure type of PDF 1.7.
 pub fn is_standard_type(s: &str) -> bool {
     STANDARD_TYPES.contains(&s)
@@ -136,6 +207,27 @@ pub struct StructElem {
     pub table: TableAttributes,
     /// Whether a `Layout` attribute gives a `BBox` of four numbers (ISO 32000-1, 14.8.5.4.3).
     pub has_bbox: bool,
+    /// Namespace (`/NS`), an index into [`StructTree::namespaces`].
+    pub namespace: Option<usize>,
+    /// Structure elements this one refers to (`/Ref`).
+    pub refs: Vec<ObjRef>,
+    /// `ListNumbering` of a `List` attribute object.
+    pub list_numbering: Option<String>,
+    /// `NoteType` of an `FENote` attribute object.
+    pub note_type: Option<String>,
+}
+
+/// A namespace dictionary (ISO 32000-2, 14.7.4). Two of them may have the same URL and
+/// different role maps.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Namespace {
+    /// Object, if indirect.
+    pub obj: Option<ObjRef>,
+    /// Its URL (`/NS`).
+    pub url: String,
+    /// `/RoleMapNS`: type to (type, namespace index). Without a namespace, the target is in
+    /// the default one.
+    pub role_map: BTreeMap<String, (String, Option<usize>)>,
 }
 
 /// Table attributes of a structure element (ISO 32000-1, 14.8.5.7).
@@ -186,6 +278,8 @@ pub struct StructTree {
     pub parent_tree: BTreeMap<i64, ParentTreeValue>,
     /// `/ParentTreeNextKey`.
     pub parent_tree_next_key: Option<i64>,
+    /// The namespaces that `/Namespaces`, elements and role maps refer to.
+    pub namespaces: Vec<Namespace>,
     /// Problems found while reading.
     pub diagnostics: Vec<Diagnostic>,
     by_obj: HashMap<ObjRef, ElemId>,
@@ -220,6 +314,65 @@ impl StructTree {
         }
     }
 
+    /// The target of the role mapping of a type, in the role map of its namespace.
+    pub fn role_target(&self, raw: &str, ns: Option<usize>) -> Option<(&str, Option<usize>)> {
+        match ns {
+            None => self.role_map.get(raw).map(|t| (t.as_str(), None)),
+            Some(i) => self.namespaces[i]
+                .role_map
+                .get(raw)
+                .map(|(t, ns)| (t.as_str(), *ns)),
+        }
+    }
+
+    /// The URL of a namespace; elements without one are in that of PDF 1.7.
+    pub fn namespace_url(&self, ns: Option<usize>) -> &str {
+        ns.map_or(namespace::PDF1, |i| &self.namespaces[i].url)
+    }
+
+    /// As [`Self::resolve_role`], in the namespaces of PDF 2.0. Returns the namespace of
+    /// the standard type too.
+    pub fn resolve_role_ns<'a>(
+        &'a self,
+        raw: &'a str,
+        ns: Option<usize>,
+    ) -> (RoleResolution, &'a str) {
+        let mut current = (raw, ns);
+        let mut seen = HashSet::new();
+        loop {
+            let (ty, ns) = current;
+            let url = self.namespace_url(ns);
+            if is_standard_in(url, ty) {
+                return (RoleResolution::Standard(ty.to_string()), url);
+            }
+            if !seen.insert(current) {
+                return (RoleResolution::Cycle, url);
+            }
+            match self.role_target(ty, ns) {
+                Some(next) => current = next,
+                None => return (RoleResolution::NonStandard(ty.to_string()), url),
+            }
+        }
+    }
+
+    /// Sets the standard type of every element from its namespace, as PDF 2.0 does,
+    /// instead of from the role map only. MathML types have their namespace's prefix
+    /// (`MathML:math`), so that they are not taken for others of the same name.
+    pub fn use_namespaces(&mut self) {
+        let types: Vec<Option<String>> = self
+            .elements
+            .iter()
+            .map(|e| match self.resolve_role_ns(&e.raw_type, e.namespace) {
+                (RoleResolution::Standard(t), namespace::MATHML) => Some(format!("MathML:{t}")),
+                (RoleResolution::Standard(t), _) => Some(t),
+                _ => None,
+            })
+            .collect();
+        for (e, t) in self.elements.iter_mut().zip(types) {
+            e.standard_type = t;
+        }
+    }
+
     /// Structure path from the top, for example `Document/Sect/P`.
     pub fn path(&self, id: ElemId) -> String {
         let mut parts = Vec::new();
@@ -249,6 +402,11 @@ impl StructTree {
                     tree.role_map
                         .insert(key.as_str().to_string(), target.as_str().to_string());
                 }
+            }
+        }
+        if let Some(spaces) = root.get::<Array<'_>>(b"Namespaces") {
+            for n in spaces.raw_iter() {
+                tree.read_namespace(n, xref);
             }
         }
         if let Some(parent_tree) = root.get::<Dict<'_>>(b"ParentTree") {
@@ -285,6 +443,54 @@ impl StructTree {
             }
         }
         Some(tree)
+    }
+
+    /// Reads a namespace dictionary, once, and the ones its role map refers to. Returns its
+    /// index in `namespaces`.
+    fn read_namespace(&mut self, ns: MaybeRef<Object<'_>>, xref: &XRef) -> Option<usize> {
+        let (obj, d) = match ns {
+            MaybeRef::Ref(r) => {
+                let r = ObjRef::from(r);
+                if let Some(i) = self.namespaces.iter().position(|n| n.obj == Some(r)) {
+                    return Some(i);
+                }
+                (Some(r), xref.get::<Dict<'_>>(r.to_hayro())?)
+            }
+            MaybeRef::NotRef(Object::Dict(d)) => (None, d),
+            MaybeRef::NotRef(_) => return None,
+        };
+        let index = self.namespaces.len();
+        self.namespaces.push(Namespace {
+            obj,
+            url: text(&d, b"NS").unwrap_or_default(),
+            role_map: BTreeMap::new(),
+        });
+        let map = match d.get_raw::<Dict<'_>>(b"RoleMapNS") {
+            Some(MaybeRef::Ref(r)) => xref.get::<Dict<'_>>(ObjRef::from(r).to_hayro()),
+            Some(MaybeRef::NotRef(map)) => Some(map),
+            None => None,
+        };
+        for key in map.iter().flat_map(|m| m.keys()) {
+            let target = match map.as_ref().and_then(|m| m.get::<Object<'_>>(key.as_ref())) {
+                Some(Object::Name(n)) => (n.as_str().to_string(), None),
+                Some(Object::Array(a)) => {
+                    let mut items = a.raw_iter();
+                    let Some(MaybeRef::NotRef(Object::Name(n))) = items.next() else {
+                        continue;
+                    };
+                    let name = n.as_str().to_string();
+                    (
+                        name,
+                        items.next().and_then(|ns| self.read_namespace(ns, xref)),
+                    )
+                }
+                _ => continue,
+            };
+            self.namespaces[index]
+                .role_map
+                .insert(key.as_str().to_string(), target);
+        }
+        Some(index)
     }
 
     fn read_number_tree(
@@ -380,6 +586,8 @@ struct Attrs {
     table: TableAttributes,
     print_field_role: Option<String>,
     has_bbox: bool,
+    list_numbering: Option<String>,
+    note_type: Option<String>,
 }
 
 impl Attrs {
@@ -409,6 +617,16 @@ impl Attrs {
                     self.has_bbox = nums == 4 && b.raw_iter().count() == 4;
                 }
             }
+            Some(b"List") => {
+                if let Some(v) = a.get::<Name<'_>>(b"ListNumbering") {
+                    self.list_numbering = Some(v.as_str().to_string());
+                }
+            }
+            Some(b"FENote") => {
+                if let Some(v) = a.get::<Name<'_>>(b"NoteType") {
+                    self.note_type = Some(v.as_str().to_string());
+                }
+            }
             Some(b"PrintField") => {
                 if let Some(r) = a.get::<Name<'_>>(b"Role") {
                     self.print_field_role = Some(r.as_str().to_string());
@@ -428,6 +646,8 @@ impl Attrs {
             self.table.headers = t.headers.clone();
         }
         self.has_bbox |= other.has_bbox;
+        self.list_numbering = other.list_numbering.clone().or(self.list_numbering.take());
+        self.note_type = other.note_type.clone().or(self.note_type.take());
         self.print_field_role = other
             .print_field_role
             .clone()
@@ -663,6 +883,9 @@ impl<'x> Reader<'_, 'x> {
         if let Some(a) = d.get::<Object<'_>>(b"A") {
             attrs.apply_object(a);
         }
+        let namespace = d
+            .get_raw::<Object<'_>>(b"NS")
+            .and_then(|ns| self.tree.read_namespace(ns, self.xref));
         let id = ElemId(self.tree.elements.len());
         self.tree.elements.push(StructElem {
             obj,
@@ -679,6 +902,20 @@ impl<'x> Reader<'_, 'x> {
             print_field_role: attrs.print_field_role,
             table: attrs.table,
             has_bbox: attrs.has_bbox,
+            namespace,
+            refs: d
+                .get::<Array<'_>>(b"Ref")
+                .map(|a| {
+                    a.raw_iter()
+                        .filter_map(|r| match r {
+                            MaybeRef::Ref(r) => Some(ObjRef::from(r)),
+                            MaybeRef::NotRef(_) => None,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+            list_numbering: attrs.list_numbering,
+            note_type: attrs.note_type,
             ..Default::default()
         });
         if let Some(r) = obj {

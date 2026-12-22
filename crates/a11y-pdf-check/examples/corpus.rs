@@ -1,16 +1,17 @@
 //! Measures the checker against a corpus whose files are named
-//! `<clause>-t<NN>-<pass|fail>-<x>.pdf`, such as the PDF/UA-1 section of the veraPDF corpus:
+//! `<clause>-t<NN>-<pass|fail>-<x>.pdf`, such as the PDF/UA sections of the veraPDF corpus:
 //!
 //! ```text
-//! cargo run --release -p a11y-pdf-check --example corpus -- <dir> [--verbose]
+//! cargo run --release -p a11y-pdf-check --example corpus -- <dir> [--ua2] [--verbose]
 //! ```
 //!
-//! A `fail` file must make rule `ua1-<clause>-<NN>` fail; a `pass` file must not.
+//! A `fail` file must make rule `ua1-<clause>-<NN>` (`ua2-...` with `--ua2`) fail; a `pass`
+//! file must not. The other rules that fail in `pass` files are listed at the end.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use a11y_pdf_check::{Outcome, check};
+use a11y_pdf_check::{Outcome, Standard, check_against};
 use a11y_pdf_model::Document;
 
 #[derive(Default)]
@@ -39,7 +40,7 @@ fn pdfs(dir: &Path, out: &mut Vec<PathBuf>) {
 }
 
 /// `7.1-t03-fail-a` → (`ua1-7.1-3`, false)
-fn parse_name(stem: &str) -> Option<(String, bool)> {
+fn parse_name(stem: &str, prefix: &str) -> Option<(String, bool)> {
     let (clause, rest) = stem.split_once("-t")?;
     // One corpus file is named `7-18.3-t01-...` instead of `7.18.3-t01-...`.
     let clause = clause.replace('-', ".");
@@ -50,7 +51,7 @@ fn parse_name(stem: &str) -> Option<(String, bool)> {
         "fail" => false,
         _ => return None,
     };
-    Some((format!("ua1-{clause}-{n}"), pass))
+    Some((format!("{prefix}-{clause}-{n}"), pass))
 }
 
 /// Corpus tests whose condition is split over several rules in the current numbering
@@ -62,6 +63,8 @@ fn rules_for(test: &str) -> Vec<String> {
         "ua1-7.2-27" => &["ua1-7.2-28"],
         // ISO 14289-1 7.18.7 (file attachments) defers to 7.11 (embedded files).
         "ua1-7.18.7-1" => &["ua1-7.11-1"],
+        // The configuration of 8.7-t02-fail-a has no Name: it is a test of 8.7-1.
+        "ua2-8.7-2" => &["ua2-8.7-1"],
         _ => &[],
     };
     std::iter::once(test.to_string())
@@ -70,7 +73,7 @@ fn rules_for(test: &str) -> Vec<String> {
 }
 
 fn sort_key(rule: &str) -> (Vec<u32>, u32) {
-    let body = rule.trim_start_matches("ua1-");
+    let body = rule.split_once('-').map_or(rule, |(_, r)| r);
     let (clause, test) = body.rsplit_once('-').unwrap_or((body, "0"));
     (
         clause.split('.').filter_map(|p| p.parse().ok()).collect(),
@@ -81,19 +84,25 @@ fn sort_key(rule: &str) -> (Vec<u32>, u32) {
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let Some(dir) = args.get(1) else {
-        eprintln!("usage: corpus <dir> [--verbose]");
+        eprintln!("usage: corpus <dir> [--ua2] [--verbose]");
         std::process::exit(2);
     };
     let verbose = args.iter().any(|a| a == "--verbose");
+    let (standard, prefix) = if args.iter().any(|a| a == "--ua2") {
+        (Standard::Ua2, "ua2")
+    } else {
+        (Standard::Ua1, "ua1")
+    };
     let mut files = Vec::new();
     pdfs(Path::new(dir), &mut files);
     files.sort();
 
     let mut tallies: BTreeMap<String, Tally> = BTreeMap::new();
     let mut load_errors = Vec::new();
+    let mut others: BTreeMap<&str, Vec<String>> = BTreeMap::new();
     for f in &files {
         let stem = f.file_stem().unwrap().to_string_lossy().to_string();
-        let Some((rule, pass)) = parse_name(&stem) else {
+        let Some((rule, pass)) = parse_name(&stem, prefix) else {
             continue;
         };
         let doc = match Document::load(std::fs::read(f).unwrap()) {
@@ -103,7 +112,7 @@ fn main() {
                 continue;
             }
         };
-        let report = check(&doc);
+        let report = check_against(&doc, standard);
         let t = tallies.entry(rule.clone()).or_default();
         let result = report.result(&rule);
         t.implemented = rules_for(&rule).iter().any(|r| report.result(r).is_some());
@@ -112,6 +121,12 @@ fn main() {
             .any(|r| report.result(r).is_some_and(|r| r.outcome == Outcome::Fail));
         if pass {
             t.pass_files += 1;
+            let tested = rules_for(&rule);
+            for r in &report.results {
+                if r.outcome == Outcome::Fail && !tested.iter().any(|t| t == r.rule) {
+                    others.entry(r.rule).or_default().push(stem.clone());
+                }
+            }
             if failed {
                 let why = result
                     .and_then(|r| r.findings.first())
@@ -172,6 +187,12 @@ fn main() {
     println!(
         "fail files detected: {detected}/{fail_total}; pass files clean: {clean}/{pass_total}"
     );
+    if verbose {
+        println!("\nother rules that fail in pass files:");
+        for (rule, stems) in &others {
+            println!("{rule:<18} {:>4}  {}", stems.len(), stems.join(" "));
+        }
+    }
     for e in &load_errors {
         println!("load error: {e}");
     }
