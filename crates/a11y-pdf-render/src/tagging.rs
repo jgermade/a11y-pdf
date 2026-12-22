@@ -7,7 +7,7 @@
 //! its owner, and the structure tree is assembled afterwards in document order, which is
 //! the reading order.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::num::{NonZeroU16, NonZeroU32};
 
 use krilla::action::{Action, LinkAction};
@@ -178,6 +178,8 @@ pub(crate) struct Tagger<'a> {
     header_ids: HashMap<String, usize>,
     /// Problems found in the document.
     pub issues: Vec<AccessibilityIssue>,
+    /// Elements with `opacity` already reported (`None`: a page-margin box).
+    faded: HashSet<Option<NodeId>>,
 }
 
 fn element_of(doc: &StyledDocument, node: Option<NodeId>) -> Option<&Element> {
@@ -307,6 +309,7 @@ impl<'a> Tagger<'a> {
             anchors,
             header_ids: HashMap::new(),
             issues: Vec::new(),
+            faded: HashSet::new(),
         };
         for id in order {
             tagger.owner(id);
@@ -929,6 +932,56 @@ impl<'a> Tagger<'a> {
         }
     }
 
+    /// Reports content of box `id` that is painted inside boxes with `opacity` below 1.
+    ///
+    /// `krilla` 0.8.2 writes such a group as a form XObject and does not link the marked
+    /// content inside it to the structure tree, so assistive technology does not find it.
+    /// krilla#337 fixes it: remove this check with the first release that has it.
+    pub(crate) fn check_faded(&mut self, id: BoxId, faded: &[BoxId]) {
+        if faded.is_empty() || self.owner(self.tree.original(id)) == Owner::Artifact {
+            return;
+        }
+        for &group in faded {
+            let node = self.closest_element(group);
+            if !self.faded.insert(node) {
+                continue;
+            }
+            let d = &self.doc.document;
+            let what = match node {
+                Some(node) => {
+                    let name = d.element(node).map_or("", |e| &*e.name.local);
+                    let text = normalized(&d.text_content(node));
+                    if text.is_empty() {
+                        format!("<{name}>")
+                    } else {
+                        format!("<{name}> (\"{}\")", shorten(&text))
+                    }
+                }
+                None => "a page-margin box".to_owned(),
+            };
+            self.issues.push(AccessibilityIssue::error(
+                "ua1-7.1-3",
+                format!(
+                    "the content of {what} would be missing from the structure tree, \
+                     because of its opacity: use colors with alpha instead, or opacity: 1"
+                ),
+            ));
+        }
+    }
+
+    /// The element a box comes from: its own, or that of the closest box around it.
+    fn closest_element(&self, id: BoxId) -> Option<NodeId> {
+        let mut id = Some(self.tree.original(id));
+        while let Some(i) = id {
+            let b = self.tree.get(i);
+            if let Some(n) = b.node.filter(|&n| self.doc.document.element(n).is_some()) {
+                return Some(n);
+            }
+            id = b.parent;
+        }
+        None
+    }
+
     /// Gives an empty table cell an empty marked-content sequence, so the cell is kept
     /// in the structure tree (rows keep their number of cells). Call after painting the
     /// box's content.
@@ -1264,7 +1317,7 @@ fn union(a: KRect, b: KRect) -> KRect {
     .unwrap_or(a)
 }
 
-/// A URL cut to 60 characters for messages.
+/// A URL or text cut to 60 characters for messages.
 fn shorten(url: &str) -> String {
     match url.char_indices().nth(60) {
         Some((i, _)) => format!("{}...", &url[..i]),
