@@ -11,7 +11,7 @@
 
 pub mod counter_style;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::sync::Arc;
 
@@ -20,10 +20,11 @@ use crate::dom::{NodeData, NodeId};
 use crate::forms::{self, ControlKind};
 use crate::style::StyledDocument;
 use crate::style::properties::{
-    Appearance, ComputedStyle, Content, ContentItem, Display, Float, ListStylePosition,
-    ListStyleType, Position, Quotes, TargetRef, TextTransform, WhiteSpace, language_quotes,
+    Appearance, BorderCollapse, BoxSizing, ComputedStyle, Content, ContentItem, Display, Float,
+    ListStylePosition, ListStyleType, Position, Quotes, TargetRef, TextTransform, WhiteSpace,
+    language_quotes,
 };
-use crate::style::values::Rgba;
+use crate::style::values::{LengthPercentage, LengthPercentageAuto, MaxSize, Rgba};
 
 /// Index of a box in a [`BoxTree`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -259,6 +260,9 @@ pub struct BoxTree {
     /// The rendered legend of each fieldset: its first in-flow `legend` child, placed
     /// over the fieldset's top border (HTML, section 15.3.13).
     legends: HashMap<BoxId, BoxId>,
+    /// The anonymous table wrapper boxes, each around a table with captions
+    /// ([`Builder::wrap_captioned_tables`]).
+    table_wrappers: HashSet<BoxId>,
     /// `string-set` assignments, in document order.
     pub strings: Vec<StringAssignment>,
     /// The counters at each element with an `id`, for `target-counter()`.
@@ -340,6 +344,9 @@ impl BoxTree {
         b.parent = parent;
         let copy = self.push_detached(b);
         self.originals.insert(copy, self.original(id));
+        if self.table_wrappers.contains(&id) {
+            self.table_wrappers.insert(copy);
+        }
         for c in children {
             let c = self.copy_subtree(c, Some(copy));
             self.boxes[copy.0].children.push(c);
@@ -355,6 +362,12 @@ impl BoxTree {
     /// The rendered legend of fieldset box `id`, if it has one.
     pub fn rendered_legend(&self, id: BoxId) -> Option<BoxId> {
         self.legends.get(&id).copied()
+    }
+
+    /// Whether box `id` is an anonymous table wrapper box: its only child is a table
+    /// with captions.
+    pub fn is_table_wrapper(&self, id: BoxId) -> bool {
+        self.table_wrappers.contains(&id)
     }
 
     /// The inline boxes a block was inside before they were split around it, innermost
@@ -494,6 +507,7 @@ pub fn build_box_tree_with(doc: &StyledDocument, targets: &Targets) -> BoxTree {
         if let Some(&r) = boxes.first() {
             b.normalize(r);
             b.collapse_white_space(r);
+            b.wrap_captioned_tables(r);
             b.set_parents(r, None);
             b.tree.root = Some(r);
         }
@@ -1518,6 +1532,100 @@ impl Builder<'_> {
         let fixed = self.fix_block_container(cell, run);
         self.tree.boxes[cell.0].children = fixed;
         cell
+    }
+
+    /// Puts each table with captions that is laid out on its own (inline, floated,
+    /// absolutely positioned, or an item of a flex or grid container) in an anonymous
+    /// table wrapper box, which holds the table and its captions (CSS 2.1, section
+    /// 17.4). In normal flow the captions are siblings of the table there: no box is
+    /// needed.
+    fn wrap_captioned_tables(&mut self, root: BoxId) {
+        // (From the root: boxes split around blocks leave unused ones behind, with the
+        // same children.)
+        let mut stack = vec![root.0];
+        while let Some(parent) = stack.pop() {
+            let item = matches!(self.tree.boxes[parent].kind, BoxKind::Flex | BoxKind::Grid);
+            for i in 0..self.tree.boxes[parent].children.len() {
+                let table = self.tree.boxes[parent].children[i];
+                let b = self.get(table);
+                // (Running elements and footnotes are laid out as blocks in flow.)
+                let alone = b.is_inline_level()
+                    || matches!(b.style.float, Float::Left | Float::Right)
+                    || matches!(b.style.position, Position::Absolute | Position::Fixed)
+                    || (item && !b.is_out_of_flow());
+                if b.kind == BoxKind::Table
+                    && alone
+                    && b.children
+                        .iter()
+                        .any(|&c| self.get(c).kind == BoxKind::TableCaption)
+                {
+                    let wrapper = self.table_wrapper(table);
+                    self.tree.boxes[parent].children[i] = wrapper;
+                }
+                stack.push(table.0);
+            }
+        }
+    }
+
+    /// The table wrapper box of `table`. It takes from the table the properties that
+    /// place it in its container and its width; the effects that apply to the captions
+    /// too (`opacity`, `transform`) go with it, as in browsers.
+    fn table_wrapper(&mut self, table: BoxId) -> BoxId {
+        let mut t = (*self.get(table).style).clone();
+        let mut w = ComputedStyle::inherit_from(&t);
+        let initial = ComputedStyle::initial();
+        w.display = if self.get(table).is_inline_level() {
+            Display::InlineBlock
+        } else {
+            Display::FlowRoot
+        };
+        macro_rules! take {
+            ($($f:ident)*) => { $(w.$f = std::mem::replace(&mut t.$f, initial.$f.clone());)* };
+        }
+        take!(position float clear top right bottom left z_index vertical_align
+            margin_top margin_right margin_bottom margin_left
+            width min_width max_width
+            opacity transform
+            break_before break_after break_inside
+            order flex_grow flex_shrink flex_basis align_self justify_self
+            grid_row_start grid_row_end grid_column_start grid_column_end);
+        // The table fills the wrapper, sized as its border box. (Collapsed borders are part
+        // of the grid, and a table with them has no padding.)
+        if t.box_sizing == BoxSizing::ContentBox && t.border_collapse == BorderCollapse::Separate {
+            let b = crate::layout::border_widths(&t);
+            let (l, r) = (t.padding_left, t.padding_right);
+            let grow = |v: &mut LengthPercentage| {
+                v.px += b.left + b.right + l.px + r.px;
+                v.fraction += l.fraction + r.fraction;
+            };
+            for v in [&mut w.width, &mut w.min_width] {
+                if let LengthPercentageAuto::Value(v) = v {
+                    grow(v);
+                }
+            }
+            if let MaxSize::Value(v) = &mut w.max_width {
+                grow(v);
+            }
+        }
+        if w.width != LengthPercentageAuto::Auto {
+            t.width = LengthPercentageAuto::Value(LengthPercentage {
+                px: 0.0,
+                fraction: 1.0,
+            });
+            t.box_sizing = BoxSizing::BorderBox;
+        }
+        let kind = match w.display {
+            Display::InlineBlock => BoxKind::InlineBlock,
+            _ => BoxKind::Block,
+        };
+        self.tree.boxes[table.0].style = Arc::new(ComputedStyle {
+            display: Display::Table,
+            ..t
+        });
+        let id = self.new_box(kind, Arc::new(w), None, vec![table]);
+        self.tree.boxes[id.0].anonymous = true;
+        self.tree.table_wrappers.insert(id);
+        id
     }
 
     // ----- White space -----

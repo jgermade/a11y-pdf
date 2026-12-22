@@ -661,6 +661,61 @@ fn footnotes_are_notes() {
 }
 
 #[test]
+fn inline_tables_are_not_in_paragraphs() {
+    let table = |style: &str, text: &str| {
+        format!("<table style='display: {style}'><caption>{text}</caption><tr><th>a</table>")
+    };
+    let tagged = "Table\n    Caption #1\n    TBody\n      TR\n        TH Scope=\"Column\" #1\n";
+    let (a, b) = (table("inline-table", "A"), table("inline-table", "B"));
+    // Alone, side by side, in an inline box, and in an inline block.
+    for (html, tables) in [
+        (format!("<div>{a}</div>"), 1),
+        (format!("<div>{a}\n{b}</div><p>End</p>"), 2),
+        (format!("<div><span>{a} </span><br>{b}</div>"), 2),
+        (format!("<div>{}</div>", table("inline-block", "A")), 1),
+        (
+            format!(
+                "<div><div style='display: inline-block'>{}</div></div>",
+                table("table", "A")
+            ),
+            1,
+        ),
+    ] {
+        let out = render(&html);
+        assert_pdf_ua(&out);
+        let end = if html.ends_with("</p>") {
+            "  P #1\n"
+        } else {
+            ""
+        };
+        assert_eq!(
+            dump(&out),
+            format!(
+                "Document Lang=\"en\"\n{}{end}",
+                format!("  {tagged}").repeat(tables)
+            ),
+            "{html}"
+        );
+    }
+    // Text beside a table is a paragraph, and so is a layout table in a line.
+    let out = render(&format!("<div>Text {a}</div>"));
+    assert_eq!(
+        dump(&out).lines().nth(1).map(str::trim),
+        Some("P #1"),
+        "{}",
+        dump(&out)
+    );
+    let out = render(
+        "<div><span style='display: inline-table'><span style='display: table-cell'>x</span>
+         <span style='display: table-cell'>y</span></span></div>",
+    );
+    assert_eq!(dump(&out), "Document Lang=\"en\"\n  P #2\n");
+    // Spaces are still content anywhere else.
+    let out = render("<address>a<b> </b>c</address>");
+    assert_eq!(reading_text(&out).concat(), "a c");
+}
+
+#[test]
 fn form_controls_have_their_state_as_text() {
     let out = a11y_pdf_render::pdf::render_html(
         "<!doctype html><html lang=en><title>T</title>

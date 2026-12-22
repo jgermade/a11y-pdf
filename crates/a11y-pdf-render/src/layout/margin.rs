@@ -273,6 +273,7 @@ pub fn layout_margin_boxes(
         forced_basis: HashMap::new(),
         positioned_basis: HashMap::new(),
         stashed_regions: HashMap::new(),
+        cell_content: HashMap::new(),
         flex_static: HashMap::new(),
         grid_areas: HashMap::new(),
         cell_layers: HashMap::new(),

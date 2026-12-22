@@ -169,6 +169,8 @@ pub(crate) struct Tagger<'a> {
     layout: &'a PagedLayout,
     nodes: Vec<StructNode>,
     keys: HashMap<Key, usize>,
+    /// The blocks with no paragraph because they hold only inline tables.
+    table_blocks: HashSet<BoxId>,
     owners: Vec<Option<Owner>>,
     preorder: Vec<usize>,
     seq: usize,
@@ -192,6 +194,15 @@ pub(crate) struct Tagger<'a> {
 
 fn element_of(doc: &StyledDocument, node: Option<NodeId>) -> Option<&Element> {
     node.and_then(|n| doc.document.element(n))
+}
+
+/// Whether an element is tagged `Table`, as `Tagger::element_role` decides.
+fn is_table(e: &Element) -> bool {
+    match e.attr("role").and_then(|r| r.split_whitespace().next()) {
+        Some("table" | "grid") => true,
+        Some("presentation" | "none" | "generic") => false,
+        _ => &*e.name.local == "table",
+    }
 }
 
 fn normalized(s: &str) -> String {
@@ -307,6 +318,7 @@ impl<'a> Tagger<'a> {
                 children: Vec::new(),
             }],
             keys: HashMap::new(),
+            table_blocks: HashSet::new(),
             owners: vec![None; tree.len()],
             preorder,
             seq: 0,
@@ -713,6 +725,10 @@ impl<'a> Tagger<'a> {
                 self.nodes[n].alt = alt;
                 return Owner::Struct(n);
             }
+            // The spaces between inline tables with no paragraph around them.
+            BoxKind::Text(t) if t.trim().is_empty() && self.beside_tables(id) => {
+                return Owner::Artifact;
+            }
             BoxKind::Replaced(Replaced::Control(control)) => {
                 let key = b.node.map_or(Key::Anonymous(id), Key::Element);
                 let n = self.node(key, Role::Span, parent, b.node);
@@ -759,7 +775,11 @@ impl<'a> Tagger<'a> {
             (Some(_), Some(n)) => Key::Element(n),
             _ => Key::Anonymous(id),
         };
-        if block_with_text && self.nodes[parent].role.is_grouping() {
+        let only_tables = block_with_text && self.only_tables(id);
+        if only_tables {
+            self.table_blocks.insert(id);
+        }
+        if block_with_text && !only_tables && self.nodes[parent].role.is_grouping() {
             return Owner::Struct(self.node(key, Role::P, parent, element.and(b.node)));
         }
         // An element with its own language becomes a span, so it can carry it.
@@ -774,6 +794,50 @@ impl<'a> Tagger<'a> {
             return Owner::Struct(self.node(key, role, parent, b.node));
         }
         Owner::Struct(parent)
+    }
+
+    /// Whether the block around an inline box holds only inline tables.
+    fn beside_tables(&self, id: BoxId) -> bool {
+        let mut block = self.tree.get(id).parent;
+        while let Some(b) = block
+            && matches!(self.tree.get(b).kind, BoxKind::Inline)
+        {
+            block = self.tree.get(b).parent;
+        }
+        block.is_some_and(|b| self.table_blocks.contains(&b))
+    }
+
+    /// Whether the inline content of a block is tables (elements tagged `Table`) and no
+    /// text beside them: a `Table` does not belong in a paragraph.
+    fn only_tables(&self, block: BoxId) -> bool {
+        /// Whether there are tables in the box, and whether there is other content.
+        fn scan(t: &Tagger<'_>, id: BoxId) -> (bool, bool) {
+            let b = t.tree.get(id);
+            if b.pseudo.is_none() && element_of(t.doc, b.node).is_some_and(is_table) {
+                return (true, false);
+            }
+            match &b.kind {
+                BoxKind::Text(text) => (false, !text.trim().is_empty()),
+                BoxKind::LineBreak => (false, false),
+                _ if b.children.is_empty() => (false, true),
+                _ => {
+                    let (mut tables, mut other) = (false, false);
+                    for &c in &b.children {
+                        let (t, o) = scan(t, c);
+                        tables |= t;
+                        other |= o;
+                    }
+                    (tables, other)
+                }
+            }
+        }
+        let (mut tables, mut other) = (false, false);
+        for &c in &self.tree.get(block).children {
+            let (t, o) = scan(self, c);
+            tables |= t;
+            other |= o;
+        }
+        tables && !other
     }
 
     /// The language in effect inside a structure element.

@@ -88,12 +88,95 @@ pub(super) fn bottom_of(fragments: &[Fragment]) -> f32 {
 }
 
 impl Fragment {
-    /// Baseline of the first line in the fragment, from the page top.
-    pub(super) fn first_baseline(&self) -> Option<f32> {
+    /// The first baseline of the fragment, from the page top: that of its first line, of
+    /// the first row of a table or of the first item of a flex or grid container,
+    /// whichever comes first in flow.
+    pub(super) fn first_baseline(&self, tree: &BoxTree) -> Option<f32> {
         if let FragmentKind::Line { line, .. } = &self.kind {
             return Some(self.rect.y + line.baseline);
         }
-        self.children.iter().find_map(Fragment::first_baseline)
+        match tree.get(self.id).kind {
+            BoxKind::TableRow => return self.row_baseline(tree),
+            BoxKind::Flex | BoxKind::Grid => return self.item_baseline(tree),
+            _ => {}
+        }
+        self.in_flow(tree).find_map(|c| c.first_baseline(tree))
+    }
+
+    /// The baseline of an inline block, from the page top: that of its last line in
+    /// flow. As in browsers, lines in tables do not count, and a flex or grid container
+    /// gives its first baseline.
+    pub(super) fn last_baseline(&self, tree: &BoxTree) -> Option<f32> {
+        if let FragmentKind::Line { line, .. } = &self.kind {
+            return Some(self.rect.y + line.baseline);
+        }
+        match tree.get(self.id).kind {
+            BoxKind::Table => return None,
+            BoxKind::Flex | BoxKind::Grid => return self.item_baseline(tree),
+            _ => {}
+        }
+        self.in_flow(tree).rev().find_map(|c| c.last_baseline(tree))
+    }
+
+    /// The child fragments in flow that can give a baseline: lines, and boxes that do
+    /// not float. (Captions do not: a table's baseline is its first row's.)
+    fn in_flow<'f>(&'f self, tree: &'f BoxTree) -> impl DoubleEndedIterator<Item = &'f Fragment> {
+        // (Lines have the id of the block they are in, which may float itself.)
+        self.children.iter().filter(|c| match c.kind {
+            FragmentKind::Line { .. } => true,
+            FragmentKind::Box => {
+                let b = tree.get(c.id);
+                !b.is_out_of_flow() && b.kind != BoxKind::TableCaption
+            }
+            _ => false,
+        })
+    }
+
+    /// The baseline of a table row: that of its cells aligned on it, or the bottom
+    /// content edge of its lowest cell (CSS 2.1, section 17.5.3).
+    fn row_baseline(&self, tree: &BoxTree) -> Option<f32> {
+        let aligned = self
+            .children
+            .iter()
+            .filter(|c| super::table::cell_align(tree, c.id) == "baseline")
+            .find_map(|c| c.first_baseline(tree));
+        let row_bottom = self.rect.y + self.rect.height;
+        let content_bottom = |c: &Fragment| {
+            let s = &tree.get(c.id).style;
+            // (Not past the row, for cells that span more rows.)
+            (c.rect.y + c.rect.height).min(row_bottom)
+                - border_widths(s).bottom
+                - s.padding_bottom.resolve(self.rect.width)
+        };
+        aligned.or_else(|| self.children.iter().map(content_bottom).reduce(f32::max))
+    }
+
+    /// The first baseline of a flex or grid container: that of the first of its items
+    /// aligned on it, else of its first item (CSS Flexbox 1, section 8.5), at the bottom
+    /// of its border box when it has none.
+    fn item_baseline(&self, tree: &BoxTree) -> Option<f32> {
+        let s = &tree.get(self.id).style;
+        let column = tree.get(self.id).kind == BoxKind::Flex
+            && matches!(
+                s.flex_direction,
+                FlexDirection::Column | FlexDirection::ColumnReverse
+            );
+        let aligned = |c: &&Fragment| match tree.get(c.id).style.align_self {
+            ItemAlign::Baseline => true,
+            ItemAlign::Normal => s.align_items == ItemAlign::Baseline,
+            _ => false,
+        };
+        let first = self.in_flow(tree).next()?;
+        let item = self
+            .in_flow(tree)
+            // (In the first line or row.)
+            .take_while(|c| !column && c.rect.y < first.rect.y + first.rect.height)
+            .find(aligned)
+            .unwrap_or(first);
+        Some(
+            item.first_baseline(tree)
+                .unwrap_or(item.rect.y + item.rect.height),
+        )
     }
 
     pub(super) fn mark_repeated(mut self) -> Fragment {
