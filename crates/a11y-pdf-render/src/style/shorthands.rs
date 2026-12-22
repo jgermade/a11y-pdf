@@ -172,6 +172,7 @@ pub fn expand(name: &str, value: &str) -> Option<Vec<(String, String)>> {
             vec![(target.to_owned(), value.to_owned())]
         }
         "page-break-inside" => vec![("break-inside".into(), value.into())],
+        "-webkit-appearance" | "-moz-appearance" => vec![("appearance".into(), value.into())],
         "word-wrap" => vec![("overflow-wrap".into(), value.into())],
         // `running(name)` (CSS GCPM 3) sets an internal keyword and the running name;
         // every other value clears the name.

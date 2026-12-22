@@ -7,7 +7,7 @@
 //! its owner, and the structure tree is assembled afterwards in document order, which is
 //! the reading order.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::num::{NonZeroU16, NonZeroU32};
 
 use krilla::action::{Action, LinkAction};
@@ -23,6 +23,7 @@ use krilla::tagging::{
 
 use crate::boxes::{BoxId, BoxKind, BoxTree, Replaced};
 use crate::dom::{Element, NodeId};
+use crate::forms::ControlKind;
 use crate::layout::{Fragment, FragmentKind, PagedLayout};
 use crate::style::StyledDocument;
 use crate::style::properties::{CaptionSide, Display, Float, ListStyleType};
@@ -38,6 +39,9 @@ pub enum Severity {
     /// The PDF may conform, but the content is likely less accessible than it should be.
     Warning,
 }
+
+/// The rule of content that is not in the structure tree.
+pub(crate) const UNTAGGED: &str = "ua1-7.1-3";
 
 /// An accessibility problem of the input document, found while rendering.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,7 +63,7 @@ impl AccessibilityIssue {
         }
     }
 
-    fn warning(rule: &'static str, message: impl Into<String>) -> Self {
+    pub(crate) fn warning(rule: &'static str, message: impl Into<String>) -> Self {
         AccessibilityIssue {
             rule,
             severity: Severity::Warning,
@@ -96,6 +100,7 @@ enum Role {
     Link,
     Figure,
     Note,
+    Form,
 }
 
 impl Role {
@@ -123,6 +128,7 @@ enum Key {
     Anonymous(BoxId),
     Lbl(usize),
     LBody(usize),
+    Field(NodeId),
 }
 
 /// Reading order: the box's position in document order, then painting order.
@@ -136,6 +142,8 @@ struct StructNode {
     lang: Option<String>,
     alt: Option<String>,
     expanded: Option<String>,
+    /// The text that content that is not text stands for.
+    actual: Option<String>,
     title: Option<String>,
     id: Option<String>,
     headers: Vec<String>,
@@ -161,6 +169,8 @@ pub(crate) struct Tagger<'a> {
     layout: &'a PagedLayout,
     nodes: Vec<StructNode>,
     keys: HashMap<Key, usize>,
+    /// The blocks with no paragraph because they hold only inline tables.
+    table_blocks: HashSet<BoxId>,
     owners: Vec<Option<Owner>>,
     preorder: Vec<usize>,
     seq: usize,
@@ -178,10 +188,21 @@ pub(crate) struct Tagger<'a> {
     header_ids: HashMap<String, usize>,
     /// Problems found in the document.
     pub issues: Vec<AccessibilityIssue>,
+    /// Elements with `opacity` already reported (`None`: a page-margin box).
+    faded: HashSet<Option<NodeId>>,
 }
 
 fn element_of(doc: &StyledDocument, node: Option<NodeId>) -> Option<&Element> {
     node.and_then(|n| doc.document.element(n))
+}
+
+/// Whether an element is tagged `Table`, as `Tagger::element_role` decides.
+fn is_table(e: &Element) -> bool {
+    match e.attr("role").and_then(|r| r.split_whitespace().next()) {
+        Some("table" | "grid") => true,
+        Some("presentation" | "none" | "generic") => false,
+        _ => &*e.name.local == "table",
+    }
 }
 
 fn normalized(s: &str) -> String {
@@ -285,6 +306,7 @@ impl<'a> Tagger<'a> {
                 lang: root_lang,
                 alt: None,
                 expanded: None,
+                actual: None,
                 title: None,
                 id: None,
                 headers: Vec::new(),
@@ -296,6 +318,7 @@ impl<'a> Tagger<'a> {
                 children: Vec::new(),
             }],
             keys: HashMap::new(),
+            table_blocks: HashSet::new(),
             owners: vec![None; tree.len()],
             preorder,
             seq: 0,
@@ -307,12 +330,18 @@ impl<'a> Tagger<'a> {
             anchors,
             header_ids: HashMap::new(),
             issues: Vec::new(),
+            faded: HashSet::new(),
         };
         for id in order {
             tagger.owner(id);
         }
         tagger.document_issues();
         tagger
+    }
+
+    /// The element of a node, if it is one.
+    pub(crate) fn element(&self, node: Option<NodeId>) -> Option<&Element> {
+        element_of(self.doc, node)
     }
 
     /// The document language (`lang` of the root element).
@@ -374,6 +403,7 @@ impl<'a> Tagger<'a> {
                 ));
             }
         }
+        self.unlabelled_controls();
         // Running elements no page-margin box shows: their content is not in the PDF.
         let hidden: Vec<String> = self
             .layout
@@ -409,6 +439,33 @@ impl<'a> Tagger<'a> {
                     "{reordered} flex or grid container(s) show their items in another order \
                      than the source (order, reversed directions or grid placement); the \
                      PDF is read in source order: check that it makes sense"
+                ),
+            ));
+        }
+    }
+
+    /// Reports the form controls without a label.
+    fn unlabelled_controls(&mut self) {
+        let d = &self.doc.document;
+        for node in d.descendants(crate::dom::Document::ROOT) {
+            let Some(e) = d.element(node).filter(|e| crate::forms::needs_label(e)) else {
+                continue;
+            };
+            let Some(&id) = self.first_box.get(&node) else {
+                continue;
+            };
+            if self.owner(id) == Owner::Artifact || crate::forms::name(d, node).is_some() {
+                continue;
+            }
+            let attr = ["id", "name", "type"]
+                .iter()
+                .find_map(|a| Some(format!(" {a}=\"{}\"", shorten(e.attr(a)?))))
+                .unwrap_or_default();
+            self.issues.push(AccessibilityIssue::warning(
+                "wcag-1.3.1",
+                format!(
+                    "form control without a label: add a <label> or aria-label to <{}{attr}>",
+                    e.name.local
                 ),
             ));
         }
@@ -538,6 +595,7 @@ impl<'a> Tagger<'a> {
             lang,
             alt: None,
             expanded: None,
+            actual: None,
             title: None,
             id: e.and_then(|e| non_empty(e.attr("id"))),
             headers: Vec::new(),
@@ -667,6 +725,16 @@ impl<'a> Tagger<'a> {
                 self.nodes[n].alt = alt;
                 return Owner::Struct(n);
             }
+            // The spaces between inline tables with no paragraph around them.
+            BoxKind::Text(t) if t.trim().is_empty() && self.beside_tables(id) => {
+                return Owner::Artifact;
+            }
+            BoxKind::Replaced(Replaced::Control(control)) => {
+                let key = b.node.map_or(Key::Anonymous(id), Key::Element);
+                let n = self.node(key, Role::Span, parent, b.node);
+                self.nodes[n].actual = element.map(|e| control.text(e));
+                return Owner::Struct(n);
+            }
             BoxKind::Text(_) | BoxKind::LineBreak | BoxKind::Leader(_) | BoxKind::Replaced(_) => {
                 return Owner::Struct(parent);
             }
@@ -679,6 +747,12 @@ impl<'a> Tagger<'a> {
         }
         if let Some(e) = element {
             let node = b.node;
+            // A control the document draws itself (`appearance: none`).
+            if let Some(control) = ControlKind::of(e) {
+                let n = self.node(Key::Element(node.unwrap()), Role::Span, parent, node);
+                self.nodes[n].actual = Some(control.text(e));
+                return Owner::Struct(n);
+            }
             if let Some(role) = self.element_role(e, node, parent) {
                 let n = self.node(Key::Element(node.unwrap()), role, parent, node);
                 self.describe(n, e, node.unwrap());
@@ -691,13 +765,21 @@ impl<'a> Tagger<'a> {
             BoxKind::Block | BoxKind::InlineBlock | BoxKind::TableCell | BoxKind::TableCaption
         ) && b.children.iter().any(|&c| {
             let c = self.tree.get(c);
-            c.is_inline_level() && !matches!(c.kind, BoxKind::Replaced(_) | BoxKind::LineBreak)
+            c.is_inline_level()
+                && match &c.kind {
+                    BoxKind::Replaced(r) => matches!(r, Replaced::Control(_)),
+                    kind => *kind != BoxKind::LineBreak,
+                }
         });
         let key = match (element, b.node) {
             (Some(_), Some(n)) => Key::Element(n),
             _ => Key::Anonymous(id),
         };
-        if block_with_text && self.nodes[parent].role.is_grouping() {
+        let only_tables = block_with_text && self.only_tables(id);
+        if only_tables {
+            self.table_blocks.insert(id);
+        }
+        if block_with_text && !only_tables && self.nodes[parent].role.is_grouping() {
             return Owner::Struct(self.node(key, Role::P, parent, element.and(b.node)));
         }
         // An element with its own language becomes a span, so it can carry it.
@@ -712,6 +794,50 @@ impl<'a> Tagger<'a> {
             return Owner::Struct(self.node(key, role, parent, b.node));
         }
         Owner::Struct(parent)
+    }
+
+    /// Whether the block around an inline box holds only inline tables.
+    fn beside_tables(&self, id: BoxId) -> bool {
+        let mut block = self.tree.get(id).parent;
+        while let Some(b) = block
+            && matches!(self.tree.get(b).kind, BoxKind::Inline)
+        {
+            block = self.tree.get(b).parent;
+        }
+        block.is_some_and(|b| self.table_blocks.contains(&b))
+    }
+
+    /// Whether the inline content of a block is tables (elements tagged `Table`) and no
+    /// text beside them: a `Table` does not belong in a paragraph.
+    fn only_tables(&self, block: BoxId) -> bool {
+        /// Whether there are tables in the box, and whether there is other content.
+        fn scan(t: &Tagger<'_>, id: BoxId) -> (bool, bool) {
+            let b = t.tree.get(id);
+            if b.pseudo.is_none() && element_of(t.doc, b.node).is_some_and(is_table) {
+                return (true, false);
+            }
+            match &b.kind {
+                BoxKind::Text(text) => (false, !text.trim().is_empty()),
+                BoxKind::LineBreak => (false, false),
+                _ if b.children.is_empty() => (false, true),
+                _ => {
+                    let (mut tables, mut other) = (false, false);
+                    for &c in &b.children {
+                        let (t, o) = scan(t, c);
+                        tables |= t;
+                        other |= o;
+                    }
+                    (tables, other)
+                }
+            }
+        }
+        let (mut tables, mut other) = (false, false);
+        for &c in &self.tree.get(block).children {
+            let (t, o) = scan(self, c);
+            tables |= t;
+            other |= o;
+        }
+        tables && !other
     }
 
     /// The language in effect inside a structure element.
@@ -745,6 +871,11 @@ impl<'a> Tagger<'a> {
                         "an element with role=\"img\" has no aria-label",
                     ));
                 }
+            }
+            Role::Span if e.is_html("option") => {
+                let mark = crate::forms::check_mark(e.attr("selected").is_some());
+                let text = normalized(&d.text_content(node));
+                self.nodes[n].actual = Some(format!("{mark} {text} "));
             }
             Role::Span => {
                 self.nodes[n].expanded = non_empty(e.attr("title"));
@@ -855,6 +986,8 @@ impl<'a> Tagger<'a> {
             "td" if parent_role == Role::TR => Role::TD,
             "a" if e.attr("href").is_some() => Role::Link,
             "abbr" if e.attr("title").is_some() => Role::Span,
+            // (Only list boxes have boxes for their options.)
+            "option" => Role::Span,
             _ => return None,
         })
     }
@@ -927,6 +1060,56 @@ impl<'a> Tagger<'a> {
                 }
             }
         }
+    }
+
+    /// Reports content of box `id` that is painted inside boxes with `opacity` below 1.
+    ///
+    /// `krilla` 0.8.2 writes such a group as a form XObject and does not link the marked
+    /// content inside it to the structure tree, so assistive technology does not find it.
+    /// krilla#337 fixes it: remove this check with the first release that has it.
+    pub(crate) fn check_faded(&mut self, id: BoxId, faded: &[BoxId]) {
+        if faded.is_empty() || self.owner(self.tree.original(id)) == Owner::Artifact {
+            return;
+        }
+        for &group in faded {
+            let node = self.closest_element(group);
+            if !self.faded.insert(node) {
+                continue;
+            }
+            let d = &self.doc.document;
+            let what = match node {
+                Some(node) => {
+                    let name = d.element(node).map_or("", |e| &*e.name.local);
+                    let text = normalized(&d.text_content(node));
+                    if text.is_empty() {
+                        format!("<{name}>")
+                    } else {
+                        format!("<{name}> (\"{}\")", shorten(&text))
+                    }
+                }
+                None => "a page-margin box".to_owned(),
+            };
+            self.issues.push(AccessibilityIssue::error(
+                UNTAGGED,
+                format!(
+                    "the content of {what} would be missing from the structure tree, \
+                     because of its opacity: use colors with alpha instead, or opacity: 1"
+                ),
+            ));
+        }
+    }
+
+    /// The element a box comes from: its own, or that of the closest box around it.
+    fn closest_element(&self, id: BoxId) -> Option<NodeId> {
+        let mut id = Some(self.tree.original(id));
+        while let Some(i) = id {
+            let b = self.tree.get(i);
+            if let Some(n) = b.node.filter(|&n| self.doc.document.element(n).is_some()) {
+                return Some(n);
+            }
+            id = b.parent;
+        }
+        None
     }
 
     /// Gives an empty table cell an empty marked-content sequence, so the cell is kept
@@ -1010,6 +1193,43 @@ impl<'a> Tagger<'a> {
         out
     }
 
+    /// The document.
+    pub(crate) fn document(&self) -> &'a crate::dom::Document {
+        &self.doc.document
+    }
+
+    /// Adds a `Form` structure element for a fillable field, and gives the annotation that
+    /// stands for it (see [`crate::acroform`]), to add to the page as those of the links.
+    /// `None` when the control is not in the structure, or is in a link.
+    pub(crate) fn add_field(
+        &mut self,
+        id: BoxId,
+        node: NodeId,
+        rect: KRect,
+        index: usize,
+    ) -> Option<(usize, Order, Annotation)> {
+        let Owner::Struct(mut parent) = self.owner(id) else {
+            return None;
+        };
+        // (Check boxes have an element of their own for their state: here the field has it.)
+        if self.nodes[parent].element == Some(node) && self.nodes[parent].actual.is_some() {
+            parent = self.nodes[parent].parent;
+        }
+        if self.link_ancestor(parent).is_some() {
+            return None;
+        }
+        let form = self.node(Key::Field(node), Role::Form, parent, None);
+        let order = self.next_order(id);
+        let target = Target::Action(Action::Link(LinkAction::new(crate::acroform::marker(
+            index,
+        ))));
+        let annotation = Annotation::new_link(
+            LinkAnnotation::new(self.to_page(rect), target),
+            Some("form field".to_owned()),
+        );
+        Some((form, order, annotation))
+    }
+
     /// Records the identifier of a link annotation.
     pub(crate) fn add_annotation(&mut self, node: usize, order: Order, identifier: Identifier) {
         self.nodes[node].leaves.push((order, identifier));
@@ -1024,7 +1244,10 @@ impl<'a> Tagger<'a> {
             ));
         }
         let lower = href.to_ascii_lowercase();
-        if href.is_empty() || lower.starts_with("javascript:") {
+        if href.is_empty()
+            || lower.starts_with("javascript:")
+            || lower.starts_with(crate::acroform::MARKER)
+        {
             return None;
         }
         Some(Target::Action(Action::Link(LinkAction::new(
@@ -1185,6 +1408,7 @@ impl<'a> Tagger<'a> {
             Role::Code => Tag::Code.into(),
             Role::Link => Tag::Link.into(),
             Role::Note => Tag::Note.into(),
+            Role::Form => Tag::Form.into(),
             Role::Figure => Tag::Figure(node.alt.clone())
                 .with_bbox(node.bbox.map(|(page, rect)| BBox::new(page, rect)))
                 .into(),
@@ -1203,6 +1427,7 @@ impl<'a> Tagger<'a> {
         }
         if node.role == Role::Span {
             kind.set_expanded(node.expanded.clone());
+            kind.set_actual_text(node.actual.clone());
         }
         kind
     }
@@ -1264,7 +1489,7 @@ fn union(a: KRect, b: KRect) -> KRect {
     .unwrap_or(a)
 }
 
-/// A URL cut to 60 characters for messages.
+/// A URL or text cut to 60 characters for messages.
 fn shorten(url: &str) -> String {
     match url.char_indices().nth(60) {
         Some((i, _)) => format!("{}...", &url[..i]),

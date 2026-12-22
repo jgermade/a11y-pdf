@@ -1018,6 +1018,25 @@ fn presentational_hints(e: &crate::dom::Element) -> Vec<Declaration> {
     if &*e.name.ns != "http://www.w3.org/1999/xhtml" {
         return out;
     }
+    // The size of text fields, in characters of about 0.57em, and in lines of text.
+    let count = |name: &str| {
+        e.attr(name)
+            .and_then(|v| v.trim().parse::<u16>().ok())
+            .filter(|&n| n > 0)
+    };
+    if local == "input"
+        && let Some(n) = count("size")
+    {
+        push("width", format!("{}em", f32::from(n) * 0.57));
+    }
+    if local == "textarea" {
+        if let Some(n) = count("cols") {
+            push("width", format!("{}em", f32::from(n) * 0.6));
+        }
+        if let Some(n) = count("rows") {
+            push("min-height", format!("{}em", f32::from(n) * 1.2));
+        }
+    }
     let dimension = |v: &str| -> Option<String> {
         let v = v.trim();
         let digits = v.trim_end_matches('%');

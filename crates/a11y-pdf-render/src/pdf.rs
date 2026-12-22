@@ -11,8 +11,9 @@ use std::collections::HashMap;
 use std::num::NonZeroU32;
 use std::sync::Arc;
 
+use krilla::annotation::Annotation;
 use krilla::color::rgb;
-use krilla::configure::{Accessibility, ConfigurationBuilder, ValidationError};
+use krilla::configure::{Accessibility, ConfigurationBuilder, ValidationError, Validators};
 use krilla::error::KrillaError;
 use krilla::geom::{PathBuilder, Point, Rect as KRect, Size, Transform};
 use krilla::image::Image;
@@ -26,18 +27,22 @@ use krilla::text::{Font, GlyphId, KrillaGlyph};
 use krilla::{Data, Document, SerializeSettings};
 use krilla_svg::{SurfaceExt, SvgSettings};
 
+use crate::acroform::{Field, FieldKind, FormFont, Mark, write_fields};
+use crate::archival::{Date, PdfA, archival_issue};
+use crate::attachments::{self, Attachment};
 use crate::boxes::{BoxId, BoxKind, BoxTree, Replaced, inline_svg_key};
+use crate::forms::{ControlKind, Segment, shapes};
 use crate::layout::{
     Fragment, FragmentKind, LayoutOptions, PagedLayout, border_widths, layout_document,
     layout_margin_boxes, paddings, targets,
 };
 use crate::style::properties::{
-    BackgroundImage, BackgroundLayer, BackgroundOrigin, BackgroundSize, BorderCollapse,
-    BorderStyle, BoxDecorationBreak, Float, GradientDirection, Position, Visibility,
+    Appearance, BackgroundImage, BackgroundLayer, BackgroundOrigin, BackgroundSize, BorderCollapse,
+    BorderStyle, BoxDecorationBreak, Float, GradientDirection, Position, TextAlign, Visibility,
 };
 use crate::style::values::Rgba;
 use crate::style::{ComputedStyle, StyleOptions, StyledDocument, style_document};
-use crate::tagging::{AccessibilityIssue, Severity, Tagger};
+use crate::tagging::{AccessibilityIssue, Severity, Tagger, UNTAGGED};
 use crate::text::{FontDb, FontFaceDiagnostics, GlyphRun, LineItem, TextContext};
 
 /// CSS pixels to PDF points.
@@ -53,6 +58,14 @@ pub struct PdfOptions<'a> {
     pub images: Option<&'a HashMap<String, LoadedImage>>,
     /// Write PDF/UA-1 when the document has no accessibility errors.
     pub pdf_ua: bool,
+    /// Write this PDF/A level, when the document can be written as PDF/A.
+    pub pdf_a: Option<PdfA>,
+    /// The creation date. PDF/A needs one.
+    pub date: Option<Date>,
+    /// Make the form controls fillable, with this font.
+    pub form_font: Option<&'a FormFont>,
+    /// Files to attach, each with a different name.
+    pub attachments: &'a [Attachment],
 }
 
 /// A written PDF.
@@ -62,22 +75,55 @@ pub struct PdfOutput {
     pub pdf: Vec<u8>,
     /// Whether it was written (and validated) as PDF/UA-1.
     pub pdf_ua: bool,
+    /// The PDF/A level it was written (and validated) as.
+    pub pdf_a: Option<PdfA>,
     /// Accessibility problems of the document.
     pub issues: Vec<AccessibilityIssue>,
+    /// Why it was not written as PDF/A, when that was asked for.
+    pub archival_issues: Vec<String>,
+    /// The number of fillable fields.
+    pub fields: usize,
+    /// The controls that could not be fillable, and why.
+    pub unfillable: Vec<String>,
 }
 
 /// Writes a laid-out document as tagged PDF.
 ///
 /// With [`PdfOptions::pdf_ua`], a document without accessibility errors is written as
-/// PDF/UA-1; when `krilla`'s validator still rejects it, the PDF is written again without
-/// PDF/UA-1 and the reasons are added to the issues.
+/// PDF/UA-1, and with [`PdfOptions::pdf_a`] as PDF/A. When `krilla`'s validator rejects
+/// it, the PDF is written again without the standard that failed (the other one is kept)
+/// and the reasons are reported.
 pub fn write_pdf(
     doc: &StyledDocument,
     tree: &BoxTree,
     layout: &PagedLayout,
     options: &PdfOptions,
 ) -> Result<PdfOutput, String> {
-    crate::with_phase_stack(|| write_pdf_in(doc, tree, layout, options))
+    crate::with_phase_stack(|| {
+        let out = write_pdf_in(doc, tree, layout, options)?;
+        // Some errors are only found while painting: the PDF cannot say it is PDF/UA-1.
+        let error = |i: &AccessibilityIssue| i.severity == Severity::Error;
+        let inaccessible = out.issues.iter().any(error);
+        // Level A of PDF/A needs the structure of all the content, but no more than that:
+        // other accessibility errors do not count against it.
+        let untagged = out.issues.iter().any(|i| error(i) && i.rule == UNTAGGED);
+        let not_a = out.pdf_a.filter(|a| a.is_tagged() && untagged);
+        if !(out.pdf_ua && inaccessible) && not_a.is_none() {
+            return Ok(out);
+        }
+        let options = PdfOptions {
+            pdf_ua: options.pdf_ua && !inaccessible,
+            pdf_a: options.pdf_a.filter(|_| not_a.is_none()),
+            ..*options
+        };
+        let mut out = write_pdf_in(doc, tree, layout, &options)?;
+        if let Some(a) = not_a {
+            out.archival_issues.push(format!(
+                "content is missing from the structure tree, which {a} needs (level b or u does not)"
+            ));
+        }
+        Ok(out)
+    })
 }
 
 fn write_pdf_in(
@@ -86,18 +132,46 @@ fn write_pdf_in(
     layout: &PagedLayout,
     options: &PdfOptions,
 ) -> Result<PdfOutput, String> {
-    match write(doc, tree, layout, options, options.pdf_ua) {
-        Ok(out) => Ok(out),
-        Err(KrillaError::Validation(errors)) => {
-            let mut out = write(doc, tree, layout, options, false).map_err(describe_error)?;
-            for issue in errors.iter().map(|(e, _)| validation_issue(e)) {
-                if !out.issues.contains(&issue) {
-                    out.issues.push(issue);
+    let (mut pdf_ua, mut pdf_a) = (options.pdf_ua, options.pdf_a);
+    let mut rejected = Vec::new();
+    // Each round drops at least one standard: at most three.
+    loop {
+        match write(doc, tree, layout, options, pdf_ua, pdf_a) {
+            Ok((mut out, fields)) => {
+                if let Some(font) = options.form_font.filter(|_| !fields.is_empty()) {
+                    out.pdf = write_fields(&out.pdf, &fields, font)
+                        .ok_or("the form fields could not be added to the PDF")?;
                 }
+                for (e, by) in &rejected {
+                    report_rejection(&mut out, e, *by);
+                }
+                return Ok(out);
             }
-            Ok(out)
+            Err(KrillaError::Validation(errors)) if pdf_ua || pdf_a.is_some() => {
+                pdf_ua &= !errors.iter().any(|(_, by)| by.accessibility().is_some());
+                if errors.iter().any(|(_, by)| by.archival().is_some()) {
+                    pdf_a = None;
+                }
+                rejected.extend(errors);
+            }
+            Err(e) => return Err(describe_error(e)),
         }
-        Err(e) => Err(describe_error(e)),
+    }
+}
+
+/// Adds a validation error to the issues of the standards that do not allow it.
+fn report_rejection(out: &mut PdfOutput, e: &ValidationError, by: Validators) {
+    if by.accessibility().is_some() {
+        let issue = validation_issue(e);
+        if !out.issues.contains(&issue) {
+            out.issues.push(issue);
+        }
+    }
+    if by.archival().is_some() {
+        let issue = archival_issue(e);
+        if !out.archival_issues.contains(&issue) {
+            out.archival_issues.push(issue);
+        }
     }
 }
 
@@ -149,19 +223,24 @@ fn write(
     layout: &PagedLayout,
     options: &PdfOptions,
     pdf_ua: bool,
-) -> Result<PdfOutput, KrillaError> {
+    pdf_a: Option<PdfA>,
+) -> Result<(PdfOutput, Vec<Field>), KrillaError> {
     let mut tagger = Tagger::new(doc, tree, layout);
     let pdf_ua = pdf_ua && !tagger.issues.iter().any(|i| i.severity == Severity::Error);
     let mut settings = SerializeSettings {
         enable_tagging: true,
         ..SerializeSettings::default()
     };
+    let mut configuration = ConfigurationBuilder::new();
     if pdf_ua {
-        settings.configuration = ConfigurationBuilder::new()
-            .with_accessibility_validator(Accessibility::UA1)
-            .finish()
-            .expect("PDF/UA-1 alone is a valid configuration");
+        configuration = configuration.with_accessibility_validator(Accessibility::UA1);
     }
+    if let Some(a) = pdf_a {
+        configuration = configuration.with_archival_validator(a.validator());
+    }
+    settings.configuration = configuration
+        .finish()
+        .expect("PDF/UA-1, PDF/A-2 and PDF/A-3 are all PDF 1.7");
     let mut document = Document::new_with(settings);
     let mut painter = Painter {
         tree,
@@ -181,9 +260,15 @@ fn write(
         paged_transforms: paged_transforms(tree, &layout.pages),
         page_tops: layout.pages.iter().map(|p| p.geometry.margin_top).collect(),
         applied: Vec::new(),
+        faded: Vec::new(),
         clippers: HashMap::new(),
         applied_clips: Vec::new(),
         outlines: Vec::new(),
+        form_font: options.form_font,
+        fields: Vec::new(),
+        field_annotations: Vec::new(),
+        unfillable: Vec::new(),
+        rotated: false,
     };
     let (canvas, canvas_image, canvas_box) = canvas_background(doc, tree);
     painter.canvas_box = canvas_box;
@@ -224,6 +309,7 @@ fn write(
         }
         painter.tagger.set_page(index, rotation);
         painter.page_index = index;
+        painter.rotated = g.rotation != 0;
         let mut pdf_page = document.start_page_with(settings);
         let mut surface = pdf_page.surface();
         surface.push_transform(&rotation);
@@ -248,21 +334,43 @@ fn write(
         surface.pop();
         surface.pop();
         surface.finish();
-        for (node, order, annotation) in painter.tagger.take_link_annotations() {
+        let mut annotations = painter.tagger.take_link_annotations();
+        annotations.append(&mut painter.field_annotations);
+        for (node, order, annotation) in annotations {
             let id = pdf_page.add_tagged_annotation(annotation);
             painter.tagger.add_annotation(node, order, id);
         }
         pdf_page.finish();
     }
-    document.set_metadata(metadata(doc, tagger.lang()));
+    let (fields, unfillable) = (painter.fields, painter.unfillable);
+    for a in options.attachments {
+        let file = a.to_krilla(options.date.map(Date::to_krilla));
+        // (`None` for a repeated name, which the caller does not give.)
+        let _ = document.embed_file(file);
+        if a.description().is_none() {
+            tagger.issues.push(AccessibilityIssue::warning(
+                "ua1-7.11",
+                format!(
+                    "the attachment \"{}\" has no description: add a title to its <link>",
+                    a.name
+                ),
+            ));
+        }
+    }
+    document.set_metadata(metadata(doc, tagger.lang(), options.date));
     document.set_outline(tagger.outline());
     document.set_tag_tree(tagger.tag_tree());
     let pdf = document.finish()?;
-    Ok(PdfOutput {
+    let out = PdfOutput {
         pdf,
         pdf_ua,
+        pdf_a,
         issues: tagger.issues,
-    })
+        archival_issues: Vec::new(),
+        fields: fields.len(),
+        unfillable,
+    };
+    Ok((out, fields))
 }
 
 /// The footnote area's background and top border (the footnote separator), as an
@@ -406,8 +514,8 @@ fn paint_page_box(
     surface.end_tagged();
 }
 
-/// The document title (`<title>`) and language (`lang` of the root element).
-fn metadata(doc: &StyledDocument, lang: Option<&str>) -> Metadata {
+/// The document title (`<title>`), language (`lang` of the root element) and date.
+fn metadata(doc: &StyledDocument, lang: Option<&str>, date: Option<Date>) -> Metadata {
     let d = &doc.document;
     let mut m = Metadata::new().producer("a11y-pdf".to_owned());
     if let Some(title) = d.find_html("title") {
@@ -419,6 +527,9 @@ fn metadata(doc: &StyledDocument, lang: Option<&str>) -> Metadata {
     }
     if let Some(lang) = lang {
         m = m.language(lang.to_owned());
+    }
+    if let Some(date) = date {
+        m = m.creation_date(date.to_krilla());
     }
     m
 }
@@ -861,6 +972,8 @@ struct Painter<'a, 't> {
     artifact: bool,
     /// Inside a page-margin box: the type of its artifacts (header, footer).
     pagination: Option<ArtifactType>,
+    /// The boxes with `opacity` below 1 that are being painted, outermost first.
+    faded: Vec<crate::boxes::BoxId>,
     /// Inside a table with collapsed borders: rows and cells were decorated with the
     /// table.
     collapsed: bool,
@@ -895,6 +1008,16 @@ struct Painter<'a, 't> {
     applied_clips: Vec<BoxId>,
     /// Outlines to paint over the rest of the page: boxes and their border boxes.
     outlines: Vec<(BoxId, crate::layout::Rect)>,
+    /// The font of the fillable fields, when they were asked for.
+    form_font: Option<&'a FormFont>,
+    /// The fillable fields so far.
+    fields: Vec<Field>,
+    /// The annotations that stand for those of this page.
+    field_annotations: Vec<(usize, (usize, usize), Annotation)>,
+    /// Why some controls are not fillable.
+    unfillable: Vec<String>,
+    /// Whether the page is turned (`page-orientation`).
+    rotated: bool,
 }
 
 /// The clip of a fragment of a box that clips its overflow (`overflow` other than
@@ -999,6 +1122,58 @@ fn fill_rect(surface: &mut Surface, x: f32, y: f32, w: f32, h: f32, color: Rgba)
     };
     let mut pb = PathBuilder::new();
     pb.push_rect(rect);
+    if let Some(path) = pb.finish() {
+        surface.set_fill(Some(fill(color)));
+        surface.set_stroke(None);
+        surface.draw_path(&path);
+    }
+}
+
+/// The content area of a box with border box `r`.
+fn content_area(s: &ComputedStyle, r: crate::layout::Rect, cb_width: f32) -> Option<KRect> {
+    let border = border_widths(s);
+    let padding = paddings(s, cb_width);
+    KRect::from_xywh(
+        r.x + border.left + padding.left,
+        r.y + border.top + padding.top,
+        r.width - border.left - border.right - padding.left - padding.right,
+        r.height - border.top - border.bottom - padding.top - padding.bottom,
+    )
+}
+
+/// Draws a form control in `area`.
+fn paint_control(surface: &mut Surface, control: ControlKind, area: KRect, color: Rgba) {
+    let area = (area.left(), area.top(), area.width(), area.height());
+    for (segments, color) in shapes(control, area, color) {
+        let mut pb = PathBuilder::new();
+        for s in segments {
+            match s {
+                Segment::Move(x, y) => pb.move_to(x, y),
+                Segment::Line(x, y) => pb.line_to(x, y),
+                Segment::Curve([a, b, c, d, e, f]) => pb.cubic_to(a, b, c, d, e, f),
+                Segment::Close => pb.close(),
+            }
+        }
+        if let Some(path) = pb.finish() {
+            surface.set_fill(Some(fill(color)));
+            surface.set_stroke(None);
+            surface.draw_path(&path);
+        }
+    }
+}
+
+/// Draws the arrow of a menu, in the padding on the right of its content.
+fn paint_menu_arrow(surface: &mut Surface, content: KRect, padding: f32, color: Rgba) {
+    if padding < 10.0 {
+        return;
+    }
+    let x = content.right() + padding / 2.0;
+    let y = (content.top() + content.bottom()) / 2.0;
+    let mut pb = PathBuilder::new();
+    pb.move_to(x - 4.0, y - 2.0);
+    pb.line_to(x + 4.0, y - 2.0);
+    pb.line_to(x, y + 3.0);
+    pb.close();
     if let Some(path) = pb.finish() {
         surface.set_fill(Some(fill(color)));
         surface.set_stroke(None);
@@ -1443,6 +1618,7 @@ impl Painter<'_, '_> {
         let opacity = s.opacity.clamp(0.0, 1.0);
         if opacity < 1.0 {
             surface.push_opacity(NormalizedF32::new(opacity).unwrap_or(NormalizedF32::ONE));
+            self.faded.push(f.id);
         }
         // Transforms other than translations (applied by layout, like relative offsets)
         // apply to the fragment and its content, about its center.
@@ -1472,6 +1648,12 @@ impl Painter<'_, '_> {
             b.kind,
             BoxKind::TableRow | BoxKind::TableCell | BoxKind::TableRowGroup
         );
+        let field = visible && matches!(f.kind, FragmentKind::Box) && self.add_field(f);
+        let drawn_by_field = field
+            && self
+                .tagger
+                .element(b.node)
+                .is_some_and(|e| ControlKind::of(e).is_some());
         match &f.kind {
             FragmentKind::Line { line, .. } => {
                 // The backgrounds and borders of inline boxes, under their text.
@@ -1538,7 +1720,7 @@ impl Painter<'_, '_> {
                 let deco = shifted.as_ref().unwrap_or(f);
                 let r = deco.rect;
                 let is_root = self.tree.root == Some(f.id);
-                if visible && !(self.collapsed && table_part) {
+                if visible && !(self.collapsed && table_part) && !drawn_by_field {
                     self.start_artifact(surface);
                     if !is_root && self.canvas_box != Some(f.id) {
                         let c = background_clip_rect(s, deco, cb_width);
@@ -1600,6 +1782,29 @@ impl Painter<'_, '_> {
                 }
                 if b.kind == BoxKind::Table {
                     self.collapsed = s.border_collapse == BorderCollapse::Collapse;
+                }
+                if visible
+                    && !drawn_by_field
+                    && let Some(area) = content_area(s, r, cb_width)
+                {
+                    if let BoxKind::Replaced(Replaced::Control(control)) = &b.kind {
+                        self.mark(surface, f.id, area);
+                        paint_control(surface, *control, area, s.color);
+                        surface.end_tagged();
+                    } else if b.pseudo.is_none()
+                        && self
+                            .tagger
+                            .element(b.node)
+                            .is_some_and(|e| ControlKind::of(e).is_some())
+                    {
+                        // Drawn with its background and borders: empty content for its state.
+                        self.mark(surface, f.id, area);
+                        surface.end_tagged();
+                    } else if self.is_menu(f.id) {
+                        self.start_artifact(surface);
+                        paint_menu_arrow(surface, area, paddings(s, cb_width).right, s.color);
+                        surface.end_tagged();
+                    }
                 }
                 let key = match &b.kind {
                     BoxKind::Replaced(Replaced::Image { src: Some(src), .. }) => Some(src.clone()),
@@ -1669,7 +1874,7 @@ impl Painter<'_, '_> {
             });
         }
         for c in &f.children {
-            if self.layer(c).is_none() {
+            if !field && self.layer(c).is_none() {
                 self.paint(surface, c, f.rect.width);
             }
         }
@@ -1708,7 +1913,160 @@ impl Painter<'_, '_> {
         }
         if opacity < 1.0 {
             surface.pop();
+            self.faded.pop();
         }
+    }
+
+    /// Leaves a fillable field in the place of a form control, when it can be one. Its
+    /// value is then drawn by the field, not by the page.
+    fn add_field(&mut self, f: &Fragment) -> bool {
+        let Some(font) = self.form_font else {
+            return false;
+        };
+        let b = self.tree.get(f.id);
+        let (None, Some(node)) = (b.pseudo, b.node) else {
+            return false;
+        };
+        let doc = self.tagger.document();
+        let Some((kind, read_only, required)) = crate::forms::field(doc, node) else {
+            return false;
+        };
+        let e = self.tagger.element(b.node);
+        let attr = |name: &str| {
+            e.and_then(|e| e.attr(name))
+                .filter(|v| !v.trim().is_empty())
+                .map(str::to_owned)
+        };
+        let name = attr("name").or_else(|| attr("id"));
+        let shown = match &kind {
+            FieldKind::Text { value, .. } => font.can_show(value),
+            FieldKind::Choice { options, .. } => options
+                .iter()
+                .all(|(v, t)| font.can_show(v) && font.can_show(t)),
+            _ => true,
+        };
+        let reason = if self.artifact || self.pagination.is_some() {
+            "it is in repeated content"
+        } else if f.continues_before || f.continues_after {
+            "it breaks across pages"
+        } else if !self.applied.is_empty() || self.rotated {
+            "it is in rotated or transformed content"
+        } else if !shown {
+            "its text has characters that fields do not support (only those of Western \
+             European languages)"
+        } else {
+            ""
+        };
+        if !reason.is_empty() {
+            let name = name.as_deref().unwrap_or("without a name");
+            let message = format!("form field {name}: {reason}");
+            if !self.unfillable.contains(&message) {
+                self.unfillable.push(message);
+            }
+            return false;
+        }
+
+        let s = &b.style;
+        let control = matches!(kind, FieldKind::Checkbox { .. } | FieldKind::Radio { .. });
+        let list = matches!(kind, FieldKind::Choice { list: true, .. });
+        let empty = match &kind {
+            // (Placeholders and the dots of passwords are not values.)
+            FieldKind::Text { value, .. } => value.is_empty(),
+            _ => control,
+        };
+        let mut marks = Vec::new();
+        if !empty {
+            self.field_marks(f, f.rect, list, &mut marks);
+        }
+        let label = crate::forms::name(doc, node);
+        // The placeholder is not shown: it goes with the label.
+        let label = match (label, attr("placeholder")) {
+            (Some(l), Some(p)) if l != p.trim() => Some(format!("{l} ({})", p.trim())),
+            (l, _) => l,
+        };
+        let r = f.rect;
+        let Some(rect) = KRect::from_xywh(r.x, r.y, r.width, r.height) else {
+            return false;
+        };
+        let index = self.fields.len();
+        let Some(annotation) = self.tagger.add_field(f.id, node, rect, index) else {
+            return false;
+        };
+        self.field_annotations.push(annotation);
+        self.fields.push(Field {
+            kind,
+            name,
+            label,
+            read_only,
+            required,
+            width: r.width * PT_PER_PX,
+            height: r.height * PT_PER_PX,
+            font_size: s.font_size * PT_PER_PX,
+            color: s.color,
+            align: match s.text_align {
+                TextAlign::Center => 1,
+                TextAlign::Right => 2,
+                _ => 0,
+            },
+            marks,
+        });
+        true
+    }
+
+    /// The text of a field and the highlights of its chosen options, from its fragments.
+    fn field_marks(
+        &self,
+        f: &Fragment,
+        field: crate::layout::Rect,
+        list: bool,
+        out: &mut Vec<Mark>,
+    ) {
+        for c in &f.children {
+            if let FragmentKind::Line { line, .. } = &c.kind {
+                let mut text = String::new();
+                let mut x = f32::INFINITY;
+                for item in &line.items {
+                    if let LineItem::Glyphs(run) = item {
+                        text.extend(run.text.chars().filter(|c| !c.is_control()));
+                        x = run.glyphs.iter().map(|g| g.x).fold(x, f32::min);
+                    }
+                }
+                if !text.trim().is_empty() && x.is_finite() {
+                    out.push(Mark::Text {
+                        x: (c.rect.x + x - field.x) * PT_PER_PX,
+                        baseline: (c.rect.y + line.baseline - field.y) * PT_PER_PX,
+                        text,
+                    });
+                }
+                continue;
+            }
+            let chosen = list
+                && self
+                    .tagger
+                    .element(self.tree.get(c.id).node)
+                    .is_some_and(|e| e.is_html("option") && e.attr("selected").is_some());
+            if chosen && matches!(c.kind, FragmentKind::Box) {
+                out.push(Mark::Highlight {
+                    x: (c.rect.x - field.x) * PT_PER_PX,
+                    y: (c.rect.y - field.y) * PT_PER_PX,
+                    w: c.rect.width * PT_PER_PX,
+                    h: c.rect.height * PT_PER_PX,
+                });
+            }
+            self.field_marks(c, field, list, out);
+        }
+    }
+
+    /// Whether a box is a `<select>` that shows one option.
+    fn is_menu(&self, id: BoxId) -> bool {
+        let b = self.tree.get(id);
+        b.pseudo.is_none()
+            && b.style.appearance == Appearance::Auto
+            && matches!(b.kind, BoxKind::Block | BoxKind::InlineBlock)
+            && self
+                .tagger
+                .element(b.node)
+                .is_some_and(|e| e.is_html("select") && !crate::forms::is_list_box(e))
     }
 
     /// Starts an artifact: a pagination artifact inside a page-margin box, a layout
@@ -1722,6 +2080,7 @@ impl Painter<'_, '_> {
         if self.artifact {
             self.start_artifact(surface);
         } else {
+            self.tagger.check_faded(id, &self.faded);
             self.tagger.start(surface, id, rect);
         }
     }
@@ -2039,6 +2398,16 @@ pub struct RenderOptions<'a> {
     /// Limits for the scripts, and the clock they are measured with.
     #[cfg(feature = "scripts")]
     pub script_options: crate::script::ScriptOptions,
+    /// Also write this PDF/A level. [`RenderOutput::pdf_a`] says whether it was possible.
+    pub pdf_a: Option<PdfA>,
+    /// The creation date, written when given. PDF/A needs one.
+    pub date: Option<Date>,
+    /// Files to attach, besides those of the document (`<link rel="attachment">`). Of the
+    /// PDF/A levels, only 3a, 3b and 3u allow them.
+    pub attachments: Vec<Attachment>,
+    /// Make text fields, menus, lists, check boxes and radio buttons fillable (off by
+    /// default). The other controls are drawn.
+    pub fillable_forms: bool,
 }
 
 /// What [`render_html`] produced and what it could not use.
@@ -2056,10 +2425,20 @@ pub struct RenderOutput {
     pub unloaded_images: Vec<String>,
     /// Style sheets that could not be loaded.
     pub unloaded_stylesheets: Vec<String>,
+    /// Attachments of the document that could not be loaded.
+    pub unloaded_attachments: Vec<String>,
     /// Whether the PDF was written (and validated) as PDF/UA-1.
     pub pdf_ua: bool,
+    /// The PDF/A level the PDF was written (and validated) as.
+    pub pdf_a: Option<PdfA>,
     /// Accessibility problems of the document.
     pub accessibility: Vec<AccessibilityIssue>,
+    /// Why the PDF is not PDF/A, when that was asked for.
+    pub archival_issues: Vec<String>,
+    /// The number of fillable fields, when they were asked for.
+    pub fields: usize,
+    /// The controls that could not be fillable, and why. They are drawn with their values.
+    pub unfillable: Vec<String>,
     /// Uncaught exceptions and other problems of the document's scripts, when they
     /// were run.
     pub script_errors: Vec<String>,
@@ -2122,6 +2501,8 @@ fn render_html_in(html: &str, options: &RenderOptions) -> Result<RenderOutput, S
     let mut fonts = options.fonts.clone().unwrap_or_default();
     let font_faces = fonts.add_font_faces(&doc.font_faces, &load);
 
+    // PDF/A does not allow images to ask for smoothing when they are enlarged.
+    let smooth = options.pdf_a.is_none();
     // Decode every image once: their sizes are needed by layout.
     let mut images = HashMap::new();
     let mut unloaded_images = Vec::new();
@@ -2146,7 +2527,7 @@ fn render_html_in(html: &str, options: &RenderOptions) -> Result<RenderOutput, S
         if !images.contains_key(&src) && !unloaded_images.contains(&src) {
             let decoded = match crate::style::properties::parse_gradient_url(&src) {
                 Some(g) => Some(LoadedImage::Gradient(g)),
-                None => load(&src).and_then(|d| decode_image_with(d, &fonts)),
+                None => load(&src).and_then(|d| decode_image_with(d, &fonts, smooth)),
             };
             match decoded {
                 Some(image) => {
@@ -2203,6 +2584,13 @@ fn render_html_in(html: &str, options: &RenderOptions) -> Result<RenderOutput, S
     layout_margin_boxes(&doc, &mut tree, &mut layout, &mut text, &layout_options);
     layout.unfonted = std::mem::take(&mut text.unfonted);
     let missing_glyphs = missing_glyphs(&layout);
+    let form_font = if options.fillable_forms {
+        text.fonts.form_font()
+    } else {
+        None
+    };
+    let (attachments, unloaded_attachments) =
+        attachments::collect(&doc.document, &options.attachments, &load);
     let out = write_pdf(
         &doc,
         &tree,
@@ -2210,12 +2598,25 @@ fn render_html_in(html: &str, options: &RenderOptions) -> Result<RenderOutput, S
         &PdfOptions {
             images: Some(&images),
             pdf_ua: true,
+            pdf_a: options.pdf_a,
+            date: options.date,
+            attachments: &attachments,
+            form_font: form_font.as_ref(),
         },
     )?;
+    let mut unfillable = out.unfillable;
+    if options.fillable_forms && form_font.is_none() {
+        unfillable.push("form fields: they need a TrueType sans-serif font".to_owned());
+    }
     Ok(RenderOutput {
+        unloaded_attachments,
         pdf: out.pdf,
         pdf_ua: out.pdf_ua,
+        pdf_a: out.pdf_a,
         accessibility: out.issues,
+        archival_issues: out.archival_issues,
+        fields: out.fields,
+        unfillable,
         pages: layout.pages.len(),
         missing_glyphs,
         fonts: font_faces,
@@ -2264,11 +2665,12 @@ fn margin_box_images(doc: &StyledDocument) -> Vec<String> {
 /// fonts).
 pub fn decode_image(data: Vec<u8>) -> Option<LoadedImage> {
     static BUNDLED: std::sync::OnceLock<FontDb> = std::sync::OnceLock::new();
-    decode_image_with(data, BUNDLED.get_or_init(FontDb::new))
+    decode_image_with(data, BUNDLED.get_or_init(FontDb::new), true)
 }
 
-/// [`decode_image`], with text in SVG drawn with `fonts`.
-fn decode_image_with(data: Vec<u8>, fonts: &FontDb) -> Option<LoadedImage> {
+/// [`decode_image`], with text in SVG drawn with `fonts`; `smooth` images are interpolated
+/// when they are enlarged.
+fn decode_image_with(data: Vec<u8>, fonts: &FontDb, smooth: bool) -> Option<LoadedImage> {
     if is_svg(&data) {
         return decode_svg(&data, fonts.svg_fonts()).map(LoadedImage::Svg);
     }
@@ -2281,10 +2683,10 @@ fn decode_image_with(data: Vec<u8>, fonts: &FontDb) -> Option<LoadedImage> {
     };
     let data = Data::from(data);
     match kind {
-        0 => Image::from_png(data, true),
-        1 => Image::from_jpeg(data, true),
-        2 => Image::from_gif(data, true),
-        _ => Image::from_webp(data, true),
+        0 => Image::from_png(data, smooth),
+        1 => Image::from_jpeg(data, smooth),
+        2 => Image::from_gif(data, smooth),
+        _ => Image::from_webp(data, smooth),
     }
     .ok()
     .map(LoadedImage::Raster)
@@ -2410,7 +2812,7 @@ fn decode_base64(s: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-fn percent_decode(s: &str) -> Vec<u8> {
+pub(crate) fn percent_decode(s: &str) -> Vec<u8> {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;

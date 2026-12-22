@@ -66,12 +66,38 @@ the Noto Serif, Noto Sans and Noto Sans Mono files from `fonts/` next to the mod
 Text no font can draw is listed in `report.missingGlyphs`, and the PDF is then not
 PDF/UA.
 
+## PDF/A
+
+`render(html, { pdfA: "2a" })` also writes PDF/A, for archiving: `"2a"`, `"2b"`, `"2u"`,
+`"3a"`, `"3b"` or `"3u"`. `report.pdfA` is the level written, or `null` with the reasons in
+`report.archivalIssues`. PDF/A needs a date: the current one, or `date` (a `Date` or an
+ISO 8601 string) for the same file every time.
+
+## Attachments
+
+Documents attach files with `<link rel="attachment" href="..." title="...">`, which load
+like other resources. `attachments` adds more:
+
+```js
+await renderer.render(html, {
+  attachments: [{ name: "sales.csv", data: bytes, description: "Sales data" }],
+});
+```
+
+Of the PDF/A levels, only `"3a"`, `"3b"` and `"3u"` allow them.
+
+## Forms
+
+Form controls are drawn with their values. With `fillableForms: true`, text fields, menus,
+lists, check boxes and radio buttons can be filled in; `report.fields` is how many, and
+`report.unfillable` says which could not be, and why.
+
 ## Report
 
 `render` resolves to `{ pdf, report }`: `pdf` is a `Uint8Array`; `report` has `pages`,
-`pdfUa`, `accessibility` (issues with their PDF/UA rule), `scriptErrors`,
-`missingGlyphs`, `unloadedImages`, `unloadedStylesheets`, `unloadedFonts`, `missing` and
-`rounds`. See `index.d.ts`.
+`pdfUa`, `accessibility` (issues with their PDF/UA rule), `pdfA`, `archivalIssues`,
+`scriptErrors`, `missingGlyphs`, `unloadedImages`, `unloadedStylesheets`,
+`unloadedAttachments`, `unloadedFonts`, `fields`, `unfillable`, `missing` and `rounds`. See `index.d.ts`.
 
 ## Limits
 

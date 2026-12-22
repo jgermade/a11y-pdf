@@ -44,5 +44,7 @@ jobs:
       - run: cargo run --release --locked -p wpt-runner -- --summary wpt-summary.md
       # The renderer corpus that is checked with PAC on Windows must pass the checker.
       - run: tools/pac-runner/corpus/render.sh target/renderer-corpus
+      # The same documents as PDF/A, validated with veraPDF.
+      - run: tools/pac-runner/corpus/verapdf-pdf-a.sh target/pdf-a
       - if: always()
         run: cat wpt-summary.md >> "$GITHUB_STEP_SUMMARY"

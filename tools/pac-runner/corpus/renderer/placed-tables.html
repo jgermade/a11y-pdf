@@ -1,0 +1,75 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Tables outside normal flow</title>
+<style>
+@page { size: A4; margin: 20mm }
+body { font: 11pt/1.45 serif }
+h1, h2 { font-family: sans-serif; line-height: 1.2; clear: both }
+table { border-collapse: collapse }
+th, td { border: 1px solid #555; padding: 2px 6px; text-align: left }
+caption { font-weight: bold; text-align: left }
+.below { caption-side: bottom }
+.flex { display: flex; gap: 6mm; align-items: flex-start } .flex table { flex: 1 }
+.grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6mm }
+.left { float: left; margin: 0 6mm 4mm 0 }
+.inline { display: inline-table; vertical-align: top; margin-right: 4mm }
+.frame { position: relative; height: 30mm } .placed { position: absolute; top: 0; right: 0 }
+</style>
+</head>
+<body>
+<h1>Tables outside normal flow</h1>
+<h2>In a flex container</h2>
+<div class="flex">
+<table>
+<caption>Flex: caption on top</caption>
+<thead><tr><th scope="col">Region</th><th scope="col">Sales</th></tr></thead>
+<tbody><tr><th scope="row">North</th><td>120</td></tr><tr><th scope="row">South</th><td>90</td></tr></tbody>
+</table>
+<table class="below">
+<caption>Flex: caption at the bottom</caption>
+<thead><tr><th scope="col">Region</th><th scope="col">Costs</th></tr></thead>
+<tbody><tr><th scope="row">North</th><td>80</td></tr><tr><th scope="row">South</th><td>70</td></tr></tbody>
+</table>
+</div>
+<h2>In a grid container</h2>
+<div class="grid">
+<table>
+<caption>Grid: opening hours</caption>
+<thead><tr><th scope="col">Shop</th><th scope="col">Opens</th></tr></thead>
+<tbody><tr><th scope="row">Centre</th><td>9:00</td></tr><tr><th scope="row">Harbour</th><td>8:30</td></tr></tbody>
+</table>
+<p>The table beside this paragraph keeps its caption.</p>
+</div>
+<h2>Floated</h2>
+<table class="left">
+<caption>Float: staff</caption>
+<thead><tr><th scope="col">Office</th><th scope="col">People</th></tr></thead>
+<tbody><tr><th scope="row">Madrid</th><td>30</td></tr><tr><th scope="row">Vigo</th><td>18</td></tr></tbody>
+</table>
+<p>The text goes beside the floated table. Lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do eiusmod tempor incididunt ut labore et dolore magna aliqua. Ut enim ad minim veniam, quis nostrud exercitation ullamco laboris nisi ut aliquip ex ea commodo consequat.</p>
+<h2>Inline</h2>
+<div>
+<table class="inline">
+<caption>Inline: first</caption>
+<thead><tr><th scope="col">Code</th><th scope="col">Stock</th></tr></thead>
+<tbody><tr><th scope="row">A-1</th><td>37</td></tr></tbody>
+</table>
+<table class="inline">
+<caption>Inline: second</caption>
+<thead><tr><th scope="col">Code</th><th scope="col">Stock</th></tr></thead>
+<tbody><tr><th scope="row">B-1</th><td>74</td></tr></tbody>
+</table>
+</div>
+<h2>Absolutely positioned</h2>
+<div class="frame">
+<p>The table is at the right of this frame.</p>
+<table class="placed">
+<caption>Positioned: totals</caption>
+<thead><tr><th scope="col">Year</th><th scope="col">Total</th></tr></thead>
+<tbody><tr><th scope="row">2025</th><td>1,204</td></tr><tr><th scope="row">2026</th><td>1,325</td></tr></tbody>
+</table>
+</div>
+</body>
+</html>
