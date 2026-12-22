@@ -19,6 +19,7 @@
 mod wasm;
 
 use a11y_pdf_render::archival::{Date, PdfA};
+use a11y_pdf_render::attachments::Attachment;
 use serde::Deserialize;
 
 /// Render options, as JSON from the host.
@@ -39,6 +40,24 @@ pub struct Options {
     pub pdf_a: Option<String>,
     /// The creation date, as `2026-12-22` or `2026-12-22T10:30:00Z`. PDF/A needs one.
     pub date: Option<String>,
+    /// Files to attach.
+    pub attachments: Vec<AttachmentOptions>,
+}
+
+/// A file to attach: the host gives its bytes as those of a resource.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct AttachmentOptions {
+    /// The file name.
+    pub name: String,
+    /// The URL the host has the file at.
+    pub url: String,
+    /// Its media type.
+    pub mime_type: Option<String>,
+    /// What it is, for people.
+    pub description: Option<String>,
+    /// `source`, `data`, `alternative`, `supplement` or `unspecified`.
+    pub relationship: Option<String>,
 }
 
 impl Options {
@@ -48,6 +67,31 @@ impl Options {
             self.pdf_a.as_deref().map(str::parse).transpose()?,
             self.date.as_deref().map(str::parse).transpose()?,
         ))
+    }
+
+    /// The files to attach, or why they are not valid.
+    pub fn attachments(
+        &self,
+        load: &dyn Fn(&str) -> Option<Vec<u8>>,
+    ) -> Result<Vec<Attachment>, String> {
+        self.attachments
+            .iter()
+            .map(|a| {
+                Ok(Attachment {
+                    name: a.name.clone(),
+                    data: load(&a.url)
+                        .ok_or_else(|| format!("the attachment `{}` has no data", a.name))?,
+                    mime_type: a.mime_type.clone(),
+                    description: a.description.clone(),
+                    relationship: a
+                        .relationship
+                        .as_deref()
+                        .map(str::parse)
+                        .transpose()?
+                        .unwrap_or_default(),
+                })
+            })
+            .collect()
     }
 }
 
@@ -68,6 +112,7 @@ pub fn report(out: &a11y_pdf_render::pdf::RenderOutput, missing: &[String]) -> s
         "missingGlyphs": out.missing_glyphs.iter().collect::<String>(),
         "unloadedImages": out.unloaded_images,
         "unloadedStylesheets": out.unloaded_stylesheets,
+        "unloadedAttachments": out.unloaded_attachments,
         "unloadedFonts": out.fonts.unloaded.iter().map(|(u, why)| serde_json::json!({"url": u, "reason": why})).collect::<Vec<_>>(),
         "missing": missing,
     })

@@ -124,3 +124,38 @@ test("writes PDF/A", async () => {
   await assert.rejects(renderer.render(html, { pdfA: "1a" }), TypeError);
   await assert.rejects(renderer.render(html, { date: "yesterday" }), TypeError);
 });
+
+test("attaches files", async () => {
+  const text = (pdf) => new TextDecoder("latin1").decode(pdf);
+  const html = doc("<h1>Invoice</h1>").replace(
+    "<title>",
+    '<link rel="attachment" href="a.csv" title="From the document"><link rel="attachment" href="gone.csv" title="Gone"><title>',
+  );
+  const attachments = [{
+    name: "invoice.xml",
+    data: new TextEncoder().encode("<invoice/>"),
+    description: "The invoice as XML",
+    relationship: "data",
+  }];
+  const options = {
+    attachments,
+    baseUrl: "https://example.com/",
+    resources: { "a.csv": new TextEncoder().encode("a,b") },
+    fetch: false,
+    pdfA: "3a",
+    date: "2026-12-22",
+  };
+  const { pdf, report } = await renderer.render(html, options);
+  assert.equal(report.pdfUa, true, JSON.stringify(report.accessibility));
+  assert.equal(report.pdfA, "3a", report.archivalIssues.join("\n"));
+  assert.deepEqual(report.unloadedAttachments, ["gone.csv"]);
+  for (const s of ["invoice.xml", "The invoice as XML", "/AFRelationship/Data", "a.csv", "From the document"]) {
+    assert.ok(text(pdf).replaceAll("/AFRelationship /", "/AFRelationship/").includes(s), s);
+  }
+  // PDF/A-2 does not allow them.
+  assert.equal((await renderer.render(html, { ...options, pdfA: "2a" })).report.pdfA, null);
+  await assert.rejects(
+    renderer.render(html, { attachments: [{ ...attachments[0], relationship: "friend" }] }),
+    TypeError,
+  );
+});

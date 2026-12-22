@@ -26,6 +26,19 @@ export interface RendererOptions {
 /** The PDF/A levels that can be PDF/UA-1 too. */
 export type PdfALevel = "2a" | "2b" | "2u" | "3a" | "3b" | "3u";
 
+/** A file to attach to the PDF. */
+export interface Attachment {
+  /** The file name readers show. */
+  name: string;
+  data: Source;
+  /** Its media type, as `"text/xml"` (default: from the extension of the name). */
+  mimeType?: string;
+  /** What it is, for people. Without one, the name is used, with a warning. */
+  description?: string;
+  /** How it relates to the document (written in PDF/A-3 only; default `"unspecified"`). */
+  relationship?: "source" | "data" | "alternative" | "supplement" | "unspecified";
+}
+
 export interface RenderOptions {
   /** What relative URLs in the document resolve against. */
   baseUrl?: string | URL;
@@ -47,6 +60,11 @@ export interface RenderOptions {
    * documents have none, and PDF/A ones, which need it, have the current one.
    */
   date?: Date | string;
+  /**
+   * Files to attach, besides those of the document (`<link rel="attachment" href="..."
+   * title="...">`). Of the PDF/A levels, only 3a, 3b and 3u allow them.
+   */
+  attachments?: Attachment[];
   /** Resources by URL (resolved against `baseUrl`), used before fetching; `null`: not available. */
   resources?: Record<string, Source | null>;
   /**
@@ -82,6 +100,7 @@ export interface RenderReport {
   missingGlyphs: string;
   unloadedImages: string[];
   unloadedStylesheets: string[];
+  unloadedAttachments: string[];
   unloadedFonts: { url: string; reason: string }[];
   /** URLs asked for in the last render that were not available. */
   missing: string[];

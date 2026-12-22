@@ -73,12 +73,25 @@ PDF/UA.
 `report.archivalIssues`. PDF/A needs a date: the current one, or `date` (a `Date` or an
 ISO 8601 string) for the same file every time.
 
+## Attachments
+
+Documents attach files with `<link rel="attachment" href="..." title="...">`, which load
+like other resources. `attachments` adds more:
+
+```js
+await renderer.render(html, {
+  attachments: [{ name: "sales.csv", data: bytes, description: "Sales data" }],
+});
+```
+
+Of the PDF/A levels, only `"3a"`, `"3b"` and `"3u"` allow them.
+
 ## Report
 
 `render` resolves to `{ pdf, report }`: `pdf` is a `Uint8Array`; `report` has `pages`,
 `pdfUa`, `accessibility` (issues with their PDF/UA rule), `pdfA`, `archivalIssues`,
-`scriptErrors`, `missingGlyphs`, `unloadedImages`, `unloadedStylesheets`, `unloadedFonts`, `missing` and
-`rounds`. See `index.d.ts`.
+`scriptErrors`, `missingGlyphs`, `unloadedImages`, `unloadedStylesheets`,
+`unloadedAttachments`, `unloadedFonts`, `missing` and `rounds`. See `index.d.ts`.
 
 ## Limits
 

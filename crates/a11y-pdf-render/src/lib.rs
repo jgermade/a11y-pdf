@@ -5,9 +5,10 @@
 //! ([`dom`]), the CSS parser ([`css`]), the style system ([`style`]), the box tree
 //! ([`boxes`]), text shaping and line breaking ([`text`]), paginated layout ([`layout`]),
 //! the structure tree and accessibility diagnostics ([`tagging`]), PDF/UA-1 output
-//! ([`pdf`]) and PDF/A ([`archival`]).
+//! ([`pdf`]), PDF/A ([`archival`]) and attached files ([`attachments`]).
 
 pub mod archival;
+pub mod attachments;
 pub mod boxes;
 pub mod css;
 pub mod dom;

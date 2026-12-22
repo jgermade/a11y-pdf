@@ -1,6 +1,6 @@
 #!/bin/sh
 # Renders the renderer corpus (tools/pac-runner/corpus/renderer) at every PDF/A level and
-# validates the files with veraPDF, in Docker: against their level, and those of PDF/A-2a
+# validates the files with veraPDF, in Docker: against their level, and those of level a
 # against PDF/UA-1 too.
 # Usage: tools/pac-runner/corpus/verapdf-pdf-a.sh OUT_DIR
 set -eu
@@ -39,9 +39,18 @@ for level in 2a 2b 2u 3a 3b 3u; do
         "$BIN" render "$html" --pdf-a "$level" --date 2026-12-22 \
             -o "$OUT/$level/$(basename "$html" .html).pdf"
     done
+    # Attachments, which PDF/A-3 allows.
+    case $level in
+    3*)
+        "$BIN" render "$CORPUS/text.html" --pdf-a "$level" --date 2026-12-22 \
+            --attach "$CORPUS/text.html=The source of this document" \
+            -o "$OUT/$level/with-attachment.pdf"
+        ;;
+    esac
     expect "$level" "$level"
 done
 expect 2a ua1
+expect 3a ua1
 
 # A file that is not PDF/A must fail, or the lines above prove nothing.
 rm -rf "$OUT/none"
