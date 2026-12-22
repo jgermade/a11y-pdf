@@ -114,7 +114,7 @@ A bug in the renderer that panics stops the WebAssembly instance: `render` rejec
 
 | File | Size | gzip |
 | --- | --- | --- |
-| `a11y_pdf.wasm` | 8.2 MiB | 2.8 MiB |
+| `a11y_pdf.wasm` | about 9.4 MiB | about 3.2 MiB |
 | `fonts/` (Noto, loaded on first render) | 4.3 MiB | 2.25 MiB |
 
 A report of 121 pages takes 1.15 times as long as with the native renderer once the engine
