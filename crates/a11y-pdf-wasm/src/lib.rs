@@ -1,4 +1,4 @@
-//! The WebAssembly module of the a11y-pdf web package (`packages/a11y-pdf-web`).
+//! The WebAssembly module of the @a11y-pdf/render-wasm package (`packages/render-wasm`).
 //!
 //! Built for `wasm32-unknown-unknown` without bundled fonts: the host adds them
 //! (`a11y_add_font`). Plain exports, no `wasm-bindgen`; options and reports are JSON.

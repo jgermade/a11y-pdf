@@ -1,11 +1,11 @@
-# a11y-pdf-web
+# @a11y-pdf/render-wasm
 
 HTML and CSS to accessible PDF (PDF/UA-1), in the browser and in Node: the
 [a11y-pdf](../../README.md) renderer compiled to WebAssembly, with its scripts support
 (QuickJS) and the PDF/UA checks it reports.
 
 ```js
-import { createRenderer } from "a11y-pdf-web";
+import { createRenderer } from "@a11y-pdf/render-wasm";
 
 const renderer = await createRenderer();
 const { pdf, report } = await renderer.render(html, {
@@ -17,7 +17,7 @@ const url = URL.createObjectURL(new Blob([pdf], { type: "application/pdf" }));
 ```
 
 Not published yet (`"private": true`). Build it from the repository with
-`packages/a11y-pdf-web/build.sh` (needs Rust with the `wasm32-unknown-unknown` target
+`packages/render-wasm/build.sh` (needs Rust with the `wasm32-unknown-unknown` target
 and clang), then `npm test`.
 
 ## In a worker
@@ -26,7 +26,7 @@ Rendering takes from milliseconds to seconds: in a page, render in a worker so t
 stays responsive.
 
 ```js
-import { createWorkerRenderer } from "a11y-pdf-web";
+import { createWorkerRenderer } from "@a11y-pdf/render-wasm";
 
 const renderer = createWorkerRenderer();
 const { pdf, report } = await renderer.render(html, { baseUrl: location.href });

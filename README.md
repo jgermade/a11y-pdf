@@ -154,7 +154,7 @@ Security notes:
 The renderer, the checker and the model build for `wasm32-unknown-unknown`, scripts
 included (QuickJS is C: the build needs clang).
 
-[`packages/a11y-pdf-web`](packages/a11y-pdf-web/README.md) is the web package: an ES
+[`packages/render-wasm`](packages/render-wasm/README.md) is `@a11y-pdf/render-wasm`, an ES
 module for browsers (main thread or a worker) and Node, with types. It loads the fonts
 on the first render instead of bundling them, and fetches the resources a document
 links to between renders. Not published yet.

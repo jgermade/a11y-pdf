@@ -1,7 +1,7 @@
 // a11y-pdf for the web: HTML and CSS to accessible PDF (PDF/UA-1), with the renderer
 // compiled to WebAssembly. Runs in browsers (main thread or a worker) and in Node.
 //
-//   import { createRenderer } from "a11y-pdf-web";
+//   import { createRenderer } from "@a11y-pdf/render-wasm";
 //   const renderer = await createRenderer();
 //   const { pdf, report } = await renderer.render(html, { baseUrl: location.href });
 
