@@ -1,0 +1,25 @@
+[package]
+name = "a11y-pdf-check-wasm"
+description = "The WebAssembly module of the @a11y-pdf/checker package: the PDF/UA checker"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+a11y-pdf-check = { path = "../a11y-pdf-check" }
+a11y-pdf-model = { workspace = true, features = ["serde"] }
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+a11y-pdf-testkit.workspace = true
+
+# Not the workspace lints: exporting functions to the host takes `unsafe` attributes.
+[lints.rust]
+missing_docs = "warn"

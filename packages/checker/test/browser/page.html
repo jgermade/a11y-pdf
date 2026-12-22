@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+<title>@a11y-pdf/checker in a browser</title>
+<h1>@a11y-pdf/checker in a browser</h1>
+<pre id="out">Checking…</pre>
+<script type="module">
+  // Checks the sample PDFs here and in a worker; `window.result` has the outcome.
+  const run = async () => {
+    const { check, UnreadablePdfError } = await import(new URL("../../index.js", location.href));
+    const url = (name) => new URL(`../files/${name}`, location.href);
+    const start = performance.now();
+    const good = await check(url("accessible.pdf"));
+    const first = performance.now() - start;
+    const again = performance.now();
+    const bad = await check(await (await fetch(url("inaccessible.pdf"))).blob());
+    const second = performance.now() - again;
+    const code = await check(new Blob(["not a PDF"])).then(() => "read", (e) => e instanceof UnreadablePdfError && e.code);
+    const source = `import { check } from ${JSON.stringify(new URL("../../index.js", location.href).href)};
+      self.onmessage = async (e) => postMessage(await check(new URL(e.data)).catch((e) => ({ error: String(e) })));`;
+    const worker = new Worker(URL.createObjectURL(new Blob([source], { type: "text/javascript" })), { type: "module" });
+    const inWorker = await new Promise((resolve, reject) => {
+      worker.onmessage = (e) => resolve(e.data);
+      worker.onerror = (e) => reject(new Error(e.message));
+      worker.postMessage(url("accessible.pdf").href);
+    }).catch((e) => ({ error: String(e) }));
+    return {
+      good: good.passed,
+      bad: bad.results.filter((r) => r.outcome === "fail").map((r) => r.rule),
+      code,
+      inWorker: inWorker.error ?? inWorker.passed,
+      milliseconds: [Math.round(first), Math.round(second)],
+    };
+  };
+  window.result = await run().catch((e) => ({ error: String(e?.stack ?? e) }));
+  document.querySelector("#out").textContent = JSON.stringify(window.result, null, 2);
+</script>
+</html>
