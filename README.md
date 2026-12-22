@@ -64,13 +64,24 @@ In the library, `RenderOptions::attachments`.
 
 Form controls are drawn as browsers print them, with their values: text fields, text areas
 (which grow with their text), menus, lists, check boxes, radio buttons, sliders and
-buttons. The PDF cannot be filled in.
+buttons.
 
 - The state of a check box, radio button or list option is also text for assistive
   technology (☑, ☐, ◉, ○), so it does not depend on the language.
 - A control without a label is reported as a warning.
 - With `appearance: none`, check boxes and radio buttons are drawn by your style sheet.
 - Passwords are shown as dots, and their text is not in the PDF.
+
+With `--fillable-forms` (`RenderOptions::fillable_forms` in the library), text fields, text
+areas, menus, lists, check boxes and radio buttons can be filled in. It works with
+PDF/UA-1 and PDF/A.
+
+- The label of each control is the name of its field for assistive technology.
+- Buttons, sliders, color wells, file fields and disabled controls are only drawn: nothing
+  is sent anywhere, and the PDF has no scripts.
+- Values must use the characters of Western European languages (Windows-1252). Controls
+  with others are drawn, and reported, as are those that break across pages.
+- Placeholders are not shown in the fields: they are added to the label.
 
 ## Scripts
 

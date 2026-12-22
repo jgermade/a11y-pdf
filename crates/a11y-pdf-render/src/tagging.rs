@@ -100,6 +100,7 @@ enum Role {
     Link,
     Figure,
     Note,
+    Form,
 }
 
 impl Role {
@@ -127,6 +128,7 @@ enum Key {
     Anonymous(BoxId),
     Lbl(usize),
     LBody(usize),
+    Field(NodeId),
 }
 
 /// Reading order: the box's position in document order, then painting order.
@@ -1127,6 +1129,43 @@ impl<'a> Tagger<'a> {
         out
     }
 
+    /// The document.
+    pub(crate) fn document(&self) -> &'a crate::dom::Document {
+        &self.doc.document
+    }
+
+    /// Adds a `Form` structure element for a fillable field, and gives the annotation that
+    /// stands for it (see [`crate::acroform`]), to add to the page as those of the links.
+    /// `None` when the control is not in the structure, or is in a link.
+    pub(crate) fn add_field(
+        &mut self,
+        id: BoxId,
+        node: NodeId,
+        rect: KRect,
+        index: usize,
+    ) -> Option<(usize, Order, Annotation)> {
+        let Owner::Struct(mut parent) = self.owner(id) else {
+            return None;
+        };
+        // (Check boxes have an element of their own for their state: here the field has it.)
+        if self.nodes[parent].element == Some(node) && self.nodes[parent].actual.is_some() {
+            parent = self.nodes[parent].parent;
+        }
+        if self.link_ancestor(parent).is_some() {
+            return None;
+        }
+        let form = self.node(Key::Field(node), Role::Form, parent, None);
+        let order = self.next_order(id);
+        let target = Target::Action(Action::Link(LinkAction::new(crate::acroform::marker(
+            index,
+        ))));
+        let annotation = Annotation::new_link(
+            LinkAnnotation::new(self.to_page(rect), target),
+            Some("form field".to_owned()),
+        );
+        Some((form, order, annotation))
+    }
+
     /// Records the identifier of a link annotation.
     pub(crate) fn add_annotation(&mut self, node: usize, order: Order, identifier: Identifier) {
         self.nodes[node].leaves.push((order, identifier));
@@ -1141,7 +1180,10 @@ impl<'a> Tagger<'a> {
             ));
         }
         let lower = href.to_ascii_lowercase();
-        if href.is_empty() || lower.starts_with("javascript:") {
+        if href.is_empty()
+            || lower.starts_with("javascript:")
+            || lower.starts_with(crate::acroform::MARKER)
+        {
             return None;
         }
         Some(Target::Action(Action::Link(LinkAction::new(
@@ -1302,6 +1344,7 @@ impl<'a> Tagger<'a> {
             Role::Code => Tag::Code.into(),
             Role::Link => Tag::Link.into(),
             Role::Note => Tag::Note.into(),
+            Role::Form => Tag::Form.into(),
             Role::Figure => Tag::Figure(node.alt.clone())
                 .with_bbox(node.bbox.map(|(page, rect)| BBox::new(page, rect)))
                 .into(),

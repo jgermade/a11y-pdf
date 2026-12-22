@@ -86,12 +86,18 @@ await renderer.render(html, {
 
 Of the PDF/A levels, only `"3a"`, `"3b"` and `"3u"` allow them.
 
+## Forms
+
+Form controls are drawn with their values. With `fillableForms: true`, text fields, menus,
+lists, check boxes and radio buttons can be filled in; `report.fields` is how many, and
+`report.unfillable` says which could not be, and why.
+
 ## Report
 
 `render` resolves to `{ pdf, report }`: `pdf` is a `Uint8Array`; `report` has `pages`,
 `pdfUa`, `accessibility` (issues with their PDF/UA rule), `pdfA`, `archivalIssues`,
 `scriptErrors`, `missingGlyphs`, `unloadedImages`, `unloadedStylesheets`,
-`unloadedAttachments`, `unloadedFonts`, `missing` and `rounds`. See `index.d.ts`.
+`unloadedAttachments`, `unloadedFonts`, `fields`, `unfillable`, `missing` and `rounds`. See `index.d.ts`.
 
 ## Limits
 

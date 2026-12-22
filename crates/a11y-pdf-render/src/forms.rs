@@ -5,6 +5,7 @@
 //! they are replaced elements ([`ControlKind`]) drawn by the PDF output, unless the
 //! document styles them itself (`appearance: none`).
 
+use crate::acroform::FieldKind;
 use crate::dom::{Document, Element, NodeId};
 use crate::style::values::Rgba;
 
@@ -75,6 +76,108 @@ impl ControlKind {
             ControlKind::Color(r, g, b) => format!("#{r:02x}{g:02x}{b:02x}"),
         }
     }
+}
+
+/// A piece of an outline.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Segment {
+    Move(f32, f32),
+    Line(f32, f32),
+    /// Two control points and the end.
+    Curve([f32; 6]),
+    Close,
+}
+
+/// The color of the lines of controls.
+const LINE: Rgba = Rgba {
+    r: 118,
+    g: 118,
+    b: 118,
+    a: 1.0,
+};
+
+const WHITE: Rgba = Rgba {
+    r: 255,
+    g: 255,
+    b: 255,
+    a: 1.0,
+};
+
+/// The filled shapes a control is drawn with, in the area at `x`, `y` of size `w`, `h`.
+/// Marks are dark on white, so that they are clear in print.
+pub(crate) fn shapes(
+    control: ControlKind,
+    (x, y, w, h): (f32, f32, f32, f32),
+    color: Rgba,
+) -> Vec<(Vec<Segment>, Rgba)> {
+    let (cx, cy) = (x + w / 2.0, y + h / 2.0);
+    let side = w.min(h);
+    // (The line is 1px of the 13px of a check box.)
+    let line = side / 13.0;
+    let mut out = Vec::new();
+    match control {
+        ControlKind::Checkbox { checked } => {
+            let (left, top) = (cx - side / 2.0, cy - side / 2.0);
+            let inner = side - 2.0 * line;
+            out.push((rectangle(left, top, side, side), LINE));
+            out.push((rectangle(left + line, top + line, inner, inner), WHITE));
+            if checked {
+                let at = |px: f32, py: f32| (left + px * side, top + py * side);
+                let points = [
+                    at(0.18, 0.54),
+                    at(0.28, 0.44),
+                    at(0.42, 0.58),
+                    at(0.72, 0.22),
+                    at(0.83, 0.31),
+                    at(0.43, 0.79),
+                ];
+                out.push((polygon(&points), color));
+            }
+        }
+        ControlKind::Radio { checked } => {
+            out.push((circle(cx, cy, side / 2.0), LINE));
+            out.push((circle(cx, cy, side / 2.0 - line), WHITE));
+            if checked {
+                out.push((circle(cx, cy, side * 0.27), color));
+            }
+        }
+        ControlKind::Range { position } => {
+            let radius = side / 2.0;
+            let at = x + radius + (w - side) * f32::from(position) / 1000.0;
+            out.push((rectangle(x, cy - side / 8.0, w, side / 4.0), LINE));
+            out.push((circle(at, cy, radius), color));
+        }
+        ControlKind::Color(r, g, b) => {
+            out.push((rectangle(x, y, w, h), Rgba { r, g, b, a: 1.0 }));
+        }
+    }
+    out
+}
+
+fn polygon(points: &[(f32, f32)]) -> Vec<Segment> {
+    let mut out: Vec<Segment> = points.iter().map(|p| Segment::Line(p.0, p.1)).collect();
+    if let (Some(first), Some(p)) = (out.first_mut(), points.first()) {
+        *first = Segment::Move(p.0, p.1);
+    }
+    out.push(Segment::Close);
+    out
+}
+
+fn rectangle(x: f32, y: f32, w: f32, h: f32) -> Vec<Segment> {
+    polygon(&[(x, y), (x + w, y), (x + w, y + h), (x, y + h)])
+}
+
+fn circle(cx: f32, cy: f32, r: f32) -> Vec<Segment> {
+    // Four Bezier curves.
+    let k = r * 0.552_284_8;
+    vec![
+        Segment::Move(cx + r, cy),
+        Segment::Curve([cx + r, cy + k, cx + k, cy + r, cx, cy + r]),
+        Segment::Curve([cx - k, cy + r, cx - r, cy + k, cx - r, cy]),
+        Segment::Curve([cx - r, cy - k, cx - k, cy - r, cx, cy - r]),
+        Segment::Curve([cx + k, cy - r, cx + r, cy - k, cx + r, cy]),
+        Segment::Close,
+    ]
 }
 
 /// A box with or without its check mark.
@@ -239,6 +342,114 @@ pub(crate) fn name(doc: &Document, node: NodeId) -> Option<String> {
         .or_else(own_text)
         .or_else(|| attr("title"))
         .or_else(|| attr("placeholder"))
+}
+
+/// A fillable field, for the control `node`: what it holds, and whether it is read-only
+/// and required. `None` for controls without a field: buttons (there is nowhere to send
+/// the form), disabled ones, and the types PDF does not have.
+pub(crate) fn field(doc: &Document, node: NodeId) -> Option<(FieldKind, bool, bool)> {
+    let e = doc.element(node)?;
+    let has = |name: &str| e.attr(name).is_some();
+    if has("disabled") || in_disabled_fieldset(doc, node) {
+        return None;
+    }
+    let max_length = || e.attr("maxlength")?.trim().parse().ok();
+    let kind = if e.is_html("textarea") {
+        FieldKind::Text {
+            value: doc.text_content(node).replace("\r\n", "\n"),
+            multiline: true,
+            password: false,
+            max_length: max_length(),
+        }
+    } else if e.is_html("select") {
+        let mut options = Vec::new();
+        let mut selected = Vec::new();
+        for n in doc.descendants(node) {
+            let Some(o) = doc.element(n).filter(|o| o.is_html("option")) else {
+                continue;
+            };
+            let text = words(&doc.text_content(n)).unwrap_or_default();
+            if o.attr("selected").is_some() {
+                selected.push(options.len());
+            }
+            options.push((o.attr("value").map_or(text.clone(), str::to_owned), text));
+        }
+        let multiple = has("multiple");
+        let list = is_list_box(e);
+        if !multiple && selected.len() > 1 {
+            selected.drain(..selected.len() - 1);
+        }
+        if !list && selected.is_empty() && !options.is_empty() {
+            selected.push(0);
+        }
+        FieldKind::Choice {
+            options,
+            selected,
+            list,
+            multiple,
+        }
+    } else {
+        let value = e.attr("value").unwrap_or("").to_owned();
+        match &*input_type(e)? {
+            "checkbox" => FieldKind::Checkbox {
+                value,
+                checked: has("checked"),
+            },
+            "radio" => FieldKind::Radio {
+                value,
+                checked: has("checked"),
+                group: e
+                    .attr("name")
+                    .filter(|n| !n.is_empty())
+                    .map(|n| (ancestor(doc, node, "form"), n.to_owned())),
+                group_label: ancestor(doc, node, "fieldset").and_then(|f| {
+                    let legend = doc
+                        .element_children(f)
+                        .find(|&c| doc.element(c).is_some_and(|c| c.is_html("legend")))?;
+                    label_text(doc, legend)
+                }),
+            },
+            "submit" | "reset" | "button" | "image" | "range" | "color" | "file" | "hidden" => {
+                return None;
+            }
+            kind => FieldKind::Text {
+                // (Values are one line, and that of a password is not written.)
+                value: if kind == "password" {
+                    String::new()
+                } else {
+                    value.replace(['\r', '\n'], "")
+                },
+                multiline: false,
+                password: kind == "password",
+                max_length: max_length(),
+            },
+        }
+    };
+    Some((kind, has("readonly"), has("required")))
+}
+
+fn ancestor(doc: &Document, node: NodeId, local: &str) -> Option<NodeId> {
+    let mut parent = doc.node(node).parent;
+    while let Some(p) = parent {
+        if doc.element(p).is_some_and(|e| e.is_html(local)) {
+            return Some(p);
+        }
+        parent = doc.node(p).parent;
+    }
+    None
+}
+
+/// Whether a `<fieldset disabled>` around the control disables it. (Its legend does not
+/// count, which is rare enough to leave out.)
+fn in_disabled_fieldset(doc: &Document, node: NodeId) -> bool {
+    let mut fieldset = ancestor(doc, node, "fieldset");
+    while let Some(f) = fieldset {
+        if doc.element(f).is_some_and(|e| e.attr("disabled").is_some()) {
+            return true;
+        }
+        fieldset = ancestor(doc, f, "fieldset");
+    }
+    false
 }
 
 #[cfg(test)]

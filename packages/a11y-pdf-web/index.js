@@ -202,6 +202,7 @@ export async function createRenderer(options = {}) {
       // PDF/A needs a date; other documents only have the one they are given.
       date = pdfA === undefined ? undefined : new Date(),
       attachments = [],
+      fillableForms = false,
     } = opts;
     await loadDefaultFonts();
     if (!x) await instantiate();
@@ -226,7 +227,7 @@ export async function createRenderer(options = {}) {
     }));
     const htmlBytes = encoder.encode(html);
     const json = encoder.encode(JSON.stringify({
-      scripts, stylesheets, timeLimitMs, countWork, pdfA, date, attachments: attached,
+      scripts, stylesheets, timeLimitMs, countWork, pdfA, date, attachments: attached, fillableForms,
     }));
     let result;
     let round = 1;

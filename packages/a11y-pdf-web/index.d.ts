@@ -65,6 +65,11 @@ export interface RenderOptions {
    * title="...">`). Of the PDF/A levels, only 3a, 3b and 3u allow them.
    */
   attachments?: Attachment[];
+  /**
+   * Make text fields, menus, lists, check boxes and radio buttons fillable (off by
+   * default). Otherwise they are drawn with their values.
+   */
+  fillableForms?: boolean;
   /** Resources by URL (resolved against `baseUrl`), used before fetching; `null`: not available. */
   resources?: Record<string, Source | null>;
   /**
@@ -100,6 +105,10 @@ export interface RenderReport {
   missingGlyphs: string;
   unloadedImages: string[];
   unloadedStylesheets: string[];
+  /** The number of fillable fields, when they were asked for. */
+  fields: number;
+  /** The controls that could not be fillable, and why. */
+  unfillable: string[];
   unloadedAttachments: string[];
   unloadedFonts: { url: string; reason: string }[];
   /** URLs asked for in the last render that were not available. */

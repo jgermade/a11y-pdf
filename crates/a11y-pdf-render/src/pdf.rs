@@ -11,10 +11,11 @@ use std::collections::HashMap;
 use std::num::NonZeroU32;
 use std::sync::Arc;
 
+use krilla::annotation::Annotation;
 use krilla::color::rgb;
 use krilla::configure::{Accessibility, ConfigurationBuilder, ValidationError, Validators};
 use krilla::error::KrillaError;
-use krilla::geom::{Path, PathBuilder, Point, Rect as KRect, Size, Transform};
+use krilla::geom::{PathBuilder, Point, Rect as KRect, Size, Transform};
 use krilla::image::Image;
 use krilla::metadata::Metadata;
 use krilla::num::NormalizedF32;
@@ -26,17 +27,18 @@ use krilla::text::{Font, GlyphId, KrillaGlyph};
 use krilla::{Data, Document, SerializeSettings};
 use krilla_svg::{SurfaceExt, SvgSettings};
 
+use crate::acroform::{Field, FieldKind, FormFont, Mark, write_fields};
 use crate::archival::{Date, PdfA, archival_issue};
 use crate::attachments::{self, Attachment};
 use crate::boxes::{BoxId, BoxKind, BoxTree, Replaced, inline_svg_key};
-use crate::forms::ControlKind;
+use crate::forms::{ControlKind, Segment, shapes};
 use crate::layout::{
     Fragment, FragmentKind, LayoutOptions, PagedLayout, border_widths, layout_document,
     layout_margin_boxes, paddings, targets,
 };
 use crate::style::properties::{
     Appearance, BackgroundImage, BackgroundLayer, BackgroundOrigin, BackgroundSize, BorderCollapse,
-    BorderStyle, BoxDecorationBreak, Float, GradientDirection, Position, Visibility,
+    BorderStyle, BoxDecorationBreak, Float, GradientDirection, Position, TextAlign, Visibility,
 };
 use crate::style::values::Rgba;
 use crate::style::{ComputedStyle, StyleOptions, StyledDocument, style_document};
@@ -60,6 +62,8 @@ pub struct PdfOptions<'a> {
     pub pdf_a: Option<PdfA>,
     /// The creation date. PDF/A needs one.
     pub date: Option<Date>,
+    /// Make the form controls fillable, with this font.
+    pub form_font: Option<&'a FormFont>,
     /// Files to attach, each with a different name.
     pub attachments: &'a [Attachment],
 }
@@ -77,6 +81,10 @@ pub struct PdfOutput {
     pub issues: Vec<AccessibilityIssue>,
     /// Why it was not written as PDF/A, when that was asked for.
     pub archival_issues: Vec<String>,
+    /// The number of fillable fields.
+    pub fields: usize,
+    /// The controls that could not be fillable, and why.
+    pub unfillable: Vec<String>,
 }
 
 /// Writes a laid-out document as tagged PDF.
@@ -129,7 +137,11 @@ fn write_pdf_in(
     // Each round drops at least one standard: at most three.
     loop {
         match write(doc, tree, layout, options, pdf_ua, pdf_a) {
-            Ok(mut out) => {
+            Ok((mut out, fields)) => {
+                if let Some(font) = options.form_font.filter(|_| !fields.is_empty()) {
+                    out.pdf = write_fields(&out.pdf, &fields, font)
+                        .ok_or("the form fields could not be added to the PDF")?;
+                }
                 for (e, by) in &rejected {
                     report_rejection(&mut out, e, *by);
                 }
@@ -212,7 +224,7 @@ fn write(
     options: &PdfOptions,
     pdf_ua: bool,
     pdf_a: Option<PdfA>,
-) -> Result<PdfOutput, KrillaError> {
+) -> Result<(PdfOutput, Vec<Field>), KrillaError> {
     let mut tagger = Tagger::new(doc, tree, layout);
     let pdf_ua = pdf_ua && !tagger.issues.iter().any(|i| i.severity == Severity::Error);
     let mut settings = SerializeSettings {
@@ -252,6 +264,11 @@ fn write(
         clippers: HashMap::new(),
         applied_clips: Vec::new(),
         outlines: Vec::new(),
+        form_font: options.form_font,
+        fields: Vec::new(),
+        field_annotations: Vec::new(),
+        unfillable: Vec::new(),
+        rotated: false,
     };
     let (canvas, canvas_image, canvas_box) = canvas_background(doc, tree);
     painter.canvas_box = canvas_box;
@@ -292,6 +309,7 @@ fn write(
         }
         painter.tagger.set_page(index, rotation);
         painter.page_index = index;
+        painter.rotated = g.rotation != 0;
         let mut pdf_page = document.start_page_with(settings);
         let mut surface = pdf_page.surface();
         surface.push_transform(&rotation);
@@ -316,12 +334,15 @@ fn write(
         surface.pop();
         surface.pop();
         surface.finish();
-        for (node, order, annotation) in painter.tagger.take_link_annotations() {
+        let mut annotations = painter.tagger.take_link_annotations();
+        annotations.append(&mut painter.field_annotations);
+        for (node, order, annotation) in annotations {
             let id = pdf_page.add_tagged_annotation(annotation);
             painter.tagger.add_annotation(node, order, id);
         }
         pdf_page.finish();
     }
+    let (fields, unfillable) = (painter.fields, painter.unfillable);
     for a in options.attachments {
         let file = a.to_krilla(options.date.map(Date::to_krilla));
         // (`None` for a repeated name, which the caller does not give.)
@@ -340,13 +361,16 @@ fn write(
     document.set_outline(tagger.outline());
     document.set_tag_tree(tagger.tag_tree());
     let pdf = document.finish()?;
-    Ok(PdfOutput {
+    let out = PdfOutput {
         pdf,
         pdf_ua,
         pdf_a,
         issues: tagger.issues,
         archival_issues: Vec::new(),
-    })
+        fields: fields.len(),
+        unfillable,
+    };
+    Ok((out, fields))
 }
 
 /// The footnote area's background and top border (the footnote separator), as an
@@ -984,6 +1008,16 @@ struct Painter<'a, 't> {
     applied_clips: Vec<BoxId>,
     /// Outlines to paint over the rest of the page: boxes and their border boxes.
     outlines: Vec<(BoxId, crate::layout::Rect)>,
+    /// The font of the fillable fields, when they were asked for.
+    form_font: Option<&'a FormFont>,
+    /// The fillable fields so far.
+    fields: Vec<Field>,
+    /// The annotations that stand for those of this page.
+    field_annotations: Vec<(usize, (usize, usize), Annotation)>,
+    /// Why some controls are not fillable.
+    unfillable: Vec<String>,
+    /// Whether the page is turned (`page-orientation`).
+    rotated: bool,
 }
 
 /// The clip of a fragment of a box that clips its overflow (`overflow` other than
@@ -1107,78 +1141,23 @@ fn content_area(s: &ComputedStyle, r: crate::layout::Rect, cb_width: f32) -> Opt
     )
 }
 
-/// The color of the lines of form controls.
-const CONTROL_LINE: Rgba = Rgba {
-    r: 118,
-    g: 118,
-    b: 118,
-    a: 1.0,
-};
-
-/// Draws a form control in `area`. Marks are black on white, so that they are clear in
-/// print.
+/// Draws a form control in `area`.
 fn paint_control(surface: &mut Surface, control: ControlKind, area: KRect, color: Rgba) {
-    let white = Rgba {
-        r: 255,
-        g: 255,
-        b: 255,
-        a: 1.0,
-    };
-    let (x, y, w, h) = (area.left(), area.top(), area.width(), area.height());
-    let (cx, cy) = (x + w / 2.0, y + h / 2.0);
-    let side = w.min(h);
-    let mut draw = |path: Option<Path>, color: Rgba| {
-        if let Some(path) = path {
+    let area = (area.left(), area.top(), area.width(), area.height());
+    for (segments, color) in shapes(control, area, color) {
+        let mut pb = PathBuilder::new();
+        for s in segments {
+            match s {
+                Segment::Move(x, y) => pb.move_to(x, y),
+                Segment::Line(x, y) => pb.line_to(x, y),
+                Segment::Curve([a, b, c, d, e, f]) => pb.cubic_to(a, b, c, d, e, f),
+                Segment::Close => pb.close(),
+            }
+        }
+        if let Some(path) = pb.finish() {
             surface.set_fill(Some(fill(color)));
             surface.set_stroke(None);
             surface.draw_path(&path);
-        }
-    };
-    match control {
-        ControlKind::Checkbox { checked } => {
-            let (left, top) = (cx - side / 2.0, cy - side / 2.0);
-            draw(rect_path(left, top, side, side), CONTROL_LINE);
-            draw(
-                rect_path(left + 1.0, top + 1.0, side - 2.0, side - 2.0),
-                white,
-            );
-            if checked {
-                let mut pb = PathBuilder::new();
-                let points = [
-                    (0.18, 0.54),
-                    (0.28, 0.44),
-                    (0.42, 0.58),
-                    (0.72, 0.22),
-                    (0.83, 0.31),
-                    (0.43, 0.79),
-                ];
-                for (i, (px, py)) in points.into_iter().enumerate() {
-                    let (px, py) = (left + px * side, top + py * side);
-                    if i == 0 {
-                        pb.move_to(px, py);
-                    } else {
-                        pb.line_to(px, py);
-                    }
-                }
-                pb.close();
-                draw(pb.finish(), color);
-            }
-        }
-        ControlKind::Radio { checked } => {
-            draw(circle_path(cx, cy, side / 2.0), CONTROL_LINE);
-            draw(circle_path(cx, cy, side / 2.0 - 1.0), white);
-            if checked {
-                draw(circle_path(cx, cy, side * 0.27), color);
-            }
-        }
-        ControlKind::Range { position } => {
-            let radius = side / 2.0;
-            let at = x + radius + (w - side) * f32::from(position) / 1000.0;
-            draw(rect_path(x, cy - 2.0, w, 4.0), CONTROL_LINE);
-            draw(circle_path(at, cy, radius), color);
-        }
-        ControlKind::Color(r, g, b) => {
-            draw(rect_path(x, y, w, h), Rgba { r, g, b, a: 1.0 });
         }
     }
 }
@@ -1200,28 +1179,6 @@ fn paint_menu_arrow(surface: &mut Surface, content: KRect, padding: f32, color: 
         surface.set_stroke(None);
         surface.draw_path(&path);
     }
-}
-
-fn rect_path(x: f32, y: f32, w: f32, h: f32) -> Option<Path> {
-    let mut pb = PathBuilder::new();
-    pb.push_rect(KRect::from_xywh(x, y, w, h)?);
-    pb.finish()
-}
-
-fn circle_path(cx: f32, cy: f32, r: f32) -> Option<Path> {
-    if r <= 0.0 {
-        return None;
-    }
-    // Four Bezier curves.
-    let k = r * 0.552_284_8;
-    let mut pb = PathBuilder::new();
-    pb.move_to(cx + r, cy);
-    pb.cubic_to(cx + r, cy + k, cx + k, cy + r, cx, cy + r);
-    pb.cubic_to(cx - k, cy + r, cx - r, cy + k, cx - r, cy);
-    pb.cubic_to(cx - r, cy - k, cx - k, cy - r, cx, cy - r);
-    pb.cubic_to(cx + k, cy - r, cx + r, cy - k, cx + r, cy);
-    pb.close();
-    pb.finish()
 }
 
 fn stroke_line(
@@ -1691,6 +1648,12 @@ impl Painter<'_, '_> {
             b.kind,
             BoxKind::TableRow | BoxKind::TableCell | BoxKind::TableRowGroup
         );
+        let field = visible && matches!(f.kind, FragmentKind::Box) && self.add_field(f);
+        let drawn_by_field = field
+            && self
+                .tagger
+                .element(b.node)
+                .is_some_and(|e| ControlKind::of(e).is_some());
         match &f.kind {
             FragmentKind::Line { line, .. } => {
                 // The backgrounds and borders of inline boxes, under their text.
@@ -1757,7 +1720,7 @@ impl Painter<'_, '_> {
                 let deco = shifted.as_ref().unwrap_or(f);
                 let r = deco.rect;
                 let is_root = self.tree.root == Some(f.id);
-                if visible && !(self.collapsed && table_part) {
+                if visible && !(self.collapsed && table_part) && !drawn_by_field {
                     self.start_artifact(surface);
                     if !is_root && self.canvas_box != Some(f.id) {
                         let c = background_clip_rect(s, deco, cb_width);
@@ -1820,7 +1783,10 @@ impl Painter<'_, '_> {
                 if b.kind == BoxKind::Table {
                     self.collapsed = s.border_collapse == BorderCollapse::Collapse;
                 }
-                if visible && let Some(area) = content_area(s, r, cb_width) {
+                if visible
+                    && !drawn_by_field
+                    && let Some(area) = content_area(s, r, cb_width)
+                {
                     if let BoxKind::Replaced(Replaced::Control(control)) = &b.kind {
                         self.mark(surface, f.id, area);
                         paint_control(surface, *control, area, s.color);
@@ -1908,7 +1874,7 @@ impl Painter<'_, '_> {
             });
         }
         for c in &f.children {
-            if self.layer(c).is_none() {
+            if !field && self.layer(c).is_none() {
                 self.paint(surface, c, f.rect.width);
             }
         }
@@ -1948,6 +1914,146 @@ impl Painter<'_, '_> {
         if opacity < 1.0 {
             surface.pop();
             self.faded.pop();
+        }
+    }
+
+    /// Leaves a fillable field in the place of a form control, when it can be one. Its
+    /// value is then drawn by the field, not by the page.
+    fn add_field(&mut self, f: &Fragment) -> bool {
+        let Some(font) = self.form_font else {
+            return false;
+        };
+        let b = self.tree.get(f.id);
+        let (None, Some(node)) = (b.pseudo, b.node) else {
+            return false;
+        };
+        let doc = self.tagger.document();
+        let Some((kind, read_only, required)) = crate::forms::field(doc, node) else {
+            return false;
+        };
+        let e = self.tagger.element(b.node);
+        let attr = |name: &str| {
+            e.and_then(|e| e.attr(name))
+                .filter(|v| !v.trim().is_empty())
+                .map(str::to_owned)
+        };
+        let name = attr("name").or_else(|| attr("id"));
+        let shown = match &kind {
+            FieldKind::Text { value, .. } => font.can_show(value),
+            FieldKind::Choice { options, .. } => options
+                .iter()
+                .all(|(v, t)| font.can_show(v) && font.can_show(t)),
+            _ => true,
+        };
+        let reason = if self.artifact || self.pagination.is_some() {
+            "it is in repeated content"
+        } else if f.continues_before || f.continues_after {
+            "it breaks across pages"
+        } else if !self.applied.is_empty() || self.rotated {
+            "it is in rotated or transformed content"
+        } else if !shown {
+            "its text has characters that fields do not support (only those of Western \
+             European languages)"
+        } else {
+            ""
+        };
+        if !reason.is_empty() {
+            let name = name.as_deref().unwrap_or("without a name");
+            let message = format!("form field {name}: {reason}");
+            if !self.unfillable.contains(&message) {
+                self.unfillable.push(message);
+            }
+            return false;
+        }
+
+        let s = &b.style;
+        let control = matches!(kind, FieldKind::Checkbox { .. } | FieldKind::Radio { .. });
+        let list = matches!(kind, FieldKind::Choice { list: true, .. });
+        let empty = match &kind {
+            // (Placeholders and the dots of passwords are not values.)
+            FieldKind::Text { value, .. } => value.is_empty(),
+            _ => control,
+        };
+        let mut marks = Vec::new();
+        if !empty {
+            self.field_marks(f, f.rect, list, &mut marks);
+        }
+        let label = crate::forms::name(doc, node);
+        // The placeholder is not shown: it goes with the label.
+        let label = match (label, attr("placeholder")) {
+            (Some(l), Some(p)) if l != p.trim() => Some(format!("{l} ({})", p.trim())),
+            (l, _) => l,
+        };
+        let r = f.rect;
+        let Some(rect) = KRect::from_xywh(r.x, r.y, r.width, r.height) else {
+            return false;
+        };
+        let index = self.fields.len();
+        let Some(annotation) = self.tagger.add_field(f.id, node, rect, index) else {
+            return false;
+        };
+        self.field_annotations.push(annotation);
+        self.fields.push(Field {
+            kind,
+            name,
+            label,
+            read_only,
+            required,
+            width: r.width * PT_PER_PX,
+            height: r.height * PT_PER_PX,
+            font_size: s.font_size * PT_PER_PX,
+            color: s.color,
+            align: match s.text_align {
+                TextAlign::Center => 1,
+                TextAlign::Right => 2,
+                _ => 0,
+            },
+            marks,
+        });
+        true
+    }
+
+    /// The text of a field and the highlights of its chosen options, from its fragments.
+    fn field_marks(
+        &self,
+        f: &Fragment,
+        field: crate::layout::Rect,
+        list: bool,
+        out: &mut Vec<Mark>,
+    ) {
+        for c in &f.children {
+            if let FragmentKind::Line { line, .. } = &c.kind {
+                let mut text = String::new();
+                let mut x = f32::INFINITY;
+                for item in &line.items {
+                    if let LineItem::Glyphs(run) = item {
+                        text.extend(run.text.chars().filter(|c| !c.is_control()));
+                        x = run.glyphs.iter().map(|g| g.x).fold(x, f32::min);
+                    }
+                }
+                if !text.trim().is_empty() && x.is_finite() {
+                    out.push(Mark::Text {
+                        x: (c.rect.x + x - field.x) * PT_PER_PX,
+                        baseline: (c.rect.y + line.baseline - field.y) * PT_PER_PX,
+                        text,
+                    });
+                }
+                continue;
+            }
+            let chosen = list
+                && self
+                    .tagger
+                    .element(self.tree.get(c.id).node)
+                    .is_some_and(|e| e.is_html("option") && e.attr("selected").is_some());
+            if chosen && matches!(c.kind, FragmentKind::Box) {
+                out.push(Mark::Highlight {
+                    x: (c.rect.x - field.x) * PT_PER_PX,
+                    y: (c.rect.y - field.y) * PT_PER_PX,
+                    w: c.rect.width * PT_PER_PX,
+                    h: c.rect.height * PT_PER_PX,
+                });
+            }
+            self.field_marks(c, field, list, out);
         }
     }
 
@@ -2299,6 +2405,9 @@ pub struct RenderOptions<'a> {
     /// Files to attach, besides those of the document (`<link rel="attachment">`). Of the
     /// PDF/A levels, only 3a, 3b and 3u allow them.
     pub attachments: Vec<Attachment>,
+    /// Make text fields, menus, lists, check boxes and radio buttons fillable (off by
+    /// default). The other controls are drawn.
+    pub fillable_forms: bool,
 }
 
 /// What [`render_html`] produced and what it could not use.
@@ -2326,6 +2435,10 @@ pub struct RenderOutput {
     pub accessibility: Vec<AccessibilityIssue>,
     /// Why the PDF is not PDF/A, when that was asked for.
     pub archival_issues: Vec<String>,
+    /// The number of fillable fields, when they were asked for.
+    pub fields: usize,
+    /// The controls that could not be fillable, and why. They are drawn with their values.
+    pub unfillable: Vec<String>,
     /// Uncaught exceptions and other problems of the document's scripts, when they
     /// were run.
     pub script_errors: Vec<String>,
@@ -2471,6 +2584,11 @@ fn render_html_in(html: &str, options: &RenderOptions) -> Result<RenderOutput, S
     layout_margin_boxes(&doc, &mut tree, &mut layout, &mut text, &layout_options);
     layout.unfonted = std::mem::take(&mut text.unfonted);
     let missing_glyphs = missing_glyphs(&layout);
+    let form_font = if options.fillable_forms {
+        text.fonts.form_font()
+    } else {
+        None
+    };
     let (attachments, unloaded_attachments) =
         attachments::collect(&doc.document, &options.attachments, &load);
     let out = write_pdf(
@@ -2483,8 +2601,13 @@ fn render_html_in(html: &str, options: &RenderOptions) -> Result<RenderOutput, S
             pdf_a: options.pdf_a,
             date: options.date,
             attachments: &attachments,
+            form_font: form_font.as_ref(),
         },
     )?;
+    let mut unfillable = out.unfillable;
+    if options.fillable_forms && form_font.is_none() {
+        unfillable.push("form fields: they need a TrueType sans-serif font".to_owned());
+    }
     Ok(RenderOutput {
         unloaded_attachments,
         pdf: out.pdf,
@@ -2492,6 +2615,8 @@ fn render_html_in(html: &str, options: &RenderOptions) -> Result<RenderOutput, S
         pdf_a: out.pdf_a,
         accessibility: out.issues,
         archival_issues: out.archival_issues,
+        fields: out.fields,
+        unfillable,
         pages: layout.pages.len(),
         missing_glyphs,
         fonts: font_faces,

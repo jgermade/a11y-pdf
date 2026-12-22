@@ -20,4 +20,13 @@ for html in "$HERE"/renderer/*.html; do
         status=1
     fi
 done
+# The form again, with fillable fields.
+pdf="$OUT/forms-fillable.a11y-pdf.pdf"
+if "$BIN" render "$HERE/renderer/forms.html" --fillable-forms -o "$pdf" >/dev/null 2>&1 &&
+    "$BIN" check "$pdf" >/dev/null 2>&1; then
+    echo "ok    forms-fillable.a11y-pdf.pdf"
+else
+    echo "FAIL  forms-fillable.a11y-pdf.pdf"
+    status=1
+fi
 exit $status
