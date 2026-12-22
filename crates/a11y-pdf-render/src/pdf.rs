@@ -77,7 +77,18 @@ pub fn write_pdf(
     layout: &PagedLayout,
     options: &PdfOptions,
 ) -> Result<PdfOutput, String> {
-    crate::with_phase_stack(|| write_pdf_in(doc, tree, layout, options))
+    crate::with_phase_stack(|| {
+        let out = write_pdf_in(doc, tree, layout, options)?;
+        // Some errors are only found while painting: the PDF cannot say it is PDF/UA-1.
+        if out.pdf_ua && out.issues.iter().any(|i| i.severity == Severity::Error) {
+            let options = PdfOptions {
+                pdf_ua: false,
+                ..*options
+            };
+            return write_pdf_in(doc, tree, layout, &options);
+        }
+        Ok(out)
+    })
 }
 
 fn write_pdf_in(
@@ -181,6 +192,7 @@ fn write(
         paged_transforms: paged_transforms(tree, &layout.pages),
         page_tops: layout.pages.iter().map(|p| p.geometry.margin_top).collect(),
         applied: Vec::new(),
+        faded: Vec::new(),
         clippers: HashMap::new(),
         applied_clips: Vec::new(),
         outlines: Vec::new(),
@@ -861,6 +873,8 @@ struct Painter<'a, 't> {
     artifact: bool,
     /// Inside a page-margin box: the type of its artifacts (header, footer).
     pagination: Option<ArtifactType>,
+    /// The boxes with `opacity` below 1 that are being painted, outermost first.
+    faded: Vec<crate::boxes::BoxId>,
     /// Inside a table with collapsed borders: rows and cells were decorated with the
     /// table.
     collapsed: bool,
@@ -1443,6 +1457,7 @@ impl Painter<'_, '_> {
         let opacity = s.opacity.clamp(0.0, 1.0);
         if opacity < 1.0 {
             surface.push_opacity(NormalizedF32::new(opacity).unwrap_or(NormalizedF32::ONE));
+            self.faded.push(f.id);
         }
         // Transforms other than translations (applied by layout, like relative offsets)
         // apply to the fragment and its content, about its center.
@@ -1708,6 +1723,7 @@ impl Painter<'_, '_> {
         }
         if opacity < 1.0 {
             surface.pop();
+            self.faded.pop();
         }
     }
 
@@ -1722,6 +1738,7 @@ impl Painter<'_, '_> {
         if self.artifact {
             self.start_artifact(surface);
         } else {
+            self.tagger.check_faded(id, &self.faded);
             self.tagger.start(surface, id, rect);
         }
     }

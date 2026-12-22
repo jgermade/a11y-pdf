@@ -149,3 +149,60 @@ fn text_without_any_font_is_reported() {
     assert_eq!(out.missing_glyphs, ['T', 'e', 'x', 't']);
     assert!(!out.pdf_ua);
 }
+
+#[test]
+fn content_with_opacity_is_an_accessibility_error() {
+    let html = |body: &str| format!("<!doctype html><html lang=en><title>T</title>{body}");
+    let check = |out: &a11y_pdf_render::pdf::RenderOutput| {
+        let doc = a11y_pdf_model::Document::load(out.pdf.clone()).unwrap();
+        a11y_pdf_check::check(&doc)
+    };
+    let errors = |out: &a11y_pdf_render::pdf::RenderOutput| -> Vec<String> {
+        out.accessibility
+            .iter()
+            .map(|i| format!("{}: {}", i.rule, i.message))
+            .collect()
+    };
+    // One error for each element, however much content it has.
+    let out = render(&html(
+        "<p>Plain</p><div style='opacity: .5'><p>Faded</p><p>text</p></div>",
+    ));
+    assert!(!out.pdf_ua);
+    let found = errors(&out);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(
+        found[0].starts_with("ua1-7.1-3: the content of <div> (\"Fadedtext\")"),
+        "{found:?}"
+    );
+    // The PDF does not say it is PDF/UA-1. The rule it fails is the one of the error: when
+    // this no longer fails, `krilla` links the content and the check can go.
+    let report = check(&out);
+    let outcome = |rule: &str| report.result(rule).unwrap().outcome;
+    assert_eq!(outcome("ua1-5-1"), a11y_pdf_check::Outcome::Fail);
+    assert_eq!(outcome("ua1-7.1-3"), a11y_pdf_check::Outcome::Fail);
+
+    // Images too, and content that is transparent.
+    for body in [
+        format!("<img src='{PNG_1X1}' width=20 alt=dot style='opacity: .5'>"),
+        "<p style='opacity: 0'>Hidden</p>".to_owned(),
+    ] {
+        let out = render(&html(&body));
+        assert!(!out.pdf_ua, "{body}");
+        assert_eq!(errors(&out).len(), 1, "{body}: {:?}", errors(&out));
+    }
+
+    // Decoration, colors with alpha and cells with nothing to lose are fine.
+    for body in [
+        "<table><tr><th scope=col>A<th scope=col>B<tr><td>x<td style='opacity: .5'></table>",
+        "<div style='opacity: .5; height: 9px; background: red'></div><p>Text</p>",
+        "<p aria-hidden=true style='opacity: .5'>Decoration</p><p>Text</p>",
+        "<p style='color: rgb(0 0 0 / 50%)'>Text</p>",
+        "<p>Text <span style='opacity: .5'>in a line</span></p>",
+        "<p style='opacity: 1'>Text</p>",
+    ] {
+        let out = render(&html(body));
+        assert!(out.pdf_ua, "{body}: {:?}", out.accessibility);
+        let report = check(&out);
+        assert!(report.passed(), "{body}\n{}", report.to_text());
+    }
+}
