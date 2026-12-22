@@ -38,8 +38,8 @@ pub use page::{
 use crate::boxes::{BoxId, BoxKind, BoxTree, Replaced, inline_svg_key};
 use crate::css::PageRule;
 use crate::style::properties::{
-    BorderStyle, BoxDecorationBreak, BoxSizing, BreakBetween, BreakInside, Clear, Display,
-    FlexDirection, FlexWrap, Float, Position,
+    BorderCollapse, BorderStyle, BoxDecorationBreak, BoxSizing, BreakBetween, BreakInside, Clear,
+    Display, FlexDirection, FlexWrap, Float, Position,
 };
 use crate::style::values::{LengthPercentageAuto, MaxSize, Rgba};
 use crate::style::{ComputedStyle, StyledDocument};
@@ -145,14 +145,6 @@ impl Fragment {
             c.translate(dx, dy);
         }
     }
-
-    /// Baseline of the last line in the fragment, from the page top.
-    fn last_baseline(&self) -> Option<f32> {
-        if let FragmentKind::Line { line, .. } = &self.kind {
-            return Some(self.rect.y + line.baseline);
-        }
-        self.children.iter().rev().find_map(Fragment::last_baseline)
-    }
 }
 
 /// One page.
@@ -231,6 +223,7 @@ fn layout_document_in(
         forced_basis: HashMap::new(),
         positioned_basis: HashMap::new(),
         stashed_regions: HashMap::new(),
+        cell_content: HashMap::new(),
         flex_static: HashMap::new(),
         grid_areas: HashMap::new(),
         cell_layers: HashMap::new(),
@@ -1459,6 +1452,22 @@ fn max_size(v: &MaxSize, reference: f32) -> f32 {
     }
 }
 
+/// The max-content widths of floats side by side.
+#[derive(Default)]
+struct FloatRun {
+    /// Of the floats since the last one that clears others.
+    last: f32,
+    /// The widest.
+    widest: f32,
+}
+
+impl FloatRun {
+    fn add(&mut self, width: f32, clears: bool) {
+        self.last = if clears { width } else { self.last + width };
+        self.widest = self.widest.max(self.last);
+    }
+}
+
 /// The used horizontal metrics of a block-level box.
 struct Horizontal {
     margin_left: f32,
@@ -1518,6 +1527,9 @@ struct Engine<'a> {
     /// (in flex items, table cells, inline blocks), by container: with the container's
     /// border box there, to move them to where the container ends up.
     stashed_regions: HashMap<BoxId, (Rect, Vec<multicol::Region>)>,
+    /// The height the content of a table cell with a `height` takes, which can be less
+    /// (or more) than its content box's.
+    cell_content: HashMap<BoxId, f32>,
     /// The content box size of the flex container of each absolutely positioned child,
     /// to align its static position as if it were the sole flex item (CSS Flexbox 1,
     /// section 4.1).
@@ -1691,8 +1703,7 @@ impl Engine<'_> {
     /// in normal flow. With `shrink`, an `auto` width shrinks to fit the content.
     fn horizontal(&mut self, id: BoxId, cb_width: f32, shrink: bool) -> Horizontal {
         let s = self.tree.get(id).style.clone();
-        let border = border_widths(&s);
-        let padding = paddings(&s, cb_width);
+        let (border, padding) = self.edges(id, cb_width);
         let extra = border.left + border.right + padding.left + padding.right;
         if let Some(&w) = self.forced_width.get(&id) {
             return Horizontal {
@@ -1728,7 +1739,7 @@ impl Engine<'_> {
                 }
             }
         };
-        content = content.min(max).max(min).max(0.0);
+        content = content.min(max).max(min).max(self.table_min(id));
 
         let used = content + extra;
         let is_auto_width = width.is_none() && !replaced && !shrink;
@@ -1804,6 +1815,37 @@ impl Engine<'_> {
         }
     }
 
+    /// The border and padding of a box; none for a table with collapsed borders, which
+    /// are part of its grid.
+    pub(super) fn edges(&self, id: BoxId, cb_width: f32) -> (Edges, Edges) {
+        let b = self.tree.get(id);
+        if b.kind == BoxKind::Table && b.style.border_collapse == BorderCollapse::Collapse {
+            return (Edges::default(), Edges::default());
+        }
+        (border_widths(&b.style), paddings(&b.style, cb_width))
+    }
+
+    /// Whether an in-flow child of the box has a percentage height or min-height.
+    fn percent_children(&self, id: BoxId) -> bool {
+        self.tree.get(id).children.iter().any(|&c| {
+            let c = self.tree.get(c);
+            !c.is_out_of_flow()
+                && [&c.style.height, &c.style.min_height]
+                    .iter()
+                    .any(|v| matches!(v, LengthPercentageAuto::Value(l) if l.has_percentage()))
+        })
+    }
+
+    /// The least content width of a table (or of the wrapper around one): that of its
+    /// columns, whatever its `width` (CSS 2.1, section 17.5.2.2). 0 for other boxes.
+    fn table_min(&mut self, id: BoxId) -> f32 {
+        if self.tree.get(id).kind == BoxKind::Table || self.tree.is_table_wrapper(id) {
+            self.intrinsic_content(id).0
+        } else {
+            0.0
+        }
+    }
+
     /// Min-content and max-content widths of a box's content box.
     fn intrinsic_content(&mut self, id: BoxId) -> (f32, f32) {
         if let Some(&sizes) = self.intrinsic.get(&id) {
@@ -1856,26 +1898,53 @@ impl Engine<'_> {
                 &mut |a| atomics.get(&a).map(|(s, _)| *s).unwrap_or_default(),
             );
             let (mut min, mut max) = (p.min_content_width, p.max_content_width);
-            for c in self.inline_out_of_flow(id) {
-                if !matches!(self.tree.get(c).style.float, Float::None | Float::Footnote) {
-                    let (cmin, cmax) = self.intrinsic_outer(c);
-                    min = min.max(cmin);
-                    max = max.max(cmax);
+            // The floats go beside the text of the (unwrapped) line they are in.
+            let mut floats = FloatRun::default();
+            let mut line = 0;
+            for &(at, c) in &p.out_of_flow {
+                let s = &self.tree.get(c).style;
+                if matches!(s.float, Float::None | Float::Footnote) {
+                    continue;
                 }
+                let clears = s.clear != Clear::None;
+                let (cmin, cmax) = self.intrinsic_outer(c);
+                // (A final line break is left out of the text: what is past the end of it
+                // is on the next line.)
+                let before = p.text.get(..at).unwrap_or(&p.text);
+                let l = before.matches('\n').count() + usize::from(at > p.text.len());
+                if l != line {
+                    line = l;
+                    floats = FloatRun::default();
+                }
+                floats.add(cmax, clears);
+                min = min.max(cmin);
+                max = max.max(p.lines.get(l).map_or(0.0, |l| l.width) + floats.widest);
             }
             return (min, max);
         }
         let mut min: f32 = 0.0;
         let mut max: f32 = 0.0;
+        // The floats side by side before the next block in flow.
+        let mut floats = FloatRun::default();
         for c in children {
             let child = self.tree.get(c);
-            if child.is_out_of_flow() && matches!(child.style.float, Float::None | Float::Footnote)
-            {
+            let out_of_flow = child.is_out_of_flow();
+            if out_of_flow && matches!(child.style.float, Float::None | Float::Footnote) {
                 continue;
             }
+            let clears = child.style.clear != Clear::None;
+            // (As browsers do: anonymous blocks of text and boxes that do not overlap
+            // floats go beside them; the text of other blocks is not counted there.)
+            let beside = !clears && (child.anonymous || is_bfc_root(child));
             let (cmin, cmax) = self.intrinsic_outer(c);
             min = min.max(cmin);
-            max = max.max(cmax);
+            if out_of_flow {
+                floats.add(cmax, clears);
+                max = max.max(floats.widest);
+            } else {
+                let run = std::mem::take(&mut floats);
+                max = max.max(if beside { cmax + run.last } else { cmax });
+            }
         }
         (min, max)
     }
@@ -1887,8 +1956,7 @@ impl Engine<'_> {
 
     fn intrinsic_outer_in(&mut self, id: BoxId) -> (f32, f32) {
         let s = self.tree.get(id).style.clone();
-        let border = border_widths(&s);
-        let padding = paddings(&s, 0.0);
+        let (border, padding) = self.edges(id, 0.0);
         let px = |v: &LengthPercentageAuto| match v {
             LengthPercentageAuto::Value(l) => l.px,
             LengthPercentageAuto::Auto => 0.0,
@@ -1907,6 +1975,7 @@ impl Engine<'_> {
                         (l.px - border.left - border.right - padding.left - padding.right).max(0.0)
                     }
                 };
+                let w = w.max(self.table_min(id));
                 (w, w)
             }
             _ => self.intrinsic_content(id),
@@ -2046,15 +2115,24 @@ impl Engine<'_> {
         // Place the border box below the top margin.
         fragment.translate(0.0, margin_top - fragment.rect.y);
         let height = fragment.rect.height + margin_top + margin_bottom;
-        let baseline = if replaced {
+        // An inline block that clips its content has its baseline at its bottom margin
+        // edge (CSS 2.1, section 10.8.1), as one with layout containment does.
+        let block = matches!(b.kind, BoxKind::InlineBlock) && !self.tree.is_table_wrapper(id);
+        let baseline = if replaced
+            || s.contain.layout
+            || (block && (s.overflow_x.scrolls() || s.overflow_y.scrolls()))
+        {
             None
+        } else if block {
+            fragment.last_baseline(self.tree)
         } else {
-            fragment.last_baseline()
+            fragment.first_baseline(self.tree)
         };
         let size = AtomicSize {
             width: h.border_box() + h.margin_left + h.margin_right,
             height,
-            baseline: Some(baseline.unwrap_or(height - margin_bottom)),
+            // (With none, its bottom margin edge.)
+            baseline: Some(baseline.unwrap_or(height)),
         };
         (size, fragment)
     }
@@ -3055,6 +3133,9 @@ impl Engine<'_> {
             } + (flow.y - content_top);
             if slice.is_some() && !last {
                 self.slice_used.insert(id, content_so_far);
+            }
+            if b.kind == BoxKind::TableCell && height.is_some() {
+                self.cell_content.insert(id, content_so_far);
             }
             let target = match height {
                 Some(h) => (h - legend_excess - breaks as f32 * per_break)

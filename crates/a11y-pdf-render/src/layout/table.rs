@@ -12,9 +12,9 @@ use std::collections::HashMap;
 use super::pieces::{Piece, bottom_of};
 use super::{
     BreakInside, Edges, Engine, Flow, Fragment, FragmentKind, Open, Rect, border_widths,
-    definite_height, lpa, paddings,
+    definite_height, lpa, max_size, paddings,
 };
-use crate::boxes::{BoxId, BoxKind};
+use crate::boxes::{BoxId, BoxKind, BoxTree};
 use crate::style::ComputedStyle;
 use crate::style::properties::{
     BorderCollapse, BoxDecorationBreak, BoxSizing, BreakBetween, CaptionSide, Display, TableLayout,
@@ -78,6 +78,15 @@ fn fixed_px(v: &LengthPercentageAuto) -> Option<f32> {
     match v {
         LengthPercentageAuto::Value(l) if !l.has_percentage() => Some(l.px),
         _ => None,
+    }
+}
+
+/// How a cell's content is aligned in its row: `top`, `middle`, `bottom` or `baseline`
+/// (every other value of `vertical-align`).
+pub(super) fn cell_align(tree: &BoxTree, cell: BoxId) -> &'static str {
+    match tree.get(cell).style.vertical_align {
+        VerticalAlign::Keyword(k @ ("top" | "middle" | "bottom")) => k,
+        _ => "baseline",
     }
 }
 
@@ -639,10 +648,24 @@ impl Engine<'_> {
         // The table width.
         let margin_left = lpa(&s.margin_left, cb_width);
         let margin_right = lpa(&s.margin_right, cb_width);
-        let specified = lpa(&s.width, cb_width).map(|w| match s.box_sizing {
+        let to_content = |w: f32| match s.box_sizing {
             BoxSizing::ContentBox => w,
             BoxSizing::BorderBox => (w - edges_x).max(0.0),
-        });
+        };
+        let own = lpa(&s.width, cb_width).map(to_content);
+        // The border-box width its container gave it (a flex or grid container, or its
+        // table wrapper box, which is as wide as the table): the table fills it.
+        let given = if self
+            .tree
+            .get(id)
+            .parent
+            .is_some_and(|p| self.tree.is_table_wrapper(p))
+        {
+            Some(cb_width)
+        } else {
+            self.forced_width.get(&id).copied()
+        };
+        let given = given.map(|w| (w - edges_x).max(0.0));
         let cols = self.columns(&grid, collapse, hs);
         let grid_min: f32 = cols.iter().map(|c| c.min).sum::<f32>() + overhead;
         let grid_max: f32 = cols.iter().map(|c| c.max).sum::<f32>() + overhead;
@@ -652,19 +675,18 @@ impl Engine<'_> {
         }
         let available =
             cb_width - margin_left.unwrap_or(0.0) - margin_right.unwrap_or(0.0) - edges_x;
-        let content_width = match specified {
-            Some(w) => w.max(grid_min),
-            None => available.min(grid_max).max(grid_min),
-        }
-        .max(caption_min);
-        let widths = if s.table_layout == TableLayout::Fixed && specified.is_some() {
+        let content_width = given.unwrap_or_else(|| {
+            let min = lpa(&s.min_width, cb_width).map_or(0.0, to_content);
+            let max = to_content(max_size(&s.max_width, cb_width));
+            own.unwrap_or(available.min(grid_max)).min(max).max(min)
+        });
+        // (Wider than its content: the columns take the rest.)
+        let fills = own.is_some() || content_width > grid_max;
+        let content_width = content_width.max(grid_min).max(caption_min);
+        let widths = if s.table_layout == TableLayout::Fixed && own.is_some() {
             self.fixed_widths(&grid, (content_width - overhead).max(0.0), hs)
         } else {
-            Self::distribute(
-                &cols,
-                (content_width - overhead).max(0.0),
-                specified.is_some(),
-            )
+            Self::distribute(&cols, (content_width - overhead).max(0.0), fills)
         };
         let content_width = content_width.max(widths.iter().sum::<f32>() + overhead);
         let table_width = content_width + edges_x;
@@ -713,20 +735,42 @@ impl Engine<'_> {
             f.translate(cx, 0.0);
             laid.push(f);
         }
-        // The vertical room a cell's content needs in its rows.
-        let need = |engine: &Self, cell: &Cell, f: &Fragment| -> f32 {
-            if collapse {
-                let b = border_widths(&engine.tree.get(cell.id).style);
-                (f.rect.height - b.top - b.bottom).max(0.0)
+        // The border-box heights the cells' content asks for: in a cell with a `height`,
+        // which is a minimum, it can be less or more.
+        let natural: Vec<f32> = grid
+            .cells
+            .iter()
+            .zip(&laid)
+            .map(|(cell, f)| {
+                let s = &self.tree.get(cell.id).style;
+                match self.cell_content.get(&cell.id) {
+                    Some(content) if !matches!(s.height, LengthPercentageAuto::Auto) => {
+                        let (b, p) = (border_widths(s), paddings(s, content_width));
+                        content + b.top + b.bottom + p.top + p.bottom
+                    }
+                    _ => f.rect.height,
+                }
+            })
+            .collect();
+        // The vertical room a cell needs in its rows, with its content moved down by
+        // `shift` to align its baseline.
+        let need = |engine: &Self, i: usize, shift: f32| -> f32 {
+            let id = grid.cells[i].id;
+            // (Content with a percentage height overflows the cell.)
+            let content = if engine.percent_children(id) {
+                0.0
             } else {
-                f.rect.height
+                natural[i] + shift
+            };
+            let h = laid[i].rect.height.max(content);
+            if collapse {
+                let b = border_widths(&engine.tree.get(id).style);
+                (h - b.top - b.bottom).max(0.0)
+            } else {
+                h
             }
         };
-        let valign =
-            |engine: &Self, cell: &Cell| match engine.tree.get(cell.id).style.vertical_align {
-                VerticalAlign::Keyword(k @ ("top" | "middle" | "bottom")) => k,
-                _ => "baseline",
-            };
+        let valign = |engine: &Self, cell: &Cell| cell_align(engine.tree, cell.id);
         let mut row_h: Vec<f32> = grid
             .rows
             .iter()
@@ -743,9 +787,9 @@ impl Engine<'_> {
                     0.0
                 };
                 let b = f
-                    .first_baseline()
+                    .first_baseline(self.tree)
                     .map(|b| b - inset)
-                    .unwrap_or(need(self, cell, f));
+                    .unwrap_or(need(self, i, 0.0));
                 baselines[i] = Some(b);
                 row_baseline[cell.row] = row_baseline[cell.row].max(b);
             }
@@ -754,11 +798,8 @@ impl Engine<'_> {
             if cell.rows != 1 {
                 continue;
             }
-            let mut h = need(self, cell, &laid[i]);
-            if let Some(b) = baselines[i] {
-                h += row_baseline[cell.row] - b;
-            }
-            row_h[cell.row] = row_h[cell.row].max(h);
+            let shift = baselines[i].map_or(0.0, |b| row_baseline[cell.row] - b);
+            row_h[cell.row] = row_h[cell.row].max(need(self, i, shift));
         }
         let inner = |r: usize, span: usize, row_h: &[f32]| -> f32 {
             let rows_sum: f32 = row_h[r..r + span].iter().sum();
@@ -771,7 +812,7 @@ impl Engine<'_> {
         };
         for (i, cell) in grid.cells.iter().enumerate() {
             if cell.rows > 1 {
-                let needed = need(self, cell, &laid[i]);
+                let needed = need(self, i, 0.0);
                 let have = inner(cell.row, cell.rows, &row_h);
                 if needed > have {
                     row_h[cell.row + cell.rows - 1] += needed - have;
@@ -831,7 +872,7 @@ impl Engine<'_> {
                 (top, inner(cell.row, cell.rows, &row_h))
             };
             let f = &mut laid[i];
-            let natural = f.rect.height;
+            let natural = natural[i];
             let inset = if collapse {
                 // The content keeps its place below the line, whatever the cell's own
                 // top border.

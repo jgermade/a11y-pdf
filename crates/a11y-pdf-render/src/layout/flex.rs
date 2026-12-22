@@ -440,18 +440,6 @@ impl<'e, 'a> Tree<'e, 'a> {
     }
 
     /// A leaf item laid out at a border-box width.
-    /// Whether an in-flow child of the box has a percentage height or min-height.
-    fn percent_children(&self, id: BoxId) -> bool {
-        let tree = self.engine.tree;
-        tree.get(id).children.iter().any(|&c| {
-            let s = &tree.get(c).style;
-            !tree.get(c).is_out_of_flow()
-                && [&s.height, &s.min_height]
-                    .iter()
-                    .any(|v| matches!(v, LengthPercentageAuto::Value(l) if l.has_percentage()))
-        })
-    }
-
     fn laid(&mut self, id: BoxId, width: f32) -> &Fragment {
         self.laid
             .entry((id, width.to_bits()))
@@ -480,7 +468,9 @@ impl<'e, 'a> Tree<'e, 'a> {
         );
         if inputs.run_mode == RunMode::PerformLayout && !replaced {
             let width = output.size.width;
-            output.baselines = taffy::Baselines::from_first(self.laid(id, width).first_baseline());
+            let tree = self.engine.tree;
+            output.baselines =
+                taffy::Baselines::from_first(self.laid(id, width).first_baseline(tree));
         }
         output
     }
@@ -591,7 +581,7 @@ impl<'e, 'a> Tree<'e, 'a> {
             let mut f = self.laid(id, w).clone();
             let columns = (f.rect.height - h).abs() > 0.01
                 && super::multicol::is_multicol(&self.engine.tree.get(id).style);
-            if columns || self.percent_children(id) {
+            if columns || self.engine.percent_children(id) {
                 // Sized by the container: percentages inside refer to that size.
                 let s = &self.engine.tree.get(id).style;
                 let (b, p) = (border_widths(s), paddings(s, 0.0));
