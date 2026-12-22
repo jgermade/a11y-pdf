@@ -34,6 +34,62 @@ cargo run --release -p a11y-pdf-check --example corpus -- path/to/veraPDF-corpus
 cargo run --release -p a11y-pdf-check --example corpus -- path/to/veraPDF-corpus/PDF_UA-2 --ua2
 ```
 
+## PDF/A
+
+`a11y-pdf render --pdf-a 2a` writes a file that is PDF/A (for archiving) as well as
+PDF/UA-1. Levels: 2a, 2b, 2u, 3a, 3b and 3u (PDF/A-3 allows
+[attachments](#attachments)). When the document cannot be PDF/A, the reasons are reported and nothing is
+written.
+
+PDF/A needs a date: `--date`, or else `SOURCE_DATE_EPOCH`, or else now. In the library,
+`RenderOptions::pdf_a` and `RenderOptions::date` (the library never reads the clock).
+CI checks the output with [veraPDF](https://verapdf.org/).
+
+## Attachments
+
+Documents attach files to the PDF with `<link>`, and `--attach` adds more:
+
+```html
+<link rel="attachment" href="sales.csv" title="Sales data" data-relationship="data">
+```
+
+```bash
+a11y-pdf render report.html -o report.pdf --attach "notes.txt=Notes of the meeting"
+```
+
+- `title` describes the file for people. Without one its name is used, with a warning.
+- `download` gives the file another name, and `type` its media type.
+- `data-relationship` is `source`, `data`, `alternative`, `supplement` or `unspecified`
+  (written in PDF/A-3 only).
+- PDF/A-2 does not allow attachments: use `--pdf-a 3a`, `3b` or `3u`.
+- Electronic invoices (Factur-X, ZUGFeRD) also need their own metadata in the PDF, which is
+  not written: attaching the XML is not enough.
+
+In the library, `RenderOptions::attachments`.
+
+## Forms
+
+Form controls are drawn as browsers print them, with their values: text fields, text areas
+(which grow with their text), menus, lists, check boxes, radio buttons, sliders and
+buttons.
+
+- The state of a check box, radio button or list option is also text for assistive
+  technology (☑, ☐, ◉, ○), so it does not depend on the language.
+- A control without a label is reported as a warning.
+- With `appearance: none`, check boxes and radio buttons are drawn by your style sheet.
+- Passwords are shown as dots, and their text is not in the PDF.
+
+With `--fillable-forms` (`RenderOptions::fillable_forms` in the library), text fields, text
+areas, menus, lists, check boxes and radio buttons can be filled in. It works with
+PDF/UA-1 and PDF/A.
+
+- The label of each control is the name of its field for assistive technology.
+- Buttons, sliders, color wells, file fields and disabled controls are only drawn: nothing
+  is sent anywhere, and the PDF has no scripts.
+- Values must use the characters of Western European languages (Windows-1252). Controls
+  with others are drawn, and reported, as are those that break across pages.
+- Placeholders are not shown in the fields: they are added to the label.
+
 ## Scripts
 
 `a11y-pdf render --scripts` runs the document's JavaScript before styling and layout,
@@ -105,7 +161,7 @@ Security notes:
 The renderer, the checker and the model build for `wasm32-unknown-unknown`, scripts
 included (QuickJS is C: the build needs clang).
 
-[`packages/a11y-pdf-web`](packages/a11y-pdf-web/README.md) is the web package: an ES
+[`packages/render-wasm`](packages/render-wasm/README.md) is `@a11y-pdf/render-wasm`, an ES
 module for browsers (main thread or a worker) and Node, with types. It loads the fonts
 on the first render instead of bundling them, and fetches the resources a document
 links to between renders. Not published yet.

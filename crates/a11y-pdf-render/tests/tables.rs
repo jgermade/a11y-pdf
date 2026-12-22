@@ -342,3 +342,190 @@ fn content_moved_by_a_break_does_not_push_the_cells_beside_it() {
     assert_eq!(m.len(), 1);
     assert_eq!((m[0].0, m[0].1.rect.y), (1, 20.0));
 }
+
+/// Every line of text in the layout, with its top.
+fn lines(layout: &PagedLayout) -> Vec<(String, f32)> {
+    fn walk(f: &Fragment, out: &mut Vec<(String, f32)>) {
+        if let FragmentKind::Line { text, .. } = &f.kind {
+            out.push((text.replace('\u{fffc}', "").trim().to_owned(), f.rect.y));
+        }
+        for c in &f.children {
+            walk(c, out);
+        }
+    }
+    let mut out = Vec::new();
+    for f in layout.pages.iter().flat_map(|p| &p.fragments) {
+        walk(f, &mut out);
+    }
+    out
+}
+
+/// The top of the line with this text.
+fn top_of(layout: &PagedLayout, text: &str) -> f32 {
+    lines(layout)
+        .iter()
+        .find(|(t, _)| t == text)
+        .unwrap_or_else(|| panic!("no line {text:?}: {:?}", lines(layout)))
+        .1
+}
+
+#[test]
+fn captions_and_tables_stay_together_wherever_the_table_is() {
+    let contexts = [
+        ("", "display: inline-table"),
+        ("", "float: left"),
+        ("", "position: absolute; top: 20px"),
+        ("", "position: fixed; top: 20px"),
+        ("display: flex", ""),
+        ("display: flex; flex-direction: column", ""),
+        ("display: grid", ""),
+        ("display: grid-lanes", ""),
+        ("display: flex", "width: 50%; box-sizing: content-box"),
+    ];
+    for (parent, table) in contexts {
+        for side in ["top", "bottom"] {
+            let (_, _, l) = run(&format!(
+                "<div style='{parent}'><table style='{table}; caption-side: {side}'>
+                 <caption>title</caption><tr><td>cell</table></div>"
+            ));
+            let (title, cell) = (top_of(&l, "title"), top_of(&l, "cell"));
+            let expected = if side == "top" { 20.0 } else { -20.0 };
+            assert_eq!(cell - title, expected, "{parent} / {table} / {side}");
+        }
+    }
+}
+
+#[test]
+fn tables_fill_the_width_their_container_gives_them() {
+    let widths = |html: &str| -> Vec<f32> {
+        let (s, tree, l) = run(html);
+        rects(&l, &s, &tree, "table")
+            .iter()
+            .map(|r| r.width.round())
+            .collect()
+    };
+    let cell = "<tr><td>a</table>";
+    // The page area is 360px wide.
+    for caption in ["", "<caption>c</caption>"] {
+        for (parent, table, width) in [
+            ("display: flex", "flex: 1", 360.0),
+            ("display: flex; flex-direction: column", "", 360.0),
+            ("display: grid; grid-template-columns: 1fr 1fr", "", 180.0),
+            ("", "float: left; width: 50%", 180.0),
+            ("", "float: left; min-width: 200px", 200.0),
+            ("", "width: 100%; max-width: 100px", 100.0),
+            ("", "min-width: 200px", 200.0),
+        ] {
+            assert_eq!(
+                widths(&format!(
+                    "<div style='{parent}'><table style='{table}'>{caption}{cell}</div>"
+                )),
+                [width],
+                "{parent} / {table} / {caption}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_caption_does_not_change_the_width_of_a_table() {
+    for (collapse, sizing, width) in [
+        ("separate", "border-box", 200.0),
+        ("separate", "content-box", 232.0),
+        // Collapsed borders are part of the grid, and there is no padding.
+        ("collapse", "border-box", 200.0),
+        ("collapse", "content-box", 200.0),
+    ] {
+        for size in ["width: 200px", "min-width: 200px"] {
+            for caption in ["", "<caption>c</caption>"] {
+                let (s, tree, l) = run(&format!(
+                    "<table style='float: left; {size}; border: 10px solid; padding: 6px;
+                     border-collapse: {collapse}; box-sizing: {sizing}'>{caption}<tr><td>a</table>"
+                ));
+                assert_eq!(
+                    rects(&l, &s, &tree, "table")[0].width,
+                    width,
+                    "{collapse} / {sizing} / {size} / {caption}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_cell_height_is_a_minimum_and_its_content_is_aligned() {
+    let (s, tree, l) = run(
+        "<table><tr><td style='height: 60px; vertical-align: top'>top
+        <td style='height: 60px; vertical-align: middle'>middle
+        <td style='height: 60px; vertical-align: bottom'>bottom</table>
+        <table><tr><td style='height: 10px'>one<br>two</table>",
+    );
+    let first = top_of(&l, "top");
+    assert_eq!(top_of(&l, "middle") - first, 20.0);
+    assert_eq!(top_of(&l, "bottom") - first, 40.0);
+    assert_eq!(rects(&l, &s, &tree, "table")[1].height, 40.0);
+}
+
+#[test]
+fn baselines_of_atomic_inlines() {
+    // How far the text of the line is below the top of the box beside it.
+    let shift = |style: &str, content: &str| -> f32 {
+        let (s, tree, l) = run(&format!("<p><i style='{style}'>{content}</i>x</p>"));
+        let boxes = rects(&l, &s, &tree, "i");
+        fn baseline(f: &Fragment) -> Option<f32> {
+            match &f.kind {
+                FragmentKind::Line { line, .. } => Some(f.rect.y + line.baseline),
+                _ => f.children.iter().find_map(baseline),
+            }
+        }
+        let outer = l.pages[0].fragments.iter().find_map(baseline).unwrap();
+        outer - boxes[0].y
+    };
+    let cells = |style: &str| {
+        format!(
+            "<b style='display: table-row'><b style='display: table-cell; {style}'>1</b></b>
+             <b style='display: table-row'><b style='display: table-cell'>2</b></b>"
+        )
+    };
+    // The first row or item, not the last line.
+    let first = shift("display: inline-block", "1");
+    assert_eq!(shift("display: inline-table", &cells("")), first);
+    let items = "<b>1</b><b>2</b>";
+    assert_eq!(
+        shift("display: inline-flex; flex-direction: column", items),
+        first
+    );
+    assert_eq!(shift("display: inline-grid", items), first);
+    assert_eq!(shift("display: inline-block", "1<br>2"), first + 20.0);
+    // The bottom content edge of a row with no cell on the baseline.
+    let bottom = cells("vertical-align: bottom; height: 50px; padding-bottom: 5px");
+    assert_eq!(shift("display: inline-table", &bottom), 50.0);
+    // The bottom margin edge of a box that clips its content.
+    assert_eq!(
+        shift(
+            "display: inline-block; overflow: hidden; margin-bottom: 7px",
+            "1<br>2"
+        ),
+        47.0
+    );
+}
+
+#[test]
+fn boxes_shrunk_to_fit_make_room_for_floats_beside_text() {
+    let float = "<b style='float: left; width: 30px; height: 10px'></b>";
+    let width = |content: &str| {
+        let (s, tree, l) = run(&format!("<i style='float: left'>{content}</i>"));
+        rects(&l, &s, &tree, "i")[0].width
+    };
+    let text = "<b style='display: inline-block; width: 50px'></b>";
+    assert_eq!(width(&format!("{float}{text}")), 80.0);
+    assert_eq!(width(&format!("{float}{float}{text}")), 110.0);
+    // On different lines, and with a block after them.
+    assert_eq!(width(&format!("{float}<br>{float}")), 30.0);
+    assert_eq!(
+        width(&format!(
+            "{float}<div style='display: flow-root; width: 50px'></div>"
+        )),
+        80.0
+    );
+}

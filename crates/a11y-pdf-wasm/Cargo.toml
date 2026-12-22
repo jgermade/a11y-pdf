@@ -1,6 +1,6 @@
 [package]
 name = "a11y-pdf-wasm"
-description = "The WebAssembly module of the a11y-pdf web package: the renderer with scripts, fonts supplied by the host"
+description = "The WebAssembly module of the @a11y-pdf/render-wasm package: the renderer with scripts, fonts supplied by the host"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

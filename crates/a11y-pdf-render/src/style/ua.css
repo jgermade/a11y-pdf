@@ -109,7 +109,37 @@ table:not([rules]):not([frame]), table[frame=void i], table[rules] { border-styl
 iframe { border: 2px inset; }
 video { object-fit: contain; }
 img, svg, video, canvas, audio, iframe, embed, object { display: inline; }
-input, select, button, textarea { display: inline-block; }
+
+/* Form controls: as browsers print them, with plain borders. Text areas grow with their
+   text, so that none is lost. */
+input, select, button, textarea {
+  display: inline-block; appearance: auto; margin: 0; font: 13.3333px sans-serif;
+  letter-spacing: normal; word-spacing: normal; text-transform: none; text-indent: 0;
+  text-align: start; color: black; }
+input, select, textarea { border: 1px solid #767676; background-color: white; }
+input { width: 11.4em; padding: 2px 3px; white-space: pre; overflow: clip; }
+textarea { width: 12em; min-height: 2.4em; padding: 3px; font-family: monospace;
+           line-height: 1.2; white-space: pre-wrap; overflow-wrap: break-word; }
+select { box-sizing: border-box; padding: 2px 20px 2px 5px; white-space: pre; }
+select:is([multiple], [size]:not([size="1"], [size="0"])) { padding: 2px; }
+option, optgroup { display: block; }
+option { padding: 0 3px 1px; }
+option:checked { background-color: #cecece; }
+optgroup::before { content: attr(label); display: block; font-weight: bold; }
+optgroup > option { padding-left: 16px; }
+button, input:is([type=button i], [type=submit i], [type=reset i]) {
+  box-sizing: border-box; width: auto; padding: 2px 7px; border: 1px solid #767676;
+  background-color: #efefef; text-align: center; }
+input:is([type=checkbox i], [type=radio i], [type=range i], [type=image i]) {
+  box-sizing: border-box; padding: 0; border: 0; background-color: transparent; }
+input:is([type=checkbox i], [type=radio i]) { width: 13px; height: 13px; overflow: visible; }
+input[type=checkbox i] { margin: 3px 3px 3px 4px; }
+input[type=radio i] { margin: 3px 3px 0 5px; }
+input[type=range i] { width: 129px; height: 16px; margin: 2px; }
+input[type=color i] { box-sizing: border-box; width: 50px; height: 27px; }
+input[type=image i] { width: auto; }
+:is(input, select, button, textarea, option):disabled { color: #545454; }
+
 fieldset { display: block; margin-inline: 2px; border: groove 2px gray;
            padding-block: 0.35em 0.625em; padding-inline: 0.75em; }
 legend { padding-inline: 2px; }

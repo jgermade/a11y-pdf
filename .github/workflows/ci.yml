@@ -30,10 +30,10 @@ jobs:
       # With scripts: QuickJS is C, built with the runner's clang. Renders on Node and
       # checks the PDFs are the same as native ones.
       - run: tools/wasm-check/run.sh
-      # The web package: its module (fonts loaded at run time) and the Node tests.
-      - run: packages/a11y-pdf-web/build.sh
+      # The npm package: its module (fonts loaded at run time) and the Node tests.
+      - run: packages/render-wasm/build.sh
       - run: npm test
-        working-directory: packages/a11y-pdf-web
+        working-directory: packages/render-wasm
 
   wpt:
     runs-on: ubuntu-latest
@@ -44,5 +44,7 @@ jobs:
       - run: cargo run --release --locked -p wpt-runner -- --summary wpt-summary.md
       # The renderer corpus that is checked with PAC on Windows must pass the checker.
       - run: tools/pac-runner/corpus/render.sh target/renderer-corpus
+      # The same documents as PDF/A, validated with veraPDF.
+      - run: tools/pac-runner/corpus/verapdf-pdf-a.sh target/pdf-a
       - if: always()
         run: cat wpt-summary.md >> "$GITHUB_STEP_SUMMARY"

@@ -1,6 +1,7 @@
 //! PDF output.
 #![cfg(any(feature = "noto", feature = "dejavu"))]
 
+use a11y_pdf_render::archival::PdfA;
 use a11y_pdf_render::pdf::{RenderOptions, render_html};
 
 const PNG_1X1: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
@@ -33,6 +34,63 @@ fn renders_a_readable_pdf() {
     assert!(out.pdf_ua, "{:?}", out.accessibility);
     assert!(out.accessibility.is_empty(), "{:?}", out.accessibility);
     assert!(report.passed(), "{}", report.to_text());
+}
+
+#[test]
+fn content_with_opacity_is_an_accessibility_error() {
+    let html = |body: &str| format!("<!doctype html><html lang=en><title>T</title>{body}");
+    let check = |out: &a11y_pdf_render::pdf::RenderOutput| {
+        let doc = a11y_pdf_model::Document::load(out.pdf.clone()).unwrap();
+        a11y_pdf_check::check(&doc)
+    };
+    let errors = |out: &a11y_pdf_render::pdf::RenderOutput| -> Vec<String> {
+        out.accessibility
+            .iter()
+            .map(|i| format!("{}: {}", i.rule, i.message))
+            .collect()
+    };
+    // One error for each element, however much content it has.
+    let out = render(&html(
+        "<p>Plain</p><div style='opacity: .5'><p>Faded</p><p>text</p></div>",
+    ));
+    assert!(!out.pdf_ua);
+    let found = errors(&out);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(
+        found[0].starts_with("ua1-7.1-3: the content of <div> (\"Fadedtext\")"),
+        "{found:?}"
+    );
+    // The PDF does not say it is PDF/UA-1. The rule it fails is the one of the error: when
+    // this no longer fails, `krilla` links the content and the check can go.
+    let report = check(&out);
+    let outcome = |rule: &str| report.result(rule).unwrap().outcome;
+    assert_eq!(outcome("ua1-5-1"), a11y_pdf_check::Outcome::Fail);
+    assert_eq!(outcome("ua1-7.1-3"), a11y_pdf_check::Outcome::Fail);
+
+    // Images too, and content that is transparent.
+    for body in [
+        format!("<img src='{PNG_1X1}' width=20 alt=dot style='opacity: .5'>"),
+        "<p style='opacity: 0'>Hidden</p>".to_owned(),
+    ] {
+        let out = render(&html(&body));
+        assert!(!out.pdf_ua, "{body}");
+        assert_eq!(errors(&out).len(), 1, "{body}: {:?}", errors(&out));
+    }
+
+    // Decoration, colors with alpha and cells with nothing to lose are fine.
+    for body in [
+        "<table><tr><th scope=col>A<th scope=col>B<tr><td>x<td style='opacity: .5'></table>",
+        "<div style='opacity: .5; height: 9px; background: red'></div><p>Text</p>",
+        "<p aria-hidden=true style='opacity: .5'>Decoration</p><p>Text</p>",
+        "<p style='color: rgb(0 0 0 / 50%)'>Text</p>",
+        "<p>Text <span style='opacity: .5'>in a line</span></p>",
+        "<p style='opacity: 1'>Text</p>",
+    ] {
+        let out = render(&html(body));
+        assert!(out.pdf_ua, "{body}: {:?}", out.accessibility);
+        let report = check(&out);
+        assert!(report.passed(), "{body}\n{}", report.to_text());
+    }
 }
 
 #[test]
@@ -147,5 +205,190 @@ fn text_without_any_font_is_reported() {
     )
     .expect("render");
     assert_eq!(out.missing_glyphs, ['T', 'e', 'x', 't']);
+    assert!(!out.pdf_ua);
+}
+
+/// Renders as PDF/A-2a with a fixed date.
+fn render_pdf_a(html: &str) -> a11y_pdf_render::pdf::RenderOutput {
+    render_html(
+        html,
+        &RenderOptions {
+            pdf_a: Some(PdfA::A2a),
+            date: Some("2026-12-22T10:30:00+01:00".parse().unwrap()),
+            ..RenderOptions::default()
+        },
+    )
+    .expect("render")
+}
+
+fn contains(pdf: &[u8], text: &str) -> bool {
+    pdf.windows(text.len()).any(|w| w == text.as_bytes())
+}
+
+const TABLE: &str = "<!doctype html><html lang=en><title>T</title><h1>H</h1>
+    <table><tr><th>A<th>B<tr><td>1<td>2</table>";
+
+#[test]
+fn pdf_a_and_pdf_ua_together() {
+    // An enlarged image, transparency, a gradient and a link: each has rules in PDF/A.
+    let html = format!(
+        "{TABLE}<p style='color: rgba(0, 0, 0, 0.5)'><a href='https://example.com'>link</a></p>
+         <div style='background: linear-gradient(red, rgba(0, 0, 255, 0.2)); height: 20px'>
+         </div><img src='{PNG_1X1}' width=20 alt='dot'>"
+    );
+    for level in PdfA::ALL {
+        let options = RenderOptions {
+            pdf_a: Some(level),
+            date: Some("2026-12-22T10:30:00+01:00".parse().unwrap()),
+            ..RenderOptions::default()
+        };
+        let out = render_html(&html, &options).expect("render");
+        assert_eq!(out.pdf_a, Some(level), "{:?}", out.archival_issues);
+        assert!(out.pdf_ua, "{:?}", out.accessibility);
+        assert!(contains(&out.pdf, "<pdfuaid:part>1<"));
+        let part = format!("<pdfaid:part>{}<", &level.level()[..1]);
+        assert!(contains(&out.pdf, &part), "{level}");
+        assert!(contains(&out.pdf, "2026-12-22T10:30:00+01:00"));
+        let again = render_html(&html, &options).expect("render");
+        assert!(out.pdf == again.pdf, "the same input gives the same file");
+        let doc = a11y_pdf_model::Document::load(out.pdf).expect("valid");
+        assert!(a11y_pdf_check::check(&doc).passed());
+    }
+}
+
+#[test]
+fn pdf_a_only_when_asked_for() {
+    let out = render(TABLE);
+    assert_eq!(out.pdf_a, None);
+    assert!(out.archival_issues.is_empty());
+    assert!(!contains(&out.pdf, "pdfaid"));
+    assert!(!contains(&out.pdf, "CreationDate"));
+}
+
+#[test]
+fn pdf_a_needs_a_date() {
+    let out = render_html(
+        TABLE,
+        &RenderOptions {
+            pdf_a: Some(PdfA::A2b),
+            ..RenderOptions::default()
+        },
+    )
+    .expect("render");
+    assert_eq!(out.pdf_a, None);
+    assert_eq!(out.archival_issues, ["the document has no date"]);
+    // What fails in PDF/A does not count against PDF/UA.
+    assert!(out.pdf_ua && out.accessibility.is_empty());
+    assert!(!contains(&out.pdf, "pdfaid"));
+}
+
+#[test]
+fn pdf_a_without_pdf_ua() {
+    // No title: PDF/UA needs one and PDF/A does not.
+    let out = render_pdf_a("<!doctype html><html lang=en><p>Text</p>");
+    assert!(!out.pdf_ua);
+    assert_eq!(out.pdf_a, Some(PdfA::A2a), "{:?}", out.archival_issues);
+    assert!(!contains(&out.pdf, "pdfuaid:part"));
+}
+
+#[test]
+fn neither_pdf_a_nor_pdf_ua() {
+    // PDF/A-2a needs the language too.
+    let out = render_pdf_a("<!doctype html><title>T</title><p>Text</p>");
+    assert!(!out.pdf_ua);
+    assert_eq!(out.pdf_a, None);
+    assert_eq!(out.archival_issues, ["the document has no language"]);
+}
+
+#[test]
+fn attached_files() {
+    use a11y_pdf_render::attachments::{Attachment, Relationship};
+    let html = "<!doctype html><html lang=en><title>T</title>
+        <link rel=attachment href='data/sales.csv?v=2' title='Sales data' data-relationship=data>
+        <link rel=attachment href='data:text/plain,hi' download='../../sales.csv' title='Same name'>
+        <link rel=attachment href=gone.csv title=Gone>
+        <link rel=stylesheet href='data:text/css,p{}'>
+        <p>Text</p>";
+    let load = |url: &str| (url == "data/sales.csv?v=2").then(|| b"a,b\n1,2\n".to_vec());
+    let options = |pdf_a| RenderOptions {
+        load: Some(&load),
+        pdf_a,
+        date: Some("2026-12-22".parse().unwrap()),
+        attachments: vec![Attachment {
+            name: "invoice.xml".to_owned(),
+            data: b"<invoice/>".to_vec(),
+            description: Some("The invoice".to_owned()),
+            relationship: Relationship::Source,
+            ..Attachment::default()
+        }],
+        ..RenderOptions::default()
+    };
+    for level in [None, Some(PdfA::A3a), Some(PdfA::A3b), Some(PdfA::A3u)] {
+        let out = render_html(html, &options(level)).expect("render");
+        assert!(out.pdf_ua, "{:?}", out.accessibility);
+        assert!(out.accessibility.is_empty(), "{:?}", out.accessibility);
+        assert_eq!(out.pdf_a, level, "{:?}", out.archival_issues);
+        assert_eq!(out.unloaded_attachments, ["gone.csv"]);
+        for text in [
+            "(sales.csv)",
+            "(sales-2.csv)",
+            "(invoice.xml)",
+            "(Sales data)",
+            "(The invoice)",
+            "/text#2Fcsv",
+            "/text#2Fplain",
+            "/text#2Fxml",
+        ] {
+            assert!(contains(&out.pdf, text), "{level:?}: {text}");
+        }
+        assert!(!contains(&out.pdf, ".."));
+        assert_eq!(
+            contains(&out.pdf, "/AFRelationship/Source"),
+            level.is_some()
+        );
+        // Embedded files have rules of their own (ISO 14289-1, 7.11).
+        let doc = a11y_pdf_model::Document::load(out.pdf).expect("valid");
+        let report = a11y_pdf_check::check(&doc);
+        assert!(report.passed(), "{}", report.to_text());
+        assert_eq!(report.result("ua1-7.11-1").unwrap().checked, 3);
+    }
+    let out = render_html(html, &options(Some(PdfA::A2a))).expect("render");
+    assert!(out.pdf_ua && out.pdf_a.is_none());
+    assert_eq!(
+        out.archival_issues,
+        ["PDF/A-2 does not allow attachments (PDF/A-3 does: 3a, 3b or 3u)"]
+    );
+}
+
+#[test]
+fn an_attachment_without_description_is_a_warning() {
+    let out = render(
+        "<!doctype html><html lang=en><title>T</title><p>Text</p>
+         <link rel=attachment href='data:text/plain,hi' download=a.txt>",
+    );
+    assert!(out.pdf_ua);
+    let messages: Vec<&str> = out.accessibility.iter().map(|i| &*i.message).collect();
+    assert_eq!(
+        messages,
+        ["the attachment \"a.txt\" has no description: add a title to its <link>"]
+    );
+}
+
+#[test]
+fn level_a_of_pdf_a_needs_the_structure_of_all_the_content() {
+    let html = "<!doctype html><html lang=en><title>T</title><p style='opacity: .5'>Faded</p>";
+    let out = render_pdf_a(html);
+    assert!(!out.pdf_ua && out.pdf_a.is_none());
+    assert_eq!(out.archival_issues.len(), 1, "{:?}", out.archival_issues);
+    assert!(out.archival_issues[0].contains("PDF/A-2a"));
+    assert!(!contains(&out.pdf, "pdfaid"));
+    // Level b does not need any structure.
+    let options = RenderOptions {
+        pdf_a: Some(PdfA::A2b),
+        date: Some("2026-12-22".parse().unwrap()),
+        ..RenderOptions::default()
+    };
+    let out = render_html(html, &options).expect("render");
+    assert_eq!(out.pdf_a, Some(PdfA::A2b), "{:?}", out.archival_issues);
     assert!(!out.pdf_ua);
 }

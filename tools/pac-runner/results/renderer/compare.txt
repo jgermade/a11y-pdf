@@ -1,0 +1,4 @@
+Files compared: 11
+Files where every mapped PAC check agrees: 11 / 11
+Files that agree or differ only by known deviations: 11 / 11
+Mapped PAC checks: 54 (0 with unexplained disagreements)

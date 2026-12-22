@@ -1,11 +1,11 @@
-# a11y-pdf-web
+# @a11y-pdf/render-wasm
 
 HTML and CSS to accessible PDF (PDF/UA-1), in the browser and in Node: the
 [a11y-pdf](../../README.md) renderer compiled to WebAssembly, with its scripts support
 (QuickJS) and the PDF/UA checks it reports.
 
 ```js
-import { createRenderer } from "a11y-pdf-web";
+import { createRenderer } from "@a11y-pdf/render-wasm";
 
 const renderer = await createRenderer();
 const { pdf, report } = await renderer.render(html, {
@@ -17,7 +17,7 @@ const url = URL.createObjectURL(new Blob([pdf], { type: "application/pdf" }));
 ```
 
 Not published yet (`"private": true`). Build it from the repository with
-`packages/a11y-pdf-web/build.sh` (needs Rust with the `wasm32-unknown-unknown` target
+`packages/render-wasm/build.sh` (needs Rust with the `wasm32-unknown-unknown` target
 and clang), then `npm test`.
 
 ## In a worker
@@ -26,7 +26,7 @@ Rendering takes from milliseconds to seconds: in a page, render in a worker so t
 stays responsive.
 
 ```js
-import { createWorkerRenderer } from "a11y-pdf-web";
+import { createWorkerRenderer } from "@a11y-pdf/render-wasm";
 
 const renderer = createWorkerRenderer();
 const { pdf, report } = await renderer.render(html, { baseUrl: location.href });
@@ -66,12 +66,38 @@ the Noto Serif, Noto Sans and Noto Sans Mono files from `fonts/` next to the mod
 Text no font can draw is listed in `report.missingGlyphs`, and the PDF is then not
 PDF/UA.
 
+## PDF/A
+
+`render(html, { pdfA: "2a" })` also writes PDF/A, for archiving: `"2a"`, `"2b"`, `"2u"`,
+`"3a"`, `"3b"` or `"3u"`. `report.pdfA` is the level written, or `null` with the reasons in
+`report.archivalIssues`. PDF/A needs a date: the current one, or `date` (a `Date` or an
+ISO 8601 string) for the same file every time.
+
+## Attachments
+
+Documents attach files with `<link rel="attachment" href="..." title="...">`, which load
+like other resources. `attachments` adds more:
+
+```js
+await renderer.render(html, {
+  attachments: [{ name: "sales.csv", data: bytes, description: "Sales data" }],
+});
+```
+
+Of the PDF/A levels, only `"3a"`, `"3b"` and `"3u"` allow them.
+
+## Forms
+
+Form controls are drawn with their values. With `fillableForms: true`, text fields, menus,
+lists, check boxes and radio buttons can be filled in; `report.fields` is how many, and
+`report.unfillable` says which could not be, and why.
+
 ## Report
 
 `render` resolves to `{ pdf, report }`: `pdf` is a `Uint8Array`; `report` has `pages`,
-`pdfUa`, `accessibility` (issues with their PDF/UA rule), `scriptErrors`,
-`missingGlyphs`, `unloadedImages`, `unloadedStylesheets`, `unloadedFonts`, `missing` and
-`rounds`. See `index.d.ts`.
+`pdfUa`, `accessibility` (issues with their PDF/UA rule), `pdfA`, `archivalIssues`,
+`scriptErrors`, `missingGlyphs`, `unloadedImages`, `unloadedStylesheets`,
+`unloadedAttachments`, `unloadedFonts`, `fields`, `unfillable`, `missing` and `rounds`. See `index.d.ts`.
 
 ## Limits
 
