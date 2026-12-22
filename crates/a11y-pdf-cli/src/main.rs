@@ -9,7 +9,6 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use a11y_pdf_check::Standard;
 use a11y_pdf_render::pdf::{RenderOptions, render_html};
 use a11y_pdf_render::tagging::Severity;
 use clap::{Parser, Subcommand, ValueEnum};
@@ -43,11 +42,11 @@ enum StandardArg {
 }
 
 impl StandardArg {
-    fn resolve(self, doc: &a11y_pdf_model::Document) -> Standard {
+    fn resolve(self, doc: &a11y_pdf_model::Document) -> a11y_pdf_check::Standard {
         match self {
             StandardArg::Auto => a11y_pdf_check::declared_standard(doc),
-            StandardArg::Ua1 => Standard::Ua1,
-            StandardArg::Ua2 => Standard::Ua2,
+            StandardArg::Ua1 => a11y_pdf_check::Standard::Ua1,
+            StandardArg::Ua2 => a11y_pdf_check::Standard::Ua2,
         }
     }
 }
@@ -361,8 +360,8 @@ fn main() -> ExitCode {
         } => check(&input, standard, format),
         Command::Rules { standard } => {
             let standard = match standard {
-                StandardArg::Ua2 => Standard::Ua2,
-                StandardArg::Auto | StandardArg::Ua1 => Standard::Ua1,
+                StandardArg::Ua2 => a11y_pdf_check::Standard::Ua2,
+                StandardArg::Auto | StandardArg::Ua1 => a11y_pdf_check::Standard::Ua1,
             };
             let mut text = String::new();
             for r in a11y_pdf_check::catalogue_of(standard) {
