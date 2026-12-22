@@ -19,8 +19,9 @@ use crate::css::selector::PseudoElement;
 use crate::dom::{NodeData, NodeId};
 use crate::style::StyledDocument;
 use crate::style::properties::{
-    BoxSizing, ComputedStyle, Content, ContentItem, Display, Float, ListStylePosition,
-    ListStyleType, Position, Quotes, TargetRef, TextTransform, WhiteSpace, language_quotes,
+    BorderCollapse, BoxSizing, ComputedStyle, Content, ContentItem, Display, Float,
+    ListStylePosition, ListStyleType, Position, Quotes, TargetRef, TextTransform, WhiteSpace,
+    language_quotes,
 };
 use crate::style::values::{LengthPercentage, LengthPercentageAuto, MaxSize};
 
@@ -1569,8 +1570,9 @@ impl Builder<'_> {
             break_before break_after break_inside
             order flex_grow flex_shrink flex_basis align_self justify_self
             grid_row_start grid_row_end grid_column_start grid_column_end);
-        // The table fills the wrapper, sized as its border box.
-        if t.box_sizing == BoxSizing::ContentBox {
+        // The table fills the wrapper, sized as its border box. (Collapsed borders are part
+        // of the grid, and a table with them has no padding.)
+        if t.box_sizing == BoxSizing::ContentBox && t.border_collapse == BorderCollapse::Separate {
             let b = crate::layout::border_widths(&t);
             let (l, r) = (t.padding_left, t.padding_right);
             let grow = |v: &mut LengthPercentage| {

@@ -42,8 +42,10 @@ try {
 
     # 3. Compare.
     $deviations = Join-Path $root 'tools\pac-runner\data\deviations-renderer.tsv'
-    & $runner compare --results $Results --corpus $Out --deviations $deviations |
-        Tee-Object -FilePath (Join-Path $Results 'compare.txt')
+    $report = & $runner compare --results $Results --corpus $Out --deviations $deviations
+    $report
+    # (Not Tee-Object: Windows PowerShell writes UTF-16 with it.)
+    [IO.File]::WriteAllLines((Join-Path (Resolve-Path $Results) 'compare.txt'), [string[]]$report)
 }
 finally {
     Pop-Location

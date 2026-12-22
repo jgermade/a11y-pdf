@@ -428,6 +428,31 @@ fn tables_fill_the_width_their_container_gives_them() {
 }
 
 #[test]
+fn a_caption_does_not_change_the_width_of_a_table() {
+    for (collapse, sizing, width) in [
+        ("separate", "border-box", 200.0),
+        ("separate", "content-box", 232.0),
+        // Collapsed borders are part of the grid, and there is no padding.
+        ("collapse", "border-box", 200.0),
+        ("collapse", "content-box", 200.0),
+    ] {
+        for size in ["width: 200px", "min-width: 200px"] {
+            for caption in ["", "<caption>c</caption>"] {
+                let (s, tree, l) = run(&format!(
+                    "<table style='float: left; {size}; border: 10px solid; padding: 6px;
+                     border-collapse: {collapse}; box-sizing: {sizing}'>{caption}<tr><td>a</table>"
+                ));
+                assert_eq!(
+                    rects(&l, &s, &tree, "table")[0].width,
+                    width,
+                    "{collapse} / {sizing} / {size} / {caption}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn a_cell_height_is_a_minimum_and_its_content_is_aligned() {
     let (s, tree, l) = run(
         "<table><tr><td style='height: 60px; vertical-align: top'>top
