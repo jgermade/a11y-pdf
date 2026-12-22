@@ -66,11 +66,18 @@ the Noto Serif, Noto Sans and Noto Sans Mono files from `fonts/` next to the mod
 Text no font can draw is listed in `report.missingGlyphs`, and the PDF is then not
 PDF/UA.
 
+## PDF/A
+
+`render(html, { pdfA: "2a" })` also writes PDF/A, for archiving: `"2a"`, `"2b"`, `"2u"`,
+`"3a"`, `"3b"` or `"3u"`. `report.pdfA` is the level written, or `null` with the reasons in
+`report.archivalIssues`. PDF/A needs a date: the current one, or `date` (a `Date` or an
+ISO 8601 string) for the same file every time.
+
 ## Report
 
 `render` resolves to `{ pdf, report }`: `pdf` is a `Uint8Array`; `report` has `pages`,
-`pdfUa`, `accessibility` (issues with their PDF/UA rule), `scriptErrors`,
-`missingGlyphs`, `unloadedImages`, `unloadedStylesheets`, `unloadedFonts`, `missing` and
+`pdfUa`, `accessibility` (issues with their PDF/UA rule), `pdfA`, `archivalIssues`,
+`scriptErrors`, `missingGlyphs`, `unloadedImages`, `unloadedStylesheets`, `unloadedFonts`, `missing` and
 `rounds`. See `index.d.ts`.
 
 ## Limits

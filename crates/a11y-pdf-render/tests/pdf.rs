@@ -1,6 +1,7 @@
 //! PDF output.
 #![cfg(any(feature = "noto", feature = "dejavu"))]
 
+use a11y_pdf_render::archival::PdfA;
 use a11y_pdf_render::pdf::{RenderOptions, render_html};
 
 const PNG_1X1: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
@@ -148,4 +149,96 @@ fn text_without_any_font_is_reported() {
     .expect("render");
     assert_eq!(out.missing_glyphs, ['T', 'e', 'x', 't']);
     assert!(!out.pdf_ua);
+}
+
+/// Renders as PDF/A-2a with a fixed date.
+fn render_pdf_a(html: &str) -> a11y_pdf_render::pdf::RenderOutput {
+    render_html(
+        html,
+        &RenderOptions {
+            pdf_a: Some(PdfA::A2a),
+            date: Some("2026-12-22T10:30:00+01:00".parse().unwrap()),
+            ..RenderOptions::default()
+        },
+    )
+    .expect("render")
+}
+
+fn contains(pdf: &[u8], text: &str) -> bool {
+    pdf.windows(text.len()).any(|w| w == text.as_bytes())
+}
+
+const TABLE: &str = "<!doctype html><html lang=en><title>T</title><h1>H</h1>
+    <table><tr><th>A<th>B<tr><td>1<td>2</table>";
+
+#[test]
+fn pdf_a_and_pdf_ua_together() {
+    // An enlarged image, transparency, a gradient and a link: each has rules in PDF/A.
+    let html = format!(
+        "{TABLE}<p style='color: rgba(0, 0, 0, 0.5)'><a href='https://example.com'>link</a></p>
+         <div style='background: linear-gradient(red, rgba(0, 0, 255, 0.2)); height: 20px'>
+         </div><img src='{PNG_1X1}' width=20 alt='dot'>"
+    );
+    for level in PdfA::ALL {
+        let options = RenderOptions {
+            pdf_a: Some(level),
+            date: Some("2026-12-22T10:30:00+01:00".parse().unwrap()),
+            ..RenderOptions::default()
+        };
+        let out = render_html(&html, &options).expect("render");
+        assert_eq!(out.pdf_a, Some(level), "{:?}", out.archival_issues);
+        assert!(out.pdf_ua, "{:?}", out.accessibility);
+        assert!(contains(&out.pdf, "<pdfuaid:part>1<"));
+        let part = format!("<pdfaid:part>{}<", &level.level()[..1]);
+        assert!(contains(&out.pdf, &part), "{level}");
+        assert!(contains(&out.pdf, "2026-12-22T10:30:00+01:00"));
+        let again = render_html(&html, &options).expect("render");
+        assert!(out.pdf == again.pdf, "the same input gives the same file");
+        let doc = a11y_pdf_model::Document::load(out.pdf).expect("valid");
+        assert!(a11y_pdf_check::check(&doc).passed());
+    }
+}
+
+#[test]
+fn pdf_a_only_when_asked_for() {
+    let out = render(TABLE);
+    assert_eq!(out.pdf_a, None);
+    assert!(out.archival_issues.is_empty());
+    assert!(!contains(&out.pdf, "pdfaid"));
+    assert!(!contains(&out.pdf, "CreationDate"));
+}
+
+#[test]
+fn pdf_a_needs_a_date() {
+    let out = render_html(
+        TABLE,
+        &RenderOptions {
+            pdf_a: Some(PdfA::A2b),
+            ..RenderOptions::default()
+        },
+    )
+    .expect("render");
+    assert_eq!(out.pdf_a, None);
+    assert_eq!(out.archival_issues, ["the document has no date"]);
+    // What fails in PDF/A does not count against PDF/UA.
+    assert!(out.pdf_ua && out.accessibility.is_empty());
+    assert!(!contains(&out.pdf, "pdfaid"));
+}
+
+#[test]
+fn pdf_a_without_pdf_ua() {
+    // No title: PDF/UA needs one and PDF/A does not.
+    let out = render_pdf_a("<!doctype html><html lang=en><p>Text</p>");
+    assert!(!out.pdf_ua);
+    assert_eq!(out.pdf_a, Some(PdfA::A2a), "{:?}", out.archival_issues);
+    assert!(!contains(&out.pdf, "pdfuaid:part"));
+}
+
+#[test]
+fn neither_pdf_a_nor_pdf_ua() {
+    // PDF/A-2a needs the language too.
+    let out = render_pdf_a("<!doctype html><title>T</title><p>Text</p>");
+    assert!(!out.pdf_ua);
+    assert_eq!(out.pdf_a, None);
+    assert_eq!(out.archival_issues, ["the document has no language"]);
 }
