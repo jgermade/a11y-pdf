@@ -60,6 +60,18 @@ a11y-pdf render report.html -o report.pdf --attach "notes.txt=Notes of the meeti
 
 In the library, `RenderOptions::attachments`.
 
+## Forms
+
+Form controls are drawn as browsers print them, with their values: text fields, text areas
+(which grow with their text), menus, lists, check boxes, radio buttons, sliders and
+buttons. The PDF cannot be filled in.
+
+- The state of a check box, radio button or list option is also text for assistive
+  technology (☑, ☐, ◉, ○), so it does not depend on the language.
+- A control without a label is reported as a warning.
+- With `appearance: none`, check boxes and radio buttons are drawn by your style sheet.
+- Passwords are shown as dots, and their text is not in the PDF.
+
 ## Scripts
 
 `a11y-pdf render --scripts` runs the document's JavaScript before styling and layout,

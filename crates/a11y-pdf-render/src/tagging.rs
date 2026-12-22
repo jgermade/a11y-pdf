@@ -23,6 +23,7 @@ use krilla::tagging::{
 
 use crate::boxes::{BoxId, BoxKind, BoxTree, Replaced};
 use crate::dom::{Element, NodeId};
+use crate::forms::ControlKind;
 use crate::layout::{Fragment, FragmentKind, PagedLayout};
 use crate::style::StyledDocument;
 use crate::style::properties::{CaptionSide, Display, Float, ListStyleType};
@@ -139,6 +140,8 @@ struct StructNode {
     lang: Option<String>,
     alt: Option<String>,
     expanded: Option<String>,
+    /// The text that content that is not text stands for.
+    actual: Option<String>,
     title: Option<String>,
     id: Option<String>,
     headers: Vec<String>,
@@ -290,6 +293,7 @@ impl<'a> Tagger<'a> {
                 lang: root_lang,
                 alt: None,
                 expanded: None,
+                actual: None,
                 title: None,
                 id: None,
                 headers: Vec::new(),
@@ -319,6 +323,11 @@ impl<'a> Tagger<'a> {
         }
         tagger.document_issues();
         tagger
+    }
+
+    /// The element of a node, if it is one.
+    pub(crate) fn element(&self, node: Option<NodeId>) -> Option<&Element> {
+        element_of(self.doc, node)
     }
 
     /// The document language (`lang` of the root element).
@@ -380,6 +389,7 @@ impl<'a> Tagger<'a> {
                 ));
             }
         }
+        self.unlabelled_controls();
         // Running elements no page-margin box shows: their content is not in the PDF.
         let hidden: Vec<String> = self
             .layout
@@ -415,6 +425,33 @@ impl<'a> Tagger<'a> {
                     "{reordered} flex or grid container(s) show their items in another order \
                      than the source (order, reversed directions or grid placement); the \
                      PDF is read in source order: check that it makes sense"
+                ),
+            ));
+        }
+    }
+
+    /// Reports the form controls without a label.
+    fn unlabelled_controls(&mut self) {
+        let d = &self.doc.document;
+        for node in d.descendants(crate::dom::Document::ROOT) {
+            let Some(e) = d.element(node).filter(|e| crate::forms::needs_label(e)) else {
+                continue;
+            };
+            let Some(&id) = self.first_box.get(&node) else {
+                continue;
+            };
+            if self.owner(id) == Owner::Artifact || crate::forms::name(d, node).is_some() {
+                continue;
+            }
+            let attr = ["id", "name", "type"]
+                .iter()
+                .find_map(|a| Some(format!(" {a}=\"{}\"", shorten(e.attr(a)?))))
+                .unwrap_or_default();
+            self.issues.push(AccessibilityIssue::warning(
+                "wcag-1.3.1",
+                format!(
+                    "form control without a label: add a <label> or aria-label to <{}{attr}>",
+                    e.name.local
                 ),
             ));
         }
@@ -544,6 +581,7 @@ impl<'a> Tagger<'a> {
             lang,
             alt: None,
             expanded: None,
+            actual: None,
             title: None,
             id: e.and_then(|e| non_empty(e.attr("id"))),
             headers: Vec::new(),
@@ -673,6 +711,12 @@ impl<'a> Tagger<'a> {
                 self.nodes[n].alt = alt;
                 return Owner::Struct(n);
             }
+            BoxKind::Replaced(Replaced::Control(control)) => {
+                let key = b.node.map_or(Key::Anonymous(id), Key::Element);
+                let n = self.node(key, Role::Span, parent, b.node);
+                self.nodes[n].actual = element.map(|e| control.text(e));
+                return Owner::Struct(n);
+            }
             BoxKind::Text(_) | BoxKind::LineBreak | BoxKind::Leader(_) | BoxKind::Replaced(_) => {
                 return Owner::Struct(parent);
             }
@@ -685,6 +729,12 @@ impl<'a> Tagger<'a> {
         }
         if let Some(e) = element {
             let node = b.node;
+            // A control the document draws itself (`appearance: none`).
+            if let Some(control) = ControlKind::of(e) {
+                let n = self.node(Key::Element(node.unwrap()), Role::Span, parent, node);
+                self.nodes[n].actual = Some(control.text(e));
+                return Owner::Struct(n);
+            }
             if let Some(role) = self.element_role(e, node, parent) {
                 let n = self.node(Key::Element(node.unwrap()), role, parent, node);
                 self.describe(n, e, node.unwrap());
@@ -697,7 +747,11 @@ impl<'a> Tagger<'a> {
             BoxKind::Block | BoxKind::InlineBlock | BoxKind::TableCell | BoxKind::TableCaption
         ) && b.children.iter().any(|&c| {
             let c = self.tree.get(c);
-            c.is_inline_level() && !matches!(c.kind, BoxKind::Replaced(_) | BoxKind::LineBreak)
+            c.is_inline_level()
+                && match &c.kind {
+                    BoxKind::Replaced(r) => matches!(r, Replaced::Control(_)),
+                    kind => *kind != BoxKind::LineBreak,
+                }
         });
         let key = match (element, b.node) {
             (Some(_), Some(n)) => Key::Element(n),
@@ -751,6 +805,11 @@ impl<'a> Tagger<'a> {
                         "an element with role=\"img\" has no aria-label",
                     ));
                 }
+            }
+            Role::Span if e.is_html("option") => {
+                let mark = crate::forms::check_mark(e.attr("selected").is_some());
+                let text = normalized(&d.text_content(node));
+                self.nodes[n].actual = Some(format!("{mark} {text} "));
             }
             Role::Span => {
                 self.nodes[n].expanded = non_empty(e.attr("title"));
@@ -861,6 +920,8 @@ impl<'a> Tagger<'a> {
             "td" if parent_role == Role::TR => Role::TD,
             "a" if e.attr("href").is_some() => Role::Link,
             "abbr" if e.attr("title").is_some() => Role::Span,
+            // (Only list boxes have boxes for their options.)
+            "option" => Role::Span,
             _ => return None,
         })
     }
@@ -1259,6 +1320,7 @@ impl<'a> Tagger<'a> {
         }
         if node.role == Role::Span {
             kind.set_expanded(node.expanded.clone());
+            kind.set_actual_text(node.actual.clone());
         }
         kind
     }

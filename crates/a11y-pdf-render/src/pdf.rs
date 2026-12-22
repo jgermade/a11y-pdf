@@ -14,7 +14,7 @@ use std::sync::Arc;
 use krilla::color::rgb;
 use krilla::configure::{Accessibility, ConfigurationBuilder, ValidationError, Validators};
 use krilla::error::KrillaError;
-use krilla::geom::{PathBuilder, Point, Rect as KRect, Size, Transform};
+use krilla::geom::{Path, PathBuilder, Point, Rect as KRect, Size, Transform};
 use krilla::image::Image;
 use krilla::metadata::Metadata;
 use krilla::num::NormalizedF32;
@@ -29,12 +29,13 @@ use krilla_svg::{SurfaceExt, SvgSettings};
 use crate::archival::{Date, PdfA, archival_issue};
 use crate::attachments::{self, Attachment};
 use crate::boxes::{BoxId, BoxKind, BoxTree, Replaced, inline_svg_key};
+use crate::forms::ControlKind;
 use crate::layout::{
     Fragment, FragmentKind, LayoutOptions, PagedLayout, border_widths, layout_document,
     layout_margin_boxes, paddings, targets,
 };
 use crate::style::properties::{
-    BackgroundImage, BackgroundLayer, BackgroundOrigin, BackgroundSize, BorderCollapse,
+    Appearance, BackgroundImage, BackgroundLayer, BackgroundOrigin, BackgroundSize, BorderCollapse,
     BorderStyle, BoxDecorationBreak, Float, GradientDirection, Position, Visibility,
 };
 use crate::style::values::Rgba;
@@ -1094,6 +1095,135 @@ fn fill_rect(surface: &mut Surface, x: f32, y: f32, w: f32, h: f32, color: Rgba)
     }
 }
 
+/// The content area of a box with border box `r`.
+fn content_area(s: &ComputedStyle, r: crate::layout::Rect, cb_width: f32) -> Option<KRect> {
+    let border = border_widths(s);
+    let padding = paddings(s, cb_width);
+    KRect::from_xywh(
+        r.x + border.left + padding.left,
+        r.y + border.top + padding.top,
+        r.width - border.left - border.right - padding.left - padding.right,
+        r.height - border.top - border.bottom - padding.top - padding.bottom,
+    )
+}
+
+/// The color of the lines of form controls.
+const CONTROL_LINE: Rgba = Rgba {
+    r: 118,
+    g: 118,
+    b: 118,
+    a: 1.0,
+};
+
+/// Draws a form control in `area`. Marks are black on white, so that they are clear in
+/// print.
+fn paint_control(surface: &mut Surface, control: ControlKind, area: KRect, color: Rgba) {
+    let white = Rgba {
+        r: 255,
+        g: 255,
+        b: 255,
+        a: 1.0,
+    };
+    let (x, y, w, h) = (area.left(), area.top(), area.width(), area.height());
+    let (cx, cy) = (x + w / 2.0, y + h / 2.0);
+    let side = w.min(h);
+    let mut draw = |path: Option<Path>, color: Rgba| {
+        if let Some(path) = path {
+            surface.set_fill(Some(fill(color)));
+            surface.set_stroke(None);
+            surface.draw_path(&path);
+        }
+    };
+    match control {
+        ControlKind::Checkbox { checked } => {
+            let (left, top) = (cx - side / 2.0, cy - side / 2.0);
+            draw(rect_path(left, top, side, side), CONTROL_LINE);
+            draw(
+                rect_path(left + 1.0, top + 1.0, side - 2.0, side - 2.0),
+                white,
+            );
+            if checked {
+                let mut pb = PathBuilder::new();
+                let points = [
+                    (0.18, 0.54),
+                    (0.28, 0.44),
+                    (0.42, 0.58),
+                    (0.72, 0.22),
+                    (0.83, 0.31),
+                    (0.43, 0.79),
+                ];
+                for (i, (px, py)) in points.into_iter().enumerate() {
+                    let (px, py) = (left + px * side, top + py * side);
+                    if i == 0 {
+                        pb.move_to(px, py);
+                    } else {
+                        pb.line_to(px, py);
+                    }
+                }
+                pb.close();
+                draw(pb.finish(), color);
+            }
+        }
+        ControlKind::Radio { checked } => {
+            draw(circle_path(cx, cy, side / 2.0), CONTROL_LINE);
+            draw(circle_path(cx, cy, side / 2.0 - 1.0), white);
+            if checked {
+                draw(circle_path(cx, cy, side * 0.27), color);
+            }
+        }
+        ControlKind::Range { position } => {
+            let radius = side / 2.0;
+            let at = x + radius + (w - side) * f32::from(position) / 1000.0;
+            draw(rect_path(x, cy - 2.0, w, 4.0), CONTROL_LINE);
+            draw(circle_path(at, cy, radius), color);
+        }
+        ControlKind::Color(r, g, b) => {
+            draw(rect_path(x, y, w, h), Rgba { r, g, b, a: 1.0 });
+        }
+    }
+}
+
+/// Draws the arrow of a menu, in the padding on the right of its content.
+fn paint_menu_arrow(surface: &mut Surface, content: KRect, padding: f32, color: Rgba) {
+    if padding < 10.0 {
+        return;
+    }
+    let x = content.right() + padding / 2.0;
+    let y = (content.top() + content.bottom()) / 2.0;
+    let mut pb = PathBuilder::new();
+    pb.move_to(x - 4.0, y - 2.0);
+    pb.line_to(x + 4.0, y - 2.0);
+    pb.line_to(x, y + 3.0);
+    pb.close();
+    if let Some(path) = pb.finish() {
+        surface.set_fill(Some(fill(color)));
+        surface.set_stroke(None);
+        surface.draw_path(&path);
+    }
+}
+
+fn rect_path(x: f32, y: f32, w: f32, h: f32) -> Option<Path> {
+    let mut pb = PathBuilder::new();
+    pb.push_rect(KRect::from_xywh(x, y, w, h)?);
+    pb.finish()
+}
+
+fn circle_path(cx: f32, cy: f32, r: f32) -> Option<Path> {
+    if r <= 0.0 {
+        return None;
+    }
+    // Four Bezier curves.
+    let k = r * 0.552_284_8;
+    let mut pb = PathBuilder::new();
+    pb.move_to(cx + r, cy);
+    pb.cubic_to(cx + r, cy + k, cx + k, cy + r, cx, cy + r);
+    pb.cubic_to(cx - k, cy + r, cx - r, cy + k, cx - r, cy);
+    pb.cubic_to(cx - r, cy - k, cx - k, cy - r, cx, cy - r);
+    pb.cubic_to(cx + k, cy - r, cx + r, cy - k, cx + r, cy);
+    pb.close();
+    pb.finish()
+}
+
 fn stroke_line(
     surface: &mut Surface,
     from: (f32, f32),
@@ -1690,6 +1820,26 @@ impl Painter<'_, '_> {
                 if b.kind == BoxKind::Table {
                     self.collapsed = s.border_collapse == BorderCollapse::Collapse;
                 }
+                if visible && let Some(area) = content_area(s, r, cb_width) {
+                    if let BoxKind::Replaced(Replaced::Control(control)) = &b.kind {
+                        self.mark(surface, f.id, area);
+                        paint_control(surface, *control, area, s.color);
+                        surface.end_tagged();
+                    } else if b.pseudo.is_none()
+                        && self
+                            .tagger
+                            .element(b.node)
+                            .is_some_and(|e| ControlKind::of(e).is_some())
+                    {
+                        // Drawn with its background and borders: empty content for its state.
+                        self.mark(surface, f.id, area);
+                        surface.end_tagged();
+                    } else if self.is_menu(f.id) {
+                        self.start_artifact(surface);
+                        paint_menu_arrow(surface, area, paddings(s, cb_width).right, s.color);
+                        surface.end_tagged();
+                    }
+                }
                 let key = match &b.kind {
                     BoxKind::Replaced(Replaced::Image { src: Some(src), .. }) => Some(src.clone()),
                     BoxKind::Replaced(Replaced::Svg) => b.node.map(inline_svg_key),
@@ -1799,6 +1949,18 @@ impl Painter<'_, '_> {
             surface.pop();
             self.faded.pop();
         }
+    }
+
+    /// Whether a box is a `<select>` that shows one option.
+    fn is_menu(&self, id: BoxId) -> bool {
+        let b = self.tree.get(id);
+        b.pseudo.is_none()
+            && b.style.appearance == Appearance::Auto
+            && matches!(b.kind, BoxKind::Block | BoxKind::InlineBlock)
+            && self
+                .tagger
+                .element(b.node)
+                .is_some_and(|e| e.is_html("select") && !crate::forms::is_list_box(e))
     }
 
     /// Starts an artifact: a pagination artifact inside a page-margin box, a layout
