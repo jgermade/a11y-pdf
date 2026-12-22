@@ -200,7 +200,59 @@ pub fn layout_document(
     text: &mut TextContext,
     options: &LayoutOptions,
 ) -> PagedLayout {
-    crate::with_phase_stack(|| layout_document_in(doc, tree, text, options))
+    crate::with_phase_stack(|| {
+        let mut layout = layout_document_in(doc, tree, text, options);
+        for page in &mut layout.pages {
+            for f in &mut page.fragments {
+                center_controls(doc, tree, f);
+            }
+        }
+        layout
+    })
+}
+
+/// Centers the content of the form controls in a fragment (see [`center_control`]).
+fn center_controls(doc: &StyledDocument, tree: &BoxTree, f: &mut Fragment) {
+    crate::with_stack(|| {
+        center_control(doc, tree, f);
+        for c in &mut f.children {
+            center_controls(doc, tree, c);
+        }
+    });
+}
+
+/// Centers the content of a text field, menu or button that is taller than it, as browsers
+/// do. Doing it again changes nothing.
+fn center_control(doc: &StyledDocument, tree: &BoxTree, f: &mut Fragment) {
+    let b = tree.get(f.id);
+    let is_control = matches!(b.kind, BoxKind::Block | BoxKind::InlineBlock)
+        && b.pseudo.is_none()
+        && b.node
+            .and_then(|n| doc.document.element(n))
+            .is_some_and(crate::forms::centers_content);
+    if !is_control || f.continues_before || f.continues_after {
+        return;
+    }
+    let mut extent: Option<(f32, f32)> = None;
+    for c in &f.children {
+        if matches!(c.kind, FragmentKind::Box | FragmentKind::Line { .. }) {
+            let (top, bottom) = (c.rect.y, c.rect.y + c.rect.height);
+            let (t, b) = extent.unwrap_or((top, bottom));
+            extent = Some((t.min(top), b.max(bottom)));
+        }
+    }
+    let border = border_widths(&b.style);
+    let padding = paddings(&b.style, f.rect.width);
+    let top = f.rect.y + border.top + padding.top;
+    let bottom = f.rect.y + f.rect.height - border.bottom - padding.bottom;
+    if let Some((first, last)) = extent
+        && bottom - top > last - first
+    {
+        let dy = (top + bottom - first - last) / 2.0;
+        for c in &mut f.children {
+            c.translate(0.0, dy);
+        }
+    }
 }
 
 fn layout_document_in(
@@ -1798,6 +1850,7 @@ impl Engine<'_> {
                 .node
                 .and_then(|n| self.options.image_size.and_then(|f| f(&inline_svg_key(n))))
                 .or(Some((300.0, 150.0))),
+            BoxKind::Replaced(Replaced::Control(c)) => Some(c.natural_size()),
             _ => Some((300.0, 150.0)),
         };
         let width = lpa(&s.width, cb_width).or_else(|| attr("width"));
@@ -2112,6 +2165,7 @@ impl Engine<'_> {
                 continues_after: false,
                 repeated: false,
             });
+        center_control(self.doc, self.tree, &mut fragment);
         // Place the border box below the top margin.
         fragment.translate(0.0, margin_top - fragment.rect.y);
         let height = fragment.rect.height + margin_top + margin_bottom;
@@ -2659,8 +2713,12 @@ impl Engine<'_> {
         }
         let b = self.tree.get(id);
         let s = b.style.clone();
-        // Atomic inlines, floats and positioned boxes shrink to fit.
-        let shrink = b.is_inline_level() || b.is_out_of_flow();
+        // Atomic inlines, floats and positioned boxes shrink to fit, and so does a
+        // rendered legend.
+        let is_legend = b
+            .parent
+            .is_some_and(|p| self.tree.rendered_legend(p) == Some(id));
+        let shrink = b.is_inline_level() || b.is_out_of_flow() || is_legend;
         // A part of a box split around spanners: only the first part has the top edge,
         // only the last the bottom edge.
         let slice = self.slices.get(&id).cloned();

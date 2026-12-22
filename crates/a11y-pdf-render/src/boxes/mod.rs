@@ -17,13 +17,14 @@ use std::sync::Arc;
 
 use crate::css::selector::PseudoElement;
 use crate::dom::{NodeData, NodeId};
+use crate::forms::{self, ControlKind};
 use crate::style::StyledDocument;
 use crate::style::properties::{
-    BorderCollapse, BoxSizing, ComputedStyle, Content, ContentItem, Display, Float,
+    Appearance, BorderCollapse, BoxSizing, ComputedStyle, Content, ContentItem, Display, Float,
     ListStylePosition, ListStyleType, Position, Quotes, TargetRef, TextTransform, WhiteSpace,
     language_quotes,
 };
-use crate::style::values::{LengthPercentage, LengthPercentageAuto, MaxSize};
+use crate::style::values::{LengthPercentage, LengthPercentageAuto, MaxSize, Rgba};
 
 /// Index of a box in a [`BoxTree`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -41,6 +42,8 @@ pub enum Replaced {
     },
     /// An inline `<svg>` element (its subtree is the image).
     Svg,
+    /// A form control that is drawn: a check box, for example.
+    Control(ControlKind),
     /// Another embedded element (`video`, `canvas`, `iframe`, `object`, ...).
     Other(String),
 }
@@ -697,6 +700,30 @@ impl Builder<'_> {
         }
     }
 
+    /// The text of a control. Without text, a line break keeps the height and the baseline
+    /// of a line.
+    fn control_text(
+        &mut self,
+        id: NodeId,
+        style: &Arc<ComputedStyle>,
+        text: String,
+        placeholder: bool,
+    ) -> BoxId {
+        if text.is_empty() {
+            return self.new_box(BoxKind::LineBreak, style.clone(), Some(id), Vec::new());
+        }
+        let mut style = style.clone();
+        if placeholder {
+            Arc::make_mut(&mut style).color = Rgba {
+                r: 117,
+                g: 117,
+                b: 117,
+                a: 1.0,
+            };
+        }
+        self.new_box(BoxKind::Text(text), style, Some(id), Vec::new())
+    }
+
     fn build_node(&mut self, id: NodeId, parent_style: &Arc<ComputedStyle>) -> Vec<BoxId> {
         match &self.doc.document.node(id).data {
             NodeData::Element(_) => self.build_element(id),
@@ -820,14 +847,16 @@ impl Builder<'_> {
                     Some(Replaced::Other(local.to_owned()))
                 }
                 "input"
-                    if e.attr("type").is_some_and(|t| {
-                        matches!(
-                            t.to_ascii_lowercase().as_str(),
-                            "checkbox" | "radio" | "image" | "range" | "color" | "file"
-                        )
-                    }) =>
+                    if e.attr("type")
+                        .is_some_and(|t| t.trim().eq_ignore_ascii_case("image")) =>
                 {
-                    Some(Replaced::Other("input".to_owned()))
+                    Some(Replaced::Image {
+                        src: e.attr("src").map(str::to_owned),
+                        alt: e.attr("alt").map(str::to_owned),
+                    })
+                }
+                "input" if style.appearance == Appearance::Auto => {
+                    ControlKind::of(e).map(Replaced::Control)
                 }
                 _ => None,
             }
@@ -853,21 +882,16 @@ impl Builder<'_> {
         if let Some(b) = self.pseudo_box(id, PseudoElement::Before) {
             children.push(b);
         }
-        if html && local == "input" {
-            // Text-like inputs show their value, or else their placeholder.
-            let text = e
-                .attr("value")
-                .or_else(|| e.attr("placeholder"))
-                .unwrap_or("");
-            if !text.is_empty() {
-                children.push(self.new_box(
-                    BoxKind::Text(text.to_owned()),
-                    style.clone(),
-                    Some(id),
-                    Vec::new(),
-                ));
+        if html
+            && (local == "input"
+                || (local == "textarea" && doc.document.text_content(id).is_empty()))
+        {
+            // (A check box here is one the document draws itself, with `appearance: none`.)
+            if ControlKind::of(e).is_none() {
+                let (text, placeholder) = forms::input_text(e);
+                children.push(self.control_text(id, &style, text, placeholder));
             }
-        } else if html && local == "select" {
+        } else if html && local == "select" && !forms::is_list_box(e) {
             let options: Vec<NodeId> = doc
                 .document
                 .descendants(id)
@@ -881,15 +905,10 @@ impl Builder<'_> {
                         .is_some_and(|o| o.attr("selected").is_some())
                 })
                 .or(options.first());
-            if let Some(&o) = chosen {
-                let text = doc.document.text_content(o).trim().to_owned();
-                children.push(self.new_box(
-                    BoxKind::Text(text),
-                    style.clone(),
-                    Some(id),
-                    Vec::new(),
-                ));
-            }
+            let text = chosen.map_or_else(String::new, |&o| {
+                doc.document.text_content(o).trim().to_owned()
+            });
+            children.push(self.control_text(id, &style, text, false));
         } else {
             // The flat tree: a shadow host's shadow tree, a slot's assigned nodes.
             let kids: Vec<NodeId> = doc.document.flat_children(id);

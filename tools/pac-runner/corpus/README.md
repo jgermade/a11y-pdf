@@ -38,6 +38,7 @@ failure in the checker or in PAC:
 | `invoice-es.html` | a Spanish invoice: `lang="es"`, an address, a table with a total |
 | `placed-tables.html` | tables with captions in flex and grid containers, floated, inline and absolutely positioned |
 | `math.html` | formulas with the structure of KaTeX's output (vertical lists of inline tables), with hidden text and `aria-hidden`, and with `role="img"` |
+| `forms.html` | form controls: text fields, check boxes, radio buttons, menus, lists, buttons; also with `--fillable-forms` (`render.sh` only) |
 
 `render.sh OUT` renders them on any platform (as `<name>.a11y-pdf.pdf`) and checks each
 PDF with the checker; CI runs it. On Windows, `renderer-loop.ps1` runs the whole loop:

@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Registration form</title>
+<style>
+  .own { appearance: none; width: 14px; height: 14px; border: 2px solid navy; }
+  .own:checked { background: navy; }
+  .tall { height: 36px; }
+</style>
+<h1>Registration form</h1>
+<form>
+  <p><label for="name">Name</label> <input id="name" name="name" value="Ana Pérez" required>
+    <label>City <input name="city"></label></p>
+  <p><label><input type="checkbox" name="agree" checked> I agree</label>
+    <label><input type="checkbox" name="news"> Send me news</label>
+    <label><input type="checkbox" name="own" class="own" checked> Own style</label></p>
+  <fieldset>
+    <legend>Plan</legend>
+    <label><input type="radio" name="plan" value="basic"> Basic</label>
+    <label><input type="radio" name="plan" value="pro" checked> Pro</label>
+  </fieldset>
+  <p><label>Size <select name="size"><option>Small<option selected>Large</select></label>
+    <label>Code <input name="code" class="tall" size="6" maxlength="5" placeholder="08001"></label></p>
+  <p><label>Days <select name="days" multiple><option selected>Monday<option>Tuesday</select></label>
+    <label>Volume <input type="range" value="70"></label></p>
+  <p><label>Notes <textarea name="notes" rows="3" cols="30">First line
+Second line</textarea></label></p>
+  <p><button>Send</button> <input type="reset" value="Clear"></p>
+</form>
+</html>

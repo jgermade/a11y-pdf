@@ -103,3 +103,70 @@ test("renders one at a time when called concurrently", async () => {
   );
   for (const { report } of results) assert.equal(report.pdfUa, true);
 });
+
+test("writes PDF/A", async () => {
+  const text = (pdf) => new TextDecoder("latin1").decode(pdf);
+  const html = doc("<h1>Archived</h1>");
+  const dated = { pdfA: "2a", date: "2026-12-22T10:30:00Z" };
+  const { pdf, report } = await renderer.render(html, dated);
+  assert.equal(report.pdfA, "2a", report.archivalIssues.join("\n"));
+  assert.deepEqual(report.archivalIssues, []);
+  assert.equal(report.pdfUa, true);
+  assert.ok(text(pdf).includes("<pdfaid:part>2<"));
+  assert.deepEqual((await renderer.render(html, dated)).pdf, pdf, "same input, same file");
+  const asDate = { pdfA: "2a", date: new Date("2026-12-22T10:30:00Z") };
+  assert.deepEqual((await renderer.render(html, asDate)).pdf, pdf);
+  // The current date by default, only for PDF/A.
+  assert.equal((await renderer.render(html, { pdfA: "3u" })).report.pdfA, "3u");
+  const plain = await renderer.render(html);
+  assert.equal(plain.report.pdfA, null);
+  assert.ok(!text(plain.pdf).includes("CreationDate"));
+  await assert.rejects(renderer.render(html, { pdfA: "1a" }), TypeError);
+  await assert.rejects(renderer.render(html, { date: "yesterday" }), TypeError);
+});
+
+test("attaches files", async () => {
+  const text = (pdf) => new TextDecoder("latin1").decode(pdf);
+  const html = doc("<h1>Invoice</h1>").replace(
+    "<title>",
+    '<link rel="attachment" href="a.csv" title="From the document"><link rel="attachment" href="gone.csv" title="Gone"><title>',
+  );
+  const attachments = [{
+    name: "invoice.xml",
+    data: new TextEncoder().encode("<invoice/>"),
+    description: "The invoice as XML",
+    relationship: "data",
+  }];
+  const options = {
+    attachments,
+    baseUrl: "https://example.com/",
+    resources: { "a.csv": new TextEncoder().encode("a,b") },
+    fetch: false,
+    pdfA: "3a",
+    date: "2026-12-22",
+  };
+  const { pdf, report } = await renderer.render(html, options);
+  assert.equal(report.pdfUa, true, JSON.stringify(report.accessibility));
+  assert.equal(report.pdfA, "3a", report.archivalIssues.join("\n"));
+  assert.deepEqual(report.unloadedAttachments, ["gone.csv"]);
+  for (const s of ["invoice.xml", "The invoice as XML", "/AFRelationship/Data", "a.csv", "From the document"]) {
+    assert.ok(text(pdf).replaceAll("/AFRelationship /", "/AFRelationship/").includes(s), s);
+  }
+  // PDF/A-2 does not allow them.
+  assert.equal((await renderer.render(html, { ...options, pdfA: "2a" })).report.pdfA, null);
+  await assert.rejects(
+    renderer.render(html, { attachments: [{ ...attachments[0], relationship: "friend" }] }),
+    TypeError,
+  );
+});
+
+test("makes forms fillable", async () => {
+  const text = (pdf) => new TextDecoder("latin1").decode(pdf);
+  const html = doc('<p><label>Name <input name="who" value="Ana"></label> <label>City <input name="city" value="Łódź"></label></p>');
+  const { pdf, report } = await renderer.render(html, { fillableForms: true });
+  assert.equal(report.pdfUa, true, JSON.stringify(report.accessibility));
+  assert.equal(report.fields, 1);
+  assert.equal(report.unfillable.length, 1);
+  assert.ok(text(pdf).includes("/T(who)/TU(Name)"));
+  assert.ok(!text((await renderer.render(html)).pdf).includes("/AcroForm"));
+});
