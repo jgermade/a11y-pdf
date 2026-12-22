@@ -21,10 +21,21 @@ pub(crate) struct Xmp {
     pub part: Option<Property>,
     pub amd: Option<Property>,
     pub corr: Option<Property>,
+    /// Revision year (PDF/UA-2).
+    pub rev: Option<Property>,
     /// `dc:title` alternatives as (language, value).
     pub dc_title: Option<Vec<(Option<String>, String)>>,
     /// Number of language alternatives with an `x-default` entry.
     pub x_default_alternatives: usize,
+}
+
+/// The prefix of the qualified name at a position. Several prefixes may be bound to the same
+/// namespace, so looking one up by its URL is not enough.
+fn prefix_at(node: Node<'_, '_>, start: usize) -> Option<String> {
+    let name = node.document().input_text().get(start..)?;
+    let end = name.find(|c: char| c.is_whitespace() || matches!(c, '=' | '>' | '/'))?;
+    let (prefix, _) = name[..end].split_once(':')?;
+    Some(prefix.to_string())
 }
 
 fn property(node: Node<'_, '_>, local: &str) -> Option<Property> {
@@ -34,7 +45,7 @@ fn property(node: Node<'_, '_>, local: &str) -> Option<Property> {
     }) {
         return Some(Property {
             value: e.text().unwrap_or_default().trim().to_string(),
-            prefix: e.lookup_prefix(PDFUAID).map(str::to_string),
+            prefix: prefix_at(node, e.range().start + 1),
         });
     }
     // Attribute form: <rdf:Description pdfuaid:part="1">
@@ -44,7 +55,7 @@ fn property(node: Node<'_, '_>, local: &str) -> Option<Property> {
             .find(|a| a.namespace() == Some(PDFUAID) && a.name() == local)?;
         Some(Property {
             value: a.value().trim().to_string(),
-            prefix: e.lookup_prefix(PDFUAID).map(str::to_string),
+            prefix: prefix_at(node, a.range_qname().start),
         })
     })
 }
@@ -93,6 +104,7 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<Xmp, String> {
         part: property(root, "part"),
         amd: property(root, "amd"),
         corr: property(root, "corr"),
+        rev: property(root, "rev"),
         dc_title,
         x_default_alternatives,
     })

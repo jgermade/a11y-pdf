@@ -1,10 +1,10 @@
 # Notices
 
-## veraPDF PDF/UA-1 validation profile and test corpus
+## veraPDF PDF/UA validation profiles and test corpus
 
 The checker's rule catalogue (`crates/a11y-pdf-check/src/rules/`) follows the clause and
-test numbering of the veraPDF PDF/UA-1 validation profile, and the checker is measured
-against the PDF/UA-1 section of the veraPDF test corpus:
+test numbering of the veraPDF PDF/UA-1 and PDF/UA-2 validation profiles, and the checker is
+measured against the PDF/UA-1 and PDF/UA-2 sections of the veraPDF test corpus:
 
 - veraPDF validation profiles — https://github.com/veraPDF/veraPDF-validation-profiles
 - veraPDF corpus — https://github.com/veraPDF/veraPDF-corpus
@@ -12,7 +12,9 @@ against the PDF/UA-1 section of the veraPDF test corpus:
 Both are © the veraPDF Consortium and licensed under the
 [Creative Commons Attribution 4.0 International license (CC BY 4.0)](https://creativecommons.org/licenses/by/4.0/).
 The rule identifiers are derived from them; the rule logic and descriptions in this
-repository are our own. The corpus files are not redistributed here.
+repository are our own, except for `crates/a11y-pdf-check/src/rules/nesting.rs`: its tables
+are generated from the `ISO-32005-Tagged` profile. Changes: the rules were converted to
+tables by parent type. The corpus files are not redistributed here.
 
 ## Matterhorn Protocol 1.1
 

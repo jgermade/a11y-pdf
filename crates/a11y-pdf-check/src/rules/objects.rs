@@ -54,7 +54,7 @@ const MAX_DEPTH: usize = 8;
 
 /// Calls `f` for every dictionary in the file: indirect objects (and stream dictionaries)
 /// and the direct dictionaries nested in them. References are not followed.
-fn each_dict(c: &Context<'_>, mut f: impl FnMut(&Dict<'_>, Option<ObjRef>)) {
+pub(super) fn each_dict(c: &Context<'_>, mut f: impl FnMut(&Dict<'_>, Option<ObjRef>)) {
     fn visit(
         d: &Dict<'_>,
         obj: Option<ObjRef>,
@@ -126,7 +126,7 @@ fn oc_configs<'a>(c: &'a Context<'_>) -> Vec<(Dict<'a>, &'static str)> {
     out
 }
 
-fn oc_name(c: &Context<'_>, s: &mut Sink) {
+pub(super) fn oc_name(c: &Context<'_>, s: &mut Sink) {
     for (d, place) in oc_configs(c) {
         s.check(non_empty_string(&d, b"Name"), || {
             Finding::new(format!(
@@ -137,7 +137,7 @@ fn oc_name(c: &Context<'_>, s: &mut Sink) {
     }
 }
 
-fn oc_as(c: &Context<'_>, s: &mut Sink) {
+pub(super) fn oc_as(c: &Context<'_>, s: &mut Sink) {
     for (d, place) in oc_configs(c) {
         s.check(!d.contains_key(b"AS"), || {
             Finding::new(format!(

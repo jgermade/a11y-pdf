@@ -1,4 +1,4 @@
-//! Rule engine and the PDF/UA-1 rule catalogue.
+//! Rule engine and the PDF/UA-1 rule catalogue (the PDF/UA-2 one is in [`ua2`]).
 //!
 //! Rule identifiers follow the clause and test numbers of ISO 14289-1 as used by the
 //! veraPDF PDF/UA-1 validation profile and test corpus (CC BY 4.0), so that every rule can
@@ -11,19 +11,40 @@ mod content;
 mod document;
 mod fonts;
 mod language;
+mod nesting;
 mod objects;
 mod structure;
 mod tables;
+mod ua2;
 
 use std::collections::HashMap;
 
 use a11y_pdf_model::{
     Annotation, Catalog, ContentAnalysis, ContentStream, Document, ElemId, Field, ObjRef, PageInfo,
-    ParentTreeValue, Severity, StructKid, StructTree,
+    ParentTreeValue, Severity, StructElem, StructKid, StructTree,
 };
 
 use crate::report::{Finding, Outcome, RuleResult};
 use crate::xmp::{self, Xmp};
+
+/// A standard to check against.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Standard {
+    /// PDF/UA-1 (ISO 14289-1), for PDF 1.7.
+    Ua1,
+    /// PDF/UA-2 (ISO 14289-2), for PDF 2.0.
+    Ua2,
+}
+
+impl Standard {
+    /// `PDF/UA-1` or `PDF/UA-2`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Standard::Ua1 => "PDF/UA-1",
+            Standard::Ua2 => "PDF/UA-2",
+        }
+    }
+}
 
 /// Whether a rule can be decided by software or needs a human reviewer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -39,7 +60,7 @@ pub enum RuleKind {
 pub struct RuleMeta {
     /// Identifier, for example `ua1-7.1-3`.
     pub id: &'static str,
-    /// Clause of ISO 14289-1, for example `7.1`.
+    /// Clause of ISO 14289-1 (or ISO 14289-2), for example `7.1`.
     pub clause: &'static str,
     /// Test number within the clause.
     pub test: u16,
@@ -71,10 +92,15 @@ pub(crate) struct Context<'d> {
 }
 
 impl<'d> Context<'d> {
-    pub(crate) fn new(doc: &'d Document) -> Self {
+    pub(crate) fn new(doc: &'d Document, standard: Standard) -> Self {
         let catalog = doc.catalog();
         let xmp = catalog.xmp.as_deref().map(xmp::parse);
-        let tree = doc.structure();
+        let mut tree = doc.structure();
+        if standard == Standard::Ua2
+            && let Some(tree) = &mut tree
+        {
+            tree.use_namespaces();
+        }
         let mut objr_parent = HashMap::new();
         let mut mcid_parent = HashMap::new();
         if let Some(tree) = &tree {
@@ -144,19 +170,27 @@ impl<'d> Context<'d> {
         e.kids.iter().any(|k| match k {
             StructKid::Elem(c) => self.has_content(*c),
             StructKid::Object { .. } => true,
-            StructKid::Mcid { mcid, page, stream } => {
-                let page = page.or(e.page);
-                let stream = stream.map_or(ContentStream::Page, ContentStream::Form);
-                let index = self
-                    .pages
-                    .iter()
-                    .position(|p| p.obj.is_some() && p.obj == page);
-                index
-                    .and_then(|i| self.content.pages.get(i))
-                    .and_then(|p| p.mcid(stream, *mcid))
-                    .is_none_or(|m| !m.stats.is_empty())
-            }
+            StructKid::Mcid { mcid, page, stream } => self.draws(e, *mcid, *page, *stream),
         })
+    }
+
+    /// Whether marked content of an element draws something. Content that cannot be found
+    /// counts as content.
+    pub(crate) fn draws(
+        &self,
+        e: &StructElem,
+        mcid: i64,
+        page: Option<ObjRef>,
+        stream: Option<ObjRef>,
+    ) -> bool {
+        let page = page.or(e.page);
+        let stream = stream.map_or(ContentStream::Page, ContentStream::Form);
+        self.pages
+            .iter()
+            .position(|p| p.obj.is_some() && p.obj == page)
+            .and_then(|i| self.content.pages.get(i))
+            .and_then(|p| p.mcid(stream, mcid))
+            .is_none_or(|m| !m.stats.is_empty())
     }
 
     /// The language of an element: its own `Lang` or the nearest ancestor's.
@@ -260,8 +294,11 @@ macro_rules! rule {
 }
 pub(crate) use rule;
 
-/// All rules, in catalogue order.
-pub(crate) fn all() -> Vec<Rule> {
+/// The rules of a standard, in catalogue order.
+pub(crate) fn all(standard: Standard) -> Vec<Rule> {
+    if standard == Standard::Ua2 {
+        return ua2::rules();
+    }
     let mut rules = Vec::new();
     rules.extend(document::rules());
     rules.extend(content::rules());
@@ -281,7 +318,12 @@ pub(crate) fn all() -> Vec<Rule> {
     rules
 }
 
-/// Descriptions of all rules, in catalogue order.
+/// Descriptions of the PDF/UA-1 rules, in catalogue order.
 pub fn catalogue() -> Vec<RuleMeta> {
-    all().into_iter().map(|r| r.meta).collect()
+    catalogue_of(Standard::Ua1)
+}
+
+/// Descriptions of the rules of a standard, in catalogue order.
+pub fn catalogue_of(standard: Standard) -> Vec<RuleMeta> {
+    all(standard).into_iter().map(|r| r.meta).collect()
 }

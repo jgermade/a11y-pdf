@@ -47,18 +47,18 @@ pub(super) fn rules() -> Vec<Rule> {
 }
 
 /// A cell placed on the grid.
-struct Cell {
-    id: ElemId,
+pub(super) struct Cell {
+    pub(super) id: ElemId,
     header: bool,
-    row: usize,
+    pub(super) row: usize,
     col: usize,
-    rows: usize,
+    pub(super) rows: usize,
     cols: usize,
 }
 
 /// A table laid out on a grid.
-struct Layout {
-    cells: Vec<Cell>,
+pub(super) struct Layout {
+    pub(super) cells: Vec<Cell>,
     rows: usize,
     /// Occupied slots per row.
     widths: Vec<usize>,
@@ -81,7 +81,7 @@ fn kid_elems<'t>(tree: &'t StructTree, e: &'t StructElem) -> impl Iterator<Item 
 }
 
 /// Rows of a table: TR kids, and TR kids of THead, TBody and TFoot, in order.
-fn rows(tree: &StructTree, table: &StructElem) -> Vec<ElemId> {
+pub(super) fn rows(tree: &StructTree, table: &StructElem) -> Vec<ElemId> {
     let mut out = Vec::new();
     for id in kid_elems(tree, table) {
         let e = tree.elem(id);
@@ -100,7 +100,7 @@ fn span(v: Option<i64>) -> usize {
     v.map_or(1, |n| n.clamp(1, 1000) as usize)
 }
 
-fn layout(tree: &StructTree, table: &StructElem) -> Layout {
+pub(super) fn layout(tree: &StructTree, table: &StructElem) -> Layout {
     let rows = rows(tree, table);
     let n = rows.len();
     let mut taken: HashSet<(usize, usize)> = HashSet::new();
@@ -155,7 +155,7 @@ fn layout(tree: &StructTree, table: &StructElem) -> Layout {
     l
 }
 
-fn tables<'a>(
+pub(super) fn tables<'a>(
     c: &'a Context<'_>,
 ) -> impl Iterator<Item = (ElemId, &'a StructElem, &'a StructTree)> {
     c.tree.iter().flat_map(|tree| {
@@ -173,7 +173,7 @@ fn finding(tree: &StructTree, id: ElemId, message: String) -> Finding {
         .path(tree.path(id))
 }
 
-fn overlap(c: &Context<'_>, s: &mut Sink) {
+pub(super) fn overlap(c: &Context<'_>, s: &mut Sink) {
     for (_, table, tree) in tables(c) {
         let l = layout(tree, table);
         for cell in &l.cells {
@@ -239,11 +239,11 @@ fn row_widths(c: &Context<'_>, s: &mut Sink, wider: bool) {
     }
 }
 
-fn wide_rows(c: &Context<'_>, s: &mut Sink) {
+pub(super) fn wide_rows(c: &Context<'_>, s: &mut Sink) {
     row_widths(c, s, true);
 }
 
-fn narrow_rows(c: &Context<'_>, s: &mut Sink) {
+pub(super) fn narrow_rows(c: &Context<'_>, s: &mut Sink) {
     row_widths(c, s, false);
 }
 
@@ -283,7 +283,7 @@ fn associations(tree: &StructTree, table: &StructElem) -> Vec<(ElemId, bool, Vec
         .collect()
 }
 
-fn header_association(c: &Context<'_>, s: &mut Sink) {
+pub(super) fn header_association(c: &Context<'_>, s: &mut Sink) {
     for (_, table, tree) in tables(c) {
         for (id, connected, unknown) in associations(tree, table) {
             if !unknown.is_empty() {
@@ -307,7 +307,7 @@ fn header_association(c: &Context<'_>, s: &mut Sink) {
     }
 }
 
-fn unknown_headers(c: &Context<'_>, s: &mut Sink) {
+pub(super) fn unknown_headers(c: &Context<'_>, s: &mut Sink) {
     for (_, table, tree) in tables(c) {
         for (id, connected, unknown) in associations(tree, table) {
             if tree.elem(id).table.headers.is_empty() {

@@ -5,7 +5,8 @@ Accessible PDFs, produced and verified. Written in Rust.
 - **Renderer** — converts HTML + CSS into tagged PDFs that conform to PDF/UA-1, aiming at
   full HTML/CSS support (print documents and web pages).
 - **Checker** — validates any PDF against PDF/UA-1 (Matterhorn Protocol), with
-  [PAC](https://pac.pdf-accessibility.org/) as the reference checker.
+  [PAC](https://pac.pdf-accessibility.org/) as the reference checker, and against
+  PDF/UA-2 (PDF 2.0), with [veraPDF](https://verapdf.org/) as the reference.
 
 Status: early development (milestone M0). See the plan in
 [`ROADMAP/2026-12-01/`](ROADMAP/2026-12-01/overview.md).
@@ -17,14 +18,20 @@ cargo build --workspace
 cargo test --workspace
 cargo run -p a11y-pdf-cli -- check file.pdf
 cargo run -p a11y-pdf-cli -- check --format json file.pdf
-cargo run -p a11y-pdf-cli -- rules
+cargo run -p a11y-pdf-cli -- check --standard ua2 file.pdf
+cargo run -p a11y-pdf-cli -- rules --standard ua2
 ```
 
-Measure the checker against the PDF/UA-1 section of the
+`check` uses the standard that the file says it conforms to (`pdfuaid:part` in its
+metadata): PDF/UA-2 for part 2, and PDF/UA-1 for any other. `--standard ua1` or `ua2`
+chooses one.
+
+Measure the checker against the PDF/UA sections of the
 [veraPDF corpus](https://github.com/veraPDF/veraPDF-corpus):
 
 ```bash
 cargo run --release -p a11y-pdf-check --example corpus -- path/to/veraPDF-corpus/PDF_UA-1
+cargo run --release -p a11y-pdf-check --example corpus -- path/to/veraPDF-corpus/PDF_UA-2 --ua2
 ```
 
 ## Scripts

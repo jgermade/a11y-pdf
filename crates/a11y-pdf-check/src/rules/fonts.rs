@@ -208,7 +208,7 @@ fn cmap_name(f: &FontInfo) -> Option<&str> {
     }
 }
 
-fn cid_system_info(c: &Context<'_>, s: &mut Sink) {
+pub(super) fn cid_system_info(c: &Context<'_>, s: &mut Sink) {
     for f in composite(c) {
         if matches!(cmap_name(f), Some("Identity-H" | "Identity-V")) {
             s.pass();
@@ -247,7 +247,7 @@ fn cid_system_info(c: &Context<'_>, s: &mut Sink) {
     }
 }
 
-fn cid_to_gid_map(c: &Context<'_>, s: &mut Sink) {
+pub(super) fn cid_to_gid_map(c: &Context<'_>, s: &mut Sink) {
     for f in composite(c) {
         let Some(d) = &f.descendant else { continue };
         if d.subtype.as_deref() == Some("CIDFontType2") && d.embedded.is_some() {
@@ -262,7 +262,7 @@ fn cid_to_gid_map(c: &Context<'_>, s: &mut Sink) {
     }
 }
 
-fn cmap_embedded(c: &Context<'_>, s: &mut Sink) {
+pub(super) fn cmap_embedded(c: &Context<'_>, s: &mut Sink) {
     for f in composite(c) {
         let ok = match &f.encoding {
             FontEncoding::Named(n) => PREDEFINED_CMAPS.contains(&n.as_str()),
@@ -281,7 +281,7 @@ fn cmap_embedded(c: &Context<'_>, s: &mut Sink) {
     }
 }
 
-fn embedded(c: &Context<'_>, s: &mut Sink) {
+pub(super) fn embedded(c: &Context<'_>, s: &mut Sink) {
     for f in &c.content.fonts {
         let rendered = f.usage.codes > f.usage.invisible_codes;
         if !rendered || f.subtype.as_deref() == Some("Type3") {
@@ -297,7 +297,7 @@ fn is_truetype(f: &FontInfo) -> bool {
     f.subtype.as_deref() == Some("TrueType")
 }
 
-fn truetype_encoding(c: &Context<'_>, s: &mut Sink) {
+pub(super) fn truetype_encoding(c: &Context<'_>, s: &mut Sink) {
     for f in c
         .content
         .fonts
@@ -322,7 +322,7 @@ fn truetype_encoding(c: &Context<'_>, s: &mut Sink) {
     }
 }
 
-fn symbolic_truetype_encoding(c: &Context<'_>, s: &mut Sink) {
+pub(super) fn symbolic_truetype_encoding(c: &Context<'_>, s: &mut Sink) {
     for f in c
         .content
         .fonts
@@ -338,7 +338,7 @@ fn symbolic_truetype_encoding(c: &Context<'_>, s: &mut Sink) {
     }
 }
 
-fn unicode(c: &Context<'_>, s: &mut Sink) {
+pub(super) fn unicode(c: &Context<'_>, s: &mut Sink) {
     for f in c.content.fonts.iter().filter(|f| f.usage.glyphs > 0) {
         s.check(f.usage.unmapped_glyphs == 0, || {
             found(
@@ -352,7 +352,7 @@ fn unicode(c: &Context<'_>, s: &mut Sink) {
     }
 }
 
-fn notdef(c: &Context<'_>, s: &mut Sink) {
+pub(super) fn notdef(c: &Context<'_>, s: &mut Sink) {
     for f in c.content.fonts.iter().filter(|f| f.usage.glyphs > 0) {
         s.check(f.usage.notdef_glyphs == 0, || {
             found(
@@ -363,7 +363,7 @@ fn notdef(c: &Context<'_>, s: &mut Sink) {
     }
 }
 
-fn cmap_wmode(c: &Context<'_>, s: &mut Sink) {
+pub(super) fn cmap_wmode(c: &Context<'_>, s: &mut Sink) {
     for f in composite(c) {
         if let FontEncoding::CMapStream {
             dict_wmode,
@@ -384,7 +384,7 @@ fn cmap_wmode(c: &Context<'_>, s: &mut Sink) {
     }
 }
 
-fn cmap_use(c: &Context<'_>, s: &mut Sink) {
+pub(super) fn cmap_use(c: &Context<'_>, s: &mut Sink) {
     for f in composite(c) {
         if let FontEncoding::CMapStream {
             use_cmap,
@@ -404,7 +404,7 @@ fn cmap_use(c: &Context<'_>, s: &mut Sink) {
     }
 }
 
-fn widths(c: &Context<'_>, s: &mut Sink) {
+pub(super) fn widths(c: &Context<'_>, s: &mut Sink) {
     for f in c
         .content
         .fonts
@@ -438,7 +438,7 @@ fn truetype_programs<'a>(
         .filter_map(|f| Some((f, f.program()?.cmap_subtables.as_deref()?)))
 }
 
-fn nonsymbolic_cmap(c: &Context<'_>, s: &mut Sink) {
+pub(super) fn nonsymbolic_cmap(c: &Context<'_>, s: &mut Sink) {
     for (f, tables) in truetype_programs(c, false) {
         let has30 = tables.contains(&(3, 0));
         let ok = if has30 {
@@ -455,7 +455,7 @@ fn nonsymbolic_cmap(c: &Context<'_>, s: &mut Sink) {
     }
 }
 
-fn symbolic_cmap(c: &Context<'_>, s: &mut Sink) {
+pub(super) fn symbolic_cmap(c: &Context<'_>, s: &mut Sink) {
     for (f, tables) in truetype_programs(c, true) {
         s.check(tables.len() == 1 || tables.contains(&(3, 0)), || {
             found(
@@ -466,7 +466,7 @@ fn symbolic_cmap(c: &Context<'_>, s: &mut Sink) {
     }
 }
 
-fn unicode_values(c: &Context<'_>, s: &mut Sink) {
+pub(super) fn unicode_values(c: &Context<'_>, s: &mut Sink) {
     for f in c
         .content
         .fonts
@@ -529,7 +529,7 @@ fn cid_set(c: &Context<'_>, s: &mut Sink) {
     }
 }
 
-fn glyphs_present(c: &Context<'_>, s: &mut Sink) {
+pub(super) fn glyphs_present(c: &Context<'_>, s: &mut Sink) {
     for f in c
         .content
         .fonts

@@ -26,7 +26,7 @@ use hayro_syntax::page::{Page, Resources};
 use crate::diagnostic::{Diagnostic, DiagnosticCode as Code};
 use crate::fonts::{FontCodec, FontInfo, FontKey, WidthCheck, read_font};
 use crate::objref::ObjRef;
-use crate::text::decode_text_string;
+use crate::text::{decode_text_string, has_private_use};
 
 const MAX_FORM_DEPTH: usize = 32;
 /// How many text-showing operators ahead a glyph run may match (skipping hidden ones).
@@ -56,6 +56,9 @@ pub struct ContentStats {
     pub images: usize,
     /// Glyphs inside marked content whose property list declares a `Lang`.
     pub glyphs_with_lang: usize,
+    /// Glyphs that map to the private use area of Unicode, outside marked content whose
+    /// property list has `ActualText` or `Alt`.
+    pub private_use_glyphs: usize,
 }
 
 impl ContentStats {
@@ -153,6 +156,8 @@ pub struct SpanText {
     /// The innermost enclosing MCID (including this sequence's own), to find the
     /// structure element whose language applies.
     pub mcid: Option<(ContentStream, i64)>,
+    /// Whether the value has characters of the private use area of Unicode.
+    pub private_use: bool,
 }
 
 /// A marked-content sequence as seen by the operator walk.
@@ -433,6 +438,8 @@ struct Open {
     mcid: Option<i64>,
     stream: ContentStream,
     has_lang: bool,
+    /// Whether its property list has `ActualText` or `Alt`.
+    replaced: bool,
 }
 
 /// Where drawn content goes.
@@ -551,6 +558,7 @@ impl<'a> Device<'a> for Classifier<'_> {
 
         let target = self.target();
         let in_lang = self.stack.iter().any(|o| o.has_lang);
+        let replaced = self.stack.iter().any(|o| o.replaced);
         let stats = stats_of(&mut self.content, target);
         for glyph in run.glyphs() {
             stats.glyphs += 1;
@@ -566,6 +574,9 @@ impl<'a> Device<'a> for Classifier<'_> {
             match &unicode {
                 Some(s) => stats.text.push_str(s),
                 None => stats.unmapped_glyphs += 1,
+            }
+            if !replaced && unicode.as_deref().is_some_and(has_private_use) {
+                stats.private_use_glyphs += 1;
             }
             if let Some(i) = font {
                 let width_mismatch = match (&self.fonts.widths[i], &**glyph) {
@@ -668,6 +679,9 @@ impl<'a> Device<'a> for Classifier<'_> {
                         has_lang: lang.is_some(),
                         inherits_lang,
                         mcid: enclosing_mcid,
+                        private_use: p
+                            .get::<hayro_syntax::object::String<'_>>(key.as_bytes())
+                            .is_some_and(|s| has_private_use(&decode_text_string(s.as_bytes()))),
                     });
                 }
             }
@@ -677,6 +691,8 @@ impl<'a> Device<'a> for Classifier<'_> {
             mcid,
             stream,
             has_lang: lang.is_some(),
+            replaced: properties
+                .is_some_and(|p| p.contains_key(b"ActualText") || p.contains_key(b"Alt")),
         });
     }
 

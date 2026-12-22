@@ -154,14 +154,14 @@ pub(super) fn rules() -> Vec<Rule> {
     ]
 }
 
-fn each(tree: &StructTree) -> impl Iterator<Item = (ElemId, &StructElem)> {
+pub(super) fn each(tree: &StructTree) -> impl Iterator<Item = (ElemId, &StructElem)> {
     tree.elements
         .iter()
         .enumerate()
         .map(|(i, e)| (ElemId(i), e))
 }
 
-fn finding(tree: &StructTree, id: ElemId, message: String) -> Finding {
+pub(super) fn finding(tree: &StructTree, id: ElemId, message: String) -> Finding {
     let e = tree.elem(id);
     let mut f = Finding::new(message).object(e.obj).path(tree.path(id));
     if let Some(page) = e.page {
@@ -177,7 +177,7 @@ const TRANSPARENT: &str = "NonStruct";
 /// Bound on nested NonStruct elements followed, against malformed (cyclic) trees.
 const MAX_TRANSPARENT_DEPTH: usize = 32;
 
-fn kid_types(tree: &StructTree, e: &StructElem) -> Vec<String> {
+pub(super) fn kid_types(tree: &StructTree, e: &StructElem) -> Vec<String> {
     fn collect(tree: &StructTree, e: &StructElem, depth: usize, out: &mut Vec<String>) {
         for k in &e.kids {
             let StructKid::Elem(id) = k else { continue };
@@ -198,7 +198,7 @@ fn kid_types(tree: &StructTree, e: &StructElem) -> Vec<String> {
     out
 }
 
-fn parent_type(tree: &StructTree, e: &StructElem) -> Option<String> {
+pub(super) fn parent_type(tree: &StructTree, e: &StructElem) -> Option<String> {
     let mut parent = e.parent;
     for _ in 0..MAX_TRANSPARENT_DEPTH {
         let p = tree.elem(parent?);
@@ -210,7 +210,7 @@ fn parent_type(tree: &StructTree, e: &StructElem) -> Option<String> {
     None
 }
 
-fn of_type<'t>(
+pub(super) fn of_type<'t>(
     tree: &'t StructTree,
     ty: &'static str,
 ) -> impl Iterator<Item = (ElemId, &'t StructElem)> {
@@ -460,7 +460,7 @@ fn remapped_standard(c: &Context<'_>, s: &mut Sink) {
     }
 }
 
-fn parent_entry(c: &Context<'_>, s: &mut Sink) {
+pub(super) fn parent_entry(c: &Context<'_>, s: &mut Sink) {
     let Some(tree) = &c.tree else { return };
     for (id, e) in each(tree) {
         s.check(e.has_parent_entry, || {
@@ -469,7 +469,7 @@ fn parent_entry(c: &Context<'_>, s: &mut Sink) {
     }
 }
 
-fn figure_alt(c: &Context<'_>, s: &mut Sink) {
+pub(super) fn figure_alt(c: &Context<'_>, s: &mut Sink) {
     let Some(tree) = &c.tree else { return };
     for (id, e) in of_type(tree, "Figure") {
         // An Alt of only white space describes nothing; PAC rejects it too.
