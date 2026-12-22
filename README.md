@@ -27,6 +27,17 @@ Measure the checker against the PDF/UA-1 section of the
 cargo run --release -p a11y-pdf-check --example corpus -- path/to/veraPDF-corpus/PDF_UA-1
 ```
 
+## PDF/A
+
+`a11y-pdf render --pdf-a 2a` writes a file that is PDF/A (for archiving) as well as
+PDF/UA-1. Levels: 2a, 2b, 2u, 3a, 3b and 3u (attachments, which PDF/A-3 allows, cannot be
+added yet). When the document cannot be PDF/A, the reasons are reported and nothing is
+written.
+
+PDF/A needs a date: `--date`, or else `SOURCE_DATE_EPOCH`, or else now. In the library,
+`RenderOptions::pdf_a` and `RenderOptions::date` (the library never reads the clock).
+CI checks the output with [veraPDF](https://verapdf.org/).
+
 ## Scripts
 
 `a11y-pdf render --scripts` runs the document's JavaScript before styling and layout,

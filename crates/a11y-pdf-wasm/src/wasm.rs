@@ -129,7 +129,10 @@ pub unsafe extern "C" fn a11y_render(
     };
     OUTPUT.with(|o| o.borrow_mut().clear());
     MISSING.with(|m| m.borrow_mut().clear());
-    let options: Options = match serde_json::from_slice(options) {
+    let parsed = serde_json::from_slice::<Options>(options)
+        .map_err(|e| e.to_string())
+        .and_then(|o| o.archival().map(|a| (o, a)));
+    let (options, (pdf_a, date)) = match parsed {
         Ok(o) => o,
         Err(e) => {
             set_report(serde_json::json!({ "error": format!("options: {e}") }).to_string());
@@ -150,6 +153,8 @@ pub unsafe extern "C" fn a11y_render(
         fonts: Some(FONTS.with(|f| f.borrow().clone())),
         scripts: options.scripts,
         script_options,
+        pdf_a,
+        date,
     };
     match render_html(&html, &render) {
         Ok(out) => {

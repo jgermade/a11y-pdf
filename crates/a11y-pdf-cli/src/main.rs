@@ -2,13 +2,14 @@
 //!
 //! Exit codes of `check`: 0 when no rule fails, 1 when at least one rule fails, 2 when the
 //! file cannot be read. Exit codes of `render`: 0 when a PDF/UA-1 file was written, 1 when the
-//! document has accessibility errors (no file is written unless `--allow-inaccessible`),
-//! 2 when it cannot be rendered or written.
+//! document has accessibility errors (no file is written unless `--allow-inaccessible`) or
+//! cannot be the PDF/A asked for with `--pdf-a` (no file is written), 2 when it cannot be rendered or written.
 
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use a11y_pdf_render::archival::{Date, PdfA};
 use a11y_pdf_render::pdf::{RenderOptions, render_html};
 use a11y_pdf_render::tagging::Severity;
 use clap::{Parser, Subcommand, ValueEnum};
@@ -49,8 +50,9 @@ enum Command {
     /// `--root`, only files inside that directory load. Accessibility errors of the
     /// document (no title, no language, images without alternative text, skipped heading
     /// levels) are reported, and no file is written unless `--allow-inaccessible` is
-    /// given. Exit codes: 0 when a PDF/UA-1 file was written, 1 when the document has
-    /// accessibility errors, 2 when it cannot be rendered or written.
+    /// given. With `--pdf-a`, the file is PDF/A too, or it is not written. Exit codes: 0
+    /// when a PDF/UA-1 file was written, 1 when the document has accessibility errors or
+    /// cannot be PDF/A, 2 when it cannot be rendered or written.
     Render {
         /// HTML file to render.
         input: PathBuf,
@@ -71,6 +73,14 @@ enum Command {
         /// network; external scripts load like the other resources). Off by default.
         #[arg(long)]
         scripts: bool,
+        /// Write PDF/A (archiving) as well as PDF/UA-1: 2a, 2b, 2u, 3a, 3b or 3u.
+        #[arg(long, value_name = "LEVEL")]
+        pdf_a: Option<PdfA>,
+        /// Creation date of the document: `2026-12-22` or `2026-12-22T10:30:00Z`. With
+        /// `--pdf-a`, the default is `SOURCE_DATE_EPOCH`, or else now; without it, the
+        /// document has no date.
+        #[arg(long)]
+        date: Option<Date>,
         /// Report format, on standard output.
         #[arg(short, long, value_enum, default_value_t = Format::Text)]
         format: Format,
@@ -178,7 +188,27 @@ struct RenderArgs<'a> {
     base: Option<&'a Path>,
     root: Option<&'a Path>,
     scripts: bool,
+    pdf_a: Option<PdfA>,
+    date: Option<Date>,
     format: Format,
+}
+
+/// The date of a PDF/A document without `--date`: `SOURCE_DATE_EPOCH` (seconds since the
+/// Unix epoch, for reproducible builds) when set, or else now.
+fn default_date(source_date_epoch: Option<&str>) -> Result<Date, String> {
+    let seconds = match source_date_epoch {
+        Some(s) => s.trim().parse().ok(),
+        None => std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .and_then(|d| i64::try_from(d.as_secs()).ok()),
+    };
+    seconds.and_then(Date::from_unix).ok_or_else(|| {
+        source_date_epoch.map_or_else(
+            || "the clock has no valid date (use --date)".to_owned(),
+            |s| format!("invalid SOURCE_DATE_EPOCH `{s}`"),
+        )
+    })
 }
 
 fn render(args: &RenderArgs) -> ExitCode {
@@ -202,10 +232,23 @@ fn render(args: &RenderArgs) -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    let date = if args.date.is_none() && args.pdf_a.is_some() {
+        match default_date(std::env::var("SOURCE_DATE_EPOCH").ok().as_deref()) {
+            Ok(date) => Some(date),
+            Err(e) => {
+                eprintln!("a11y-pdf: {e}");
+                return ExitCode::from(2);
+            }
+        }
+    } else {
+        args.date
+    };
     let load = |url: &str| load_local(&base, root.as_deref(), url);
     let options = RenderOptions {
         load: Some(&load),
         scripts: args.scripts,
+        pdf_a: args.pdf_a,
+        date,
         ..RenderOptions::default()
     };
     let out = match render_html(&html, &options) {
@@ -215,7 +258,9 @@ fn render(args: &RenderArgs) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let write = out.pdf_ua || args.allow_inaccessible;
+    let accessible = out.pdf_ua || args.allow_inaccessible;
+    let archival = out.pdf_a == args.pdf_a;
+    let write = accessible && archival;
     if write && let Err(e) = std::fs::write(args.output, &out.pdf) {
         eprintln!("a11y-pdf: cannot write {}: {e}", args.output.display());
         return ExitCode::from(2);
@@ -231,17 +276,28 @@ fn render(args: &RenderArgs) -> ExitCode {
                     issue.message
                 );
             }
+            for issue in &out.archival_issues {
+                eprintln!("  error [PDF/A] {issue}");
+            }
             if write {
-                let conformance = if out.pdf_ua {
-                    "PDF/UA-1"
+                let mut conformance = if out.pdf_ua {
+                    "PDF/UA-1".to_owned()
                 } else {
-                    "tagged, not PDF/UA-1"
+                    "tagged, not PDF/UA-1".to_owned()
                 };
+                if let Some(a) = out.pdf_a {
+                    conformance += &format!(", {a}");
+                }
                 eprintln!(
                     "a11y-pdf: wrote {} ({conformance}, {} pages, {} bytes)",
                     args.output.display(),
                     out.pages,
                     out.pdf.len()
+                );
+            } else if let (false, Some(a)) = (archival, args.pdf_a) {
+                eprintln!(
+                    "a11y-pdf: {} cannot be {a} because of the errors above; nothing written",
+                    input.display()
                 );
             } else {
                 eprintln!(
@@ -264,7 +320,7 @@ fn render(args: &RenderArgs) -> ExitCode {
             }
         }
     }
-    if out.pdf_ua {
+    if out.pdf_ua && archival {
         ExitCode::SUCCESS
     } else {
         ExitCode::from(1)
@@ -300,9 +356,11 @@ fn render_report(out: &a11y_pdf_render::pdf::RenderOutput, written: bool) -> Str
     let report = serde_json::json!({
         "written": written,
         "pdf_ua": out.pdf_ua,
+        "pdf_a": out.pdf_a.map(PdfA::level),
         "pages": out.pages,
         "bytes": out.pdf.len(),
         "issues": issues,
+        "archival_issues": out.archival_issues,
         "missing_glyphs": out.missing_glyphs.iter().collect::<String>(),
         "unloaded_stylesheets": out.unloaded_stylesheets,
         "unloaded_images": out.unloaded_images,
@@ -342,6 +400,8 @@ fn main() -> ExitCode {
             base,
             root,
             scripts,
+            pdf_a,
+            date,
             format,
         } => render(&RenderArgs {
             input: &input,
@@ -350,6 +410,8 @@ fn main() -> ExitCode {
             base: base.as_deref(),
             root: root.as_deref(),
             scripts,
+            pdf_a,
+            date,
             format,
         }),
     }
@@ -363,6 +425,16 @@ mod tests {
     #[test]
     fn cli_definition_is_valid() {
         Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn dates_of_archived_documents() {
+        assert_eq!(
+            default_date(Some("1798761599")),
+            Ok("2026-12-31T23:59:59Z".parse().unwrap())
+        );
+        assert!(default_date(None).is_ok());
+        assert!(default_date(Some("yesterday")).is_err());
     }
 
     #[test]

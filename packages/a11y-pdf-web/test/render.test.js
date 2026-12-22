@@ -103,3 +103,24 @@ test("renders one at a time when called concurrently", async () => {
   );
   for (const { report } of results) assert.equal(report.pdfUa, true);
 });
+
+test("writes PDF/A", async () => {
+  const text = (pdf) => new TextDecoder("latin1").decode(pdf);
+  const html = doc("<h1>Archived</h1>");
+  const dated = { pdfA: "2a", date: "2026-12-22T10:30:00Z" };
+  const { pdf, report } = await renderer.render(html, dated);
+  assert.equal(report.pdfA, "2a", report.archivalIssues.join("\n"));
+  assert.deepEqual(report.archivalIssues, []);
+  assert.equal(report.pdfUa, true);
+  assert.ok(text(pdf).includes("<pdfaid:part>2<"));
+  assert.deepEqual((await renderer.render(html, dated)).pdf, pdf, "same input, same file");
+  const asDate = { pdfA: "2a", date: new Date("2026-12-22T10:30:00Z") };
+  assert.deepEqual((await renderer.render(html, asDate)).pdf, pdf);
+  // The current date by default, only for PDF/A.
+  assert.equal((await renderer.render(html, { pdfA: "3u" })).report.pdfA, "3u");
+  const plain = await renderer.render(html);
+  assert.equal(plain.report.pdfA, null);
+  assert.ok(!text(plain.pdf).includes("CreationDate"));
+  await assert.rejects(renderer.render(html, { pdfA: "1a" }), TypeError);
+  await assert.rejects(renderer.render(html, { date: "yesterday" }), TypeError);
+});

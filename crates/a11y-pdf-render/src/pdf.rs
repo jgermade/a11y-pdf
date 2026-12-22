@@ -12,7 +12,7 @@ use std::num::NonZeroU32;
 use std::sync::Arc;
 
 use krilla::color::rgb;
-use krilla::configure::{Accessibility, ConfigurationBuilder, ValidationError};
+use krilla::configure::{Accessibility, ConfigurationBuilder, ValidationError, Validators};
 use krilla::error::KrillaError;
 use krilla::geom::{PathBuilder, Point, Rect as KRect, Size, Transform};
 use krilla::image::Image;
@@ -26,6 +26,7 @@ use krilla::text::{Font, GlyphId, KrillaGlyph};
 use krilla::{Data, Document, SerializeSettings};
 use krilla_svg::{SurfaceExt, SvgSettings};
 
+use crate::archival::{Date, PdfA, archival_issue};
 use crate::boxes::{BoxId, BoxKind, BoxTree, Replaced, inline_svg_key};
 use crate::layout::{
     Fragment, FragmentKind, LayoutOptions, PagedLayout, border_widths, layout_document,
@@ -53,6 +54,10 @@ pub struct PdfOptions<'a> {
     pub images: Option<&'a HashMap<String, LoadedImage>>,
     /// Write PDF/UA-1 when the document has no accessibility errors.
     pub pdf_ua: bool,
+    /// Write this PDF/A level, when the document can be written as PDF/A.
+    pub pdf_a: Option<PdfA>,
+    /// The creation date. PDF/A needs one.
+    pub date: Option<Date>,
 }
 
 /// A written PDF.
@@ -62,15 +67,20 @@ pub struct PdfOutput {
     pub pdf: Vec<u8>,
     /// Whether it was written (and validated) as PDF/UA-1.
     pub pdf_ua: bool,
+    /// The PDF/A level it was written (and validated) as.
+    pub pdf_a: Option<PdfA>,
     /// Accessibility problems of the document.
     pub issues: Vec<AccessibilityIssue>,
+    /// Why it was not written as PDF/A, when that was asked for.
+    pub archival_issues: Vec<String>,
 }
 
 /// Writes a laid-out document as tagged PDF.
 ///
 /// With [`PdfOptions::pdf_ua`], a document without accessibility errors is written as
-/// PDF/UA-1; when `krilla`'s validator still rejects it, the PDF is written again without
-/// PDF/UA-1 and the reasons are added to the issues.
+/// PDF/UA-1, and with [`PdfOptions::pdf_a`] as PDF/A. When `krilla`'s validator rejects
+/// it, the PDF is written again without the standard that failed (the other one is kept)
+/// and the reasons are reported.
 pub fn write_pdf(
     doc: &StyledDocument,
     tree: &BoxTree,
@@ -86,18 +96,42 @@ fn write_pdf_in(
     layout: &PagedLayout,
     options: &PdfOptions,
 ) -> Result<PdfOutput, String> {
-    match write(doc, tree, layout, options, options.pdf_ua) {
-        Ok(out) => Ok(out),
-        Err(KrillaError::Validation(errors)) => {
-            let mut out = write(doc, tree, layout, options, false).map_err(describe_error)?;
-            for issue in errors.iter().map(|(e, _)| validation_issue(e)) {
-                if !out.issues.contains(&issue) {
-                    out.issues.push(issue);
+    let (mut pdf_ua, mut pdf_a) = (options.pdf_ua, options.pdf_a);
+    let mut rejected = Vec::new();
+    // Each round drops at least one standard: at most three.
+    loop {
+        match write(doc, tree, layout, options, pdf_ua, pdf_a) {
+            Ok(mut out) => {
+                for (e, by) in &rejected {
+                    report_rejection(&mut out, e, *by);
                 }
+                return Ok(out);
             }
-            Ok(out)
+            Err(KrillaError::Validation(errors)) if pdf_ua || pdf_a.is_some() => {
+                pdf_ua &= !errors.iter().any(|(_, by)| by.accessibility().is_some());
+                if errors.iter().any(|(_, by)| by.archival().is_some()) {
+                    pdf_a = None;
+                }
+                rejected.extend(errors);
+            }
+            Err(e) => return Err(describe_error(e)),
         }
-        Err(e) => Err(describe_error(e)),
+    }
+}
+
+/// Adds a validation error to the issues of the standards that do not allow it.
+fn report_rejection(out: &mut PdfOutput, e: &ValidationError, by: Validators) {
+    if by.accessibility().is_some() {
+        let issue = validation_issue(e);
+        if !out.issues.contains(&issue) {
+            out.issues.push(issue);
+        }
+    }
+    if by.archival().is_some() {
+        let issue = archival_issue(e);
+        if !out.archival_issues.contains(&issue) {
+            out.archival_issues.push(issue);
+        }
     }
 }
 
@@ -149,6 +183,7 @@ fn write(
     layout: &PagedLayout,
     options: &PdfOptions,
     pdf_ua: bool,
+    pdf_a: Option<PdfA>,
 ) -> Result<PdfOutput, KrillaError> {
     let mut tagger = Tagger::new(doc, tree, layout);
     let pdf_ua = pdf_ua && !tagger.issues.iter().any(|i| i.severity == Severity::Error);
@@ -156,12 +191,16 @@ fn write(
         enable_tagging: true,
         ..SerializeSettings::default()
     };
+    let mut configuration = ConfigurationBuilder::new();
     if pdf_ua {
-        settings.configuration = ConfigurationBuilder::new()
-            .with_accessibility_validator(Accessibility::UA1)
-            .finish()
-            .expect("PDF/UA-1 alone is a valid configuration");
+        configuration = configuration.with_accessibility_validator(Accessibility::UA1);
     }
+    if let Some(a) = pdf_a {
+        configuration = configuration.with_archival_validator(a.validator());
+    }
+    settings.configuration = configuration
+        .finish()
+        .expect("PDF/UA-1, PDF/A-2 and PDF/A-3 are all PDF 1.7");
     let mut document = Document::new_with(settings);
     let mut painter = Painter {
         tree,
@@ -254,14 +293,16 @@ fn write(
         }
         pdf_page.finish();
     }
-    document.set_metadata(metadata(doc, tagger.lang()));
+    document.set_metadata(metadata(doc, tagger.lang(), options.date));
     document.set_outline(tagger.outline());
     document.set_tag_tree(tagger.tag_tree());
     let pdf = document.finish()?;
     Ok(PdfOutput {
         pdf,
         pdf_ua,
+        pdf_a,
         issues: tagger.issues,
+        archival_issues: Vec::new(),
     })
 }
 
@@ -406,8 +447,8 @@ fn paint_page_box(
     surface.end_tagged();
 }
 
-/// The document title (`<title>`) and language (`lang` of the root element).
-fn metadata(doc: &StyledDocument, lang: Option<&str>) -> Metadata {
+/// The document title (`<title>`), language (`lang` of the root element) and date.
+fn metadata(doc: &StyledDocument, lang: Option<&str>, date: Option<Date>) -> Metadata {
     let d = &doc.document;
     let mut m = Metadata::new().producer("a11y-pdf".to_owned());
     if let Some(title) = d.find_html("title") {
@@ -419,6 +460,9 @@ fn metadata(doc: &StyledDocument, lang: Option<&str>) -> Metadata {
     }
     if let Some(lang) = lang {
         m = m.language(lang.to_owned());
+    }
+    if let Some(date) = date {
+        m = m.creation_date(date.to_krilla());
     }
     m
 }
@@ -2039,6 +2083,10 @@ pub struct RenderOptions<'a> {
     /// Limits for the scripts, and the clock they are measured with.
     #[cfg(feature = "scripts")]
     pub script_options: crate::script::ScriptOptions,
+    /// Also write this PDF/A level. [`RenderOutput::pdf_a`] says whether it was possible.
+    pub pdf_a: Option<PdfA>,
+    /// The creation date, written when given. PDF/A needs one.
+    pub date: Option<Date>,
 }
 
 /// What [`render_html`] produced and what it could not use.
@@ -2058,8 +2106,12 @@ pub struct RenderOutput {
     pub unloaded_stylesheets: Vec<String>,
     /// Whether the PDF was written (and validated) as PDF/UA-1.
     pub pdf_ua: bool,
+    /// The PDF/A level the PDF was written (and validated) as.
+    pub pdf_a: Option<PdfA>,
     /// Accessibility problems of the document.
     pub accessibility: Vec<AccessibilityIssue>,
+    /// Why the PDF is not PDF/A, when that was asked for.
+    pub archival_issues: Vec<String>,
     /// Uncaught exceptions and other problems of the document's scripts, when they
     /// were run.
     pub script_errors: Vec<String>,
@@ -2122,6 +2174,8 @@ fn render_html_in(html: &str, options: &RenderOptions) -> Result<RenderOutput, S
     let mut fonts = options.fonts.clone().unwrap_or_default();
     let font_faces = fonts.add_font_faces(&doc.font_faces, &load);
 
+    // PDF/A does not allow images to ask for smoothing when they are enlarged.
+    let smooth = options.pdf_a.is_none();
     // Decode every image once: their sizes are needed by layout.
     let mut images = HashMap::new();
     let mut unloaded_images = Vec::new();
@@ -2146,7 +2200,7 @@ fn render_html_in(html: &str, options: &RenderOptions) -> Result<RenderOutput, S
         if !images.contains_key(&src) && !unloaded_images.contains(&src) {
             let decoded = match crate::style::properties::parse_gradient_url(&src) {
                 Some(g) => Some(LoadedImage::Gradient(g)),
-                None => load(&src).and_then(|d| decode_image_with(d, &fonts)),
+                None => load(&src).and_then(|d| decode_image_with(d, &fonts, smooth)),
             };
             match decoded {
                 Some(image) => {
@@ -2210,12 +2264,16 @@ fn render_html_in(html: &str, options: &RenderOptions) -> Result<RenderOutput, S
         &PdfOptions {
             images: Some(&images),
             pdf_ua: true,
+            pdf_a: options.pdf_a,
+            date: options.date,
         },
     )?;
     Ok(RenderOutput {
         pdf: out.pdf,
         pdf_ua: out.pdf_ua,
+        pdf_a: out.pdf_a,
         accessibility: out.issues,
+        archival_issues: out.archival_issues,
         pages: layout.pages.len(),
         missing_glyphs,
         fonts: font_faces,
@@ -2264,11 +2322,12 @@ fn margin_box_images(doc: &StyledDocument) -> Vec<String> {
 /// fonts).
 pub fn decode_image(data: Vec<u8>) -> Option<LoadedImage> {
     static BUNDLED: std::sync::OnceLock<FontDb> = std::sync::OnceLock::new();
-    decode_image_with(data, BUNDLED.get_or_init(FontDb::new))
+    decode_image_with(data, BUNDLED.get_or_init(FontDb::new), true)
 }
 
-/// [`decode_image`], with text in SVG drawn with `fonts`.
-fn decode_image_with(data: Vec<u8>, fonts: &FontDb) -> Option<LoadedImage> {
+/// [`decode_image`], with text in SVG drawn with `fonts`; `smooth` images are interpolated
+/// when they are enlarged.
+fn decode_image_with(data: Vec<u8>, fonts: &FontDb, smooth: bool) -> Option<LoadedImage> {
     if is_svg(&data) {
         return decode_svg(&data, fonts.svg_fonts()).map(LoadedImage::Svg);
     }
@@ -2281,10 +2340,10 @@ fn decode_image_with(data: Vec<u8>, fonts: &FontDb) -> Option<LoadedImage> {
     };
     let data = Data::from(data);
     match kind {
-        0 => Image::from_png(data, true),
-        1 => Image::from_jpeg(data, true),
-        2 => Image::from_gif(data, true),
-        _ => Image::from_webp(data, true),
+        0 => Image::from_png(data, smooth),
+        1 => Image::from_jpeg(data, smooth),
+        2 => Image::from_gif(data, smooth),
+        _ => Image::from_webp(data, smooth),
     }
     .ok()
     .map(LoadedImage::Raster)

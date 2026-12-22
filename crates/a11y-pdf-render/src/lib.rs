@@ -4,9 +4,10 @@
 //! `ROADMAP/2026-12-02/renderer-scope.md`). This crate currently holds the HTML parser
 //! ([`dom`]), the CSS parser ([`css`]), the style system ([`style`]), the box tree
 //! ([`boxes`]), text shaping and line breaking ([`text`]), paginated layout ([`layout`]),
-//! the structure tree and accessibility diagnostics ([`tagging`]) and PDF/UA-1 output
-//! ([`pdf`]).
+//! the structure tree and accessibility diagnostics ([`tagging`]), PDF/UA-1 output
+//! ([`pdf`]) and PDF/A ([`archival`]).
 
+pub mod archival;
 pub mod boxes;
 pub mod css;
 pub mod dom;
