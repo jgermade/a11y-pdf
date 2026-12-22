@@ -12,7 +12,7 @@ The owner decided on 2026-12-22 to keep one job per package.
 to, it can use `@a11y-pdf/checker` through an adapter of its own.
 
 A native `@a11y-pdf/render` is not worth its cost for speed alone: with the WebAssembly
-module built for speed, long documents took 6% to 13% longer than natively (see
+module built for speed, a report of 121 pages takes 15% longer than natively (see
 `RECORD/2026-12-22.packages.WIP.md`), and it needs a binary for each platform. Reasons to
 make it would be the fonts of the system, or loading resources in one pass.
 
