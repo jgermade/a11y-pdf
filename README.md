@@ -166,6 +166,9 @@ module for browsers (main thread or a worker) and Node, with types. It loads the
 on the first render instead of bundling them, and fetches the resources a document
 links to between renders. Not published yet.
 
+[`packages/checker`](packages/checker/README.md) is `@a11y-pdf/checker`: only the checker, for
+any PDF, in browsers and Node. It needs no fonts and no scripts engine. Not published yet.
+
 `tools/wasm-check` is a minimal module around the renderer, without `wasm-bindgen`, and
 a Node runner:
 

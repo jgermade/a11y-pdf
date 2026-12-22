@@ -1,0 +1,31 @@
+{
+  "name": "@a11y-pdf/checker",
+  "version": "0.2.1",
+  "private": true,
+  "publishConfig": {
+    "access": "public"
+  },
+  "description": "Checks the accessibility of PDF files (PDF/UA-1 and PDF/UA-2), in the browser and in Node",
+  "license": "MIT",
+  "repository": "github:jgermade/a11y-pdf",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "default": "./index.js"
+    },
+    "./a11y_pdf_checker.wasm": "./a11y_pdf_checker.wasm"
+  },
+  "files": [
+    "index.js",
+    "index.d.ts",
+    "a11y_pdf_checker.wasm"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "build": "./build.sh",
+    "test": "node --test test/*.test.js"
+  }
+}

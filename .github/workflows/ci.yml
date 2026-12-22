@@ -34,6 +34,10 @@ jobs:
       - run: packages/render-wasm/build.sh
       - run: npm test
         working-directory: packages/render-wasm
+      # The checker package; its tests compare it with the native checker.
+      - run: packages/checker/build.sh
+      - run: npm test
+        working-directory: packages/checker
 
   wpt:
     runs-on: ubuntu-latest
