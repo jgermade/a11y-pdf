@@ -469,6 +469,16 @@ keywords! {
 }
 
 keywords! {
+    /// `appearance`: whether controls are drawn as such. Every other value is `auto`.
+    Appearance {
+        /// `none`.
+        None = "none",
+        /// `auto`.
+        Auto = "auto" | "textfield" | "menulist-button" | "searchfield" | "textarea" | "checkbox" | "radio" | "menulist" | "listbox" | "meter" | "progress-bar" | "button",
+    }
+}
+
+keywords! {
     /// `box-decoration-break`.
     BoxDecorationBreak {
         /// `slice`.
@@ -2257,6 +2267,7 @@ longhands! {
     "column-wrap" => column_wrap: ColumnWrap = ColumnWrap::Auto, false, ColumnWrap::parse;
     "column-fill" => column_fill: ColumnFill = ColumnFill::Balance, false, ColumnFill::parse;
     "column-span" => column_span: ColumnSpan = ColumnSpan::None, false, ColumnSpan::parse;
+    "appearance" => appearance: Appearance = Appearance::None, false, Appearance::parse;
     "box-decoration-break" => box_decoration_break: BoxDecorationBreak = BoxDecorationBreak::Slice, false, BoxDecorationBreak::parse;
     "outline-width" => outline_width: f32 = 3.0, false, border_width;
     "outline-style" => outline_style: BorderStyle = BorderStyle::None, false, |i: &mut Parser, _c: &ComputeContext| {

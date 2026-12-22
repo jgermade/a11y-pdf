@@ -338,3 +338,23 @@ fn content_with_an_image_replaces_an_element() {
         .collect();
     assert_eq!(texts, ["kept"]);
 }
+
+#[test]
+fn form_controls() {
+    let dump = boxes(
+        "<input value=a><input type=password value=abc><input type=checkbox>\
+         <input type=checkbox style='appearance: none'><select><option>x<option selected>y</select>\
+         <textarea placeholder=p></textarea>",
+    );
+    for shown in [
+        "\"a\"",
+        "\"\u{2022}\u{2022}\u{2022}\"",
+        "Replaced",
+        "\"y\"",
+        "\"p\"",
+    ] {
+        assert!(dump.contains(shown), "{shown} in\n{dump}");
+    }
+    assert!(!dump.contains("\"x\"") && !dump.contains("abc"), "{dump}");
+    assert_eq!(dump.matches("Replaced").count(), 1, "{dump}");
+}

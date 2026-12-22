@@ -659,3 +659,60 @@ fn footnotes_are_notes() {
     assert_pdf_ua(&out);
     assert_eq!(dump(&out), "Document Lang=\"en\"\n  P #3\n    Note #2\n");
 }
+
+#[test]
+fn form_controls_have_their_state_as_text() {
+    let out = a11y_pdf_render::pdf::render_html(
+        "<!doctype html><html lang=en><title>T</title>
+         <p><label><input type=checkbox checked> Yes</label>
+         <label><input type=checkbox style='appearance: none'> No</label>
+         <label><input type=radio checked> One</label>
+         <label>Level <input type=range value=70></label>
+         <label>Days <select multiple><option selected>Mon<option>Tue</select></label>
+         <label>Key <input type=password value=secret></label></p>",
+        &Default::default(),
+    )
+    .expect("render");
+    assert!(
+        out.pdf_ua && out.accessibility.is_empty(),
+        "{:?}",
+        out.accessibility
+    );
+    // UTF-16 in hexadecimal, as krilla writes text that is not ASCII.
+    let has = |text: &str| {
+        let hex: String = text.encode_utf16().map(|u| format!("{u:04X}")).collect();
+        let hex = format!("/ActualText<FEFF{hex}>");
+        out.pdf.windows(hex.len()).any(|w| w == hex.as_bytes())
+    };
+    for state in [
+        "\u{2611}",
+        "\u{2610}",
+        "\u{25C9}",
+        "\u{2611} Mon ",
+        "\u{2610} Tue ",
+    ] {
+        assert!(has(state), "{state}");
+    }
+    assert!(out.pdf.windows(4).any(|w| w == b"(70)"));
+    assert!(!out.pdf.windows(6).any(|w| w == b"secret"));
+    let doc = a11y_pdf_model::Document::load(out.pdf).expect("valid");
+    let report = a11y_pdf_check::check(&doc);
+    assert!(report.passed(), "{}", report.to_text());
+}
+
+#[test]
+fn form_controls_without_a_label_are_reported() {
+    let out = a11y_pdf_render::pdf::render_html(
+        "<!doctype html><html lang=en><title>T</title>
+         <p><input name=q><input type=hidden name=h><input name=ok aria-label=Fine>
+         <span aria-hidden=true><input name=decorative></span></p>",
+        &Default::default(),
+    )
+    .expect("render");
+    assert!(out.pdf_ua);
+    let messages: Vec<&str> = out.accessibility.iter().map(|i| &*i.message).collect();
+    assert_eq!(
+        messages,
+        ["form control without a label: add a <label> or aria-label to <input name=\"q\">"]
+    );
+}
