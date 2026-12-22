@@ -299,3 +299,96 @@ fn neither_pdf_a_nor_pdf_ua() {
     assert_eq!(out.pdf_a, None);
     assert_eq!(out.archival_issues, ["the document has no language"]);
 }
+
+#[test]
+fn attached_files() {
+    use a11y_pdf_render::attachments::{Attachment, Relationship};
+    let html = "<!doctype html><html lang=en><title>T</title>
+        <link rel=attachment href='data/sales.csv?v=2' title='Sales data' data-relationship=data>
+        <link rel=attachment href='data:text/plain,hi' download='../../sales.csv' title='Same name'>
+        <link rel=attachment href=gone.csv title=Gone>
+        <link rel=stylesheet href='data:text/css,p{}'>
+        <p>Text</p>";
+    let load = |url: &str| (url == "data/sales.csv?v=2").then(|| b"a,b\n1,2\n".to_vec());
+    let options = |pdf_a| RenderOptions {
+        load: Some(&load),
+        pdf_a,
+        date: Some("2026-12-22".parse().unwrap()),
+        attachments: vec![Attachment {
+            name: "invoice.xml".to_owned(),
+            data: b"<invoice/>".to_vec(),
+            description: Some("The invoice".to_owned()),
+            relationship: Relationship::Source,
+            ..Attachment::default()
+        }],
+        ..RenderOptions::default()
+    };
+    for level in [None, Some(PdfA::A3a), Some(PdfA::A3b), Some(PdfA::A3u)] {
+        let out = render_html(html, &options(level)).expect("render");
+        assert!(out.pdf_ua, "{:?}", out.accessibility);
+        assert!(out.accessibility.is_empty(), "{:?}", out.accessibility);
+        assert_eq!(out.pdf_a, level, "{:?}", out.archival_issues);
+        assert_eq!(out.unloaded_attachments, ["gone.csv"]);
+        for text in [
+            "(sales.csv)",
+            "(sales-2.csv)",
+            "(invoice.xml)",
+            "(Sales data)",
+            "(The invoice)",
+            "/text#2Fcsv",
+            "/text#2Fplain",
+            "/text#2Fxml",
+        ] {
+            assert!(contains(&out.pdf, text), "{level:?}: {text}");
+        }
+        assert!(!contains(&out.pdf, ".."));
+        assert_eq!(
+            contains(&out.pdf, "/AFRelationship/Source"),
+            level.is_some()
+        );
+        // Embedded files have rules of their own (ISO 14289-1, 7.11).
+        let doc = a11y_pdf_model::Document::load(out.pdf).expect("valid");
+        let report = a11y_pdf_check::check(&doc);
+        assert!(report.passed(), "{}", report.to_text());
+        assert_eq!(report.result("ua1-7.11-1").unwrap().checked, 3);
+    }
+    let out = render_html(html, &options(Some(PdfA::A2a))).expect("render");
+    assert!(out.pdf_ua && out.pdf_a.is_none());
+    assert_eq!(
+        out.archival_issues,
+        ["PDF/A-2 does not allow attachments (PDF/A-3 does: 3a, 3b or 3u)"]
+    );
+}
+
+#[test]
+fn an_attachment_without_description_is_a_warning() {
+    let out = render(
+        "<!doctype html><html lang=en><title>T</title><p>Text</p>
+         <link rel=attachment href='data:text/plain,hi' download=a.txt>",
+    );
+    assert!(out.pdf_ua);
+    let messages: Vec<&str> = out.accessibility.iter().map(|i| &*i.message).collect();
+    assert_eq!(
+        messages,
+        ["the attachment \"a.txt\" has no description: add a title to its <link>"]
+    );
+}
+
+#[test]
+fn level_a_of_pdf_a_needs_the_structure_of_all_the_content() {
+    let html = "<!doctype html><html lang=en><title>T</title><p style='opacity: .5'>Faded</p>";
+    let out = render_pdf_a(html);
+    assert!(!out.pdf_ua && out.pdf_a.is_none());
+    assert_eq!(out.archival_issues.len(), 1, "{:?}", out.archival_issues);
+    assert!(out.archival_issues[0].contains("PDF/A-2a"));
+    assert!(!contains(&out.pdf, "pdfaid"));
+    // Level b does not need any structure.
+    let options = RenderOptions {
+        pdf_a: Some(PdfA::A2b),
+        date: Some("2026-12-22".parse().unwrap()),
+        ..RenderOptions::default()
+    };
+    let out = render_html(html, &options).expect("render");
+    assert_eq!(out.pdf_a, Some(PdfA::A2b), "{:?}", out.archival_issues);
+    assert!(!out.pdf_ua);
+}

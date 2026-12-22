@@ -4,6 +4,7 @@ use std::fmt;
 use std::str::FromStr;
 
 use krilla::configure::{Archival, ValidationError};
+use krilla::embed::EmbedError;
 use krilla::metadata::DateTime;
 
 /// A PDF/A level that can be written together with PDF/UA-1.
@@ -47,6 +48,11 @@ impl PdfA {
             PdfA::A3b => "3b",
             PdfA::A3u => "3u",
         }
+    }
+
+    /// Whether it is a level "a", which needs the structure tree.
+    pub(crate) fn is_tagged(self) -> bool {
+        matches!(self, PdfA::A2a | PdfA::A3a)
     }
 
     pub(crate) fn validator(self) -> Archival {
@@ -240,6 +246,12 @@ fn parse_date(s: &str) -> Option<Date> {
 pub(crate) fn archival_issue(e: &ValidationError) -> String {
     match e {
         ValidationError::MissingDocumentDate => "the document has no date".to_owned(),
+        ValidationError::EmbeddedFile(EmbedError::Existence, _) => {
+            "PDF/A-2 does not allow attachments (PDF/A-3 does: 3a, 3b or 3u)".to_owned()
+        }
+        ValidationError::EmbeddedFile(EmbedError::MissingDate, _) => {
+            "the document has no date".to_owned()
+        }
         ValidationError::NoDocumentLanguage => "the document has no language".to_owned(),
         ValidationError::MissingAltText(_) => "a figure has no alternative text".to_owned(),
         ValidationError::MissingAnnotationAltText(_) => "a link has no text or label".to_owned(),

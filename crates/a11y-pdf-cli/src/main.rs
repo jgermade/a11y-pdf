@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use a11y_pdf_render::archival::{Date, PdfA};
+use a11y_pdf_render::attachments::Attachment;
 use a11y_pdf_render::pdf::{RenderOptions, render_html};
 use a11y_pdf_render::tagging::Severity;
 use clap::{Parser, Subcommand, ValueEnum};
@@ -81,6 +82,11 @@ enum Command {
         /// document has no date.
         #[arg(long)]
         date: Option<Date>,
+        /// Attach a file, with an optional description after `=`: `data.csv=Sales data`.
+        /// Can be repeated. Documents attach files with `<link rel="attachment" href="..."
+        /// title="...">` too. Of the PDF/A levels, only 3a, 3b and 3u allow them.
+        #[arg(long, value_name = "FILE[=DESCRIPTION]")]
+        attach: Vec<String>,
         /// Report format, on standard output.
         #[arg(short, long, value_enum, default_value_t = Format::Text)]
         format: Format,
@@ -190,7 +196,26 @@ struct RenderArgs<'a> {
     scripts: bool,
     pdf_a: Option<PdfA>,
     date: Option<Date>,
+    attach: &'a [String],
     format: Format,
+}
+
+/// Reads the file of an `--attach` argument. A file with `=` in its name is found too.
+fn read_attachment(arg: &str) -> Result<Attachment, String> {
+    let (path, description) = match arg.split_once('=') {
+        Some((path, description)) if !Path::new(arg).is_file() => (path, Some(description)),
+        _ => (arg, None),
+    };
+    let data = std::fs::read(path).map_err(|e| format!("cannot read {path}: {e}"))?;
+    Ok(Attachment {
+        name: Path::new(path)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        data,
+        description: description.map(str::to_owned),
+        ..Attachment::default()
+    })
 }
 
 /// The date of a PDF/A document without `--date`: `SOURCE_DATE_EPOCH` (seconds since the
@@ -243,12 +268,20 @@ fn render(args: &RenderArgs) -> ExitCode {
     } else {
         args.date
     };
+    let attachments = match args.attach.iter().map(|a| read_attachment(a)).collect() {
+        Ok(attachments) => attachments,
+        Err(e) => {
+            eprintln!("a11y-pdf: --attach: {e}");
+            return ExitCode::from(2);
+        }
+    };
     let load = |url: &str| load_local(&base, root.as_deref(), url);
     let options = RenderOptions {
         load: Some(&load),
         scripts: args.scripts,
         pdf_a: args.pdf_a,
         date,
+        attachments,
         ..RenderOptions::default()
     };
     let out = match render_html(&html, &options) {
@@ -312,6 +345,9 @@ fn render(args: &RenderArgs) -> ExitCode {
             for url in &out.unloaded_images {
                 eprintln!("  image not loaded: {}", shorten(url));
             }
+            for url in &out.unloaded_attachments {
+                eprintln!("  attachment not loaded: {}", shorten(url));
+            }
             for (url, reason) in &out.fonts.unloaded {
                 eprintln!("  font not loaded: {} ({reason})", shorten(url));
             }
@@ -364,6 +400,7 @@ fn render_report(out: &a11y_pdf_render::pdf::RenderOutput, written: bool) -> Str
         "missing_glyphs": out.missing_glyphs.iter().collect::<String>(),
         "unloaded_stylesheets": out.unloaded_stylesheets,
         "unloaded_images": out.unloaded_images,
+        "unloaded_attachments": out.unloaded_attachments,
         "unloaded_fonts": fonts,
         "script_errors": out.script_errors,
     });
@@ -402,6 +439,7 @@ fn main() -> ExitCode {
             scripts,
             pdf_a,
             date,
+            attach,
             format,
         } => render(&RenderArgs {
             input: &input,
@@ -412,6 +450,7 @@ fn main() -> ExitCode {
             scripts,
             pdf_a,
             date,
+            attach: &attach,
             format,
         }),
     }

@@ -30,13 +30,35 @@ cargo run --release -p a11y-pdf-check --example corpus -- path/to/veraPDF-corpus
 ## PDF/A
 
 `a11y-pdf render --pdf-a 2a` writes a file that is PDF/A (for archiving) as well as
-PDF/UA-1. Levels: 2a, 2b, 2u, 3a, 3b and 3u (attachments, which PDF/A-3 allows, cannot be
-added yet). When the document cannot be PDF/A, the reasons are reported and nothing is
+PDF/UA-1. Levels: 2a, 2b, 2u, 3a, 3b and 3u (PDF/A-3 allows
+[attachments](#attachments)). When the document cannot be PDF/A, the reasons are reported and nothing is
 written.
 
 PDF/A needs a date: `--date`, or else `SOURCE_DATE_EPOCH`, or else now. In the library,
 `RenderOptions::pdf_a` and `RenderOptions::date` (the library never reads the clock).
 CI checks the output with [veraPDF](https://verapdf.org/).
+
+## Attachments
+
+Documents attach files to the PDF with `<link>`, and `--attach` adds more:
+
+```html
+<link rel="attachment" href="sales.csv" title="Sales data" data-relationship="data">
+```
+
+```bash
+a11y-pdf render report.html -o report.pdf --attach "notes.txt=Notes of the meeting"
+```
+
+- `title` describes the file for people. Without one its name is used, with a warning.
+- `download` gives the file another name, and `type` its media type.
+- `data-relationship` is `source`, `data`, `alternative`, `supplement` or `unspecified`
+  (written in PDF/A-3 only).
+- PDF/A-2 does not allow attachments: use `--pdf-a 3a`, `3b` or `3u`.
+- Electronic invoices (Factur-X, ZUGFeRD) also need their own metadata in the PDF, which is
+  not written: attaching the XML is not enough.
+
+In the library, `RenderOptions::attachments`.
 
 ## Scripts
 

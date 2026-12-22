@@ -201,6 +201,7 @@ export async function createRenderer(options = {}) {
       pdfA,
       // PDF/A needs a date; other documents only have the one they are given.
       date = pdfA === undefined ? undefined : new Date(),
+      attachments = [],
     } = opts;
     await loadDefaultFonts();
     if (!x) await instantiate();
@@ -216,9 +217,16 @@ export async function createRenderer(options = {}) {
     for (const [url, data] of Object.entries(resources)) {
       cache.set(resolve(url), data === null ? null : await bytesOf(data));
     }
+    // Attached files go to the module as resources with URLs of their own.
+    const attached = await Promise.all(attachments.map(async (a, i) => {
+      const url = `a11y-attachment:${i}`;
+      cache.set(url, await bytesOf(a.data));
+      const { name, mimeType, description, relationship } = a;
+      return { name, url, mimeType, description, relationship };
+    }));
     const htmlBytes = encoder.encode(html);
     const json = encoder.encode(JSON.stringify({
-      scripts, stylesheets, timeLimitMs, countWork, pdfA, date,
+      scripts, stylesheets, timeLimitMs, countWork, pdfA, date, attachments: attached,
     }));
     let result;
     let round = 1;

@@ -39,6 +39,9 @@ pub enum Severity {
     Warning,
 }
 
+/// The rule of content that is not in the structure tree.
+pub(crate) const UNTAGGED: &str = "ua1-7.1-3";
+
 /// An accessibility problem of the input document, found while rendering.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccessibilityIssue {
@@ -59,7 +62,7 @@ impl AccessibilityIssue {
         }
     }
 
-    fn warning(rule: &'static str, message: impl Into<String>) -> Self {
+    pub(crate) fn warning(rule: &'static str, message: impl Into<String>) -> Self {
         AccessibilityIssue {
             rule,
             severity: Severity::Warning,
@@ -960,7 +963,7 @@ impl<'a> Tagger<'a> {
                 None => "a page-margin box".to_owned(),
             };
             self.issues.push(AccessibilityIssue::error(
-                "ua1-7.1-3",
+                UNTAGGED,
                 format!(
                     "the content of {what} would be missing from the structure tree, \
                      because of its opacity: use colors with alpha instead, or opacity: 1"

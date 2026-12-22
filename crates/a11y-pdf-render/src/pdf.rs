@@ -27,6 +27,7 @@ use krilla::{Data, Document, SerializeSettings};
 use krilla_svg::{SurfaceExt, SvgSettings};
 
 use crate::archival::{Date, PdfA, archival_issue};
+use crate::attachments::{self, Attachment};
 use crate::boxes::{BoxId, BoxKind, BoxTree, Replaced, inline_svg_key};
 use crate::layout::{
     Fragment, FragmentKind, LayoutOptions, PagedLayout, border_widths, layout_document,
@@ -38,7 +39,7 @@ use crate::style::properties::{
 };
 use crate::style::values::Rgba;
 use crate::style::{ComputedStyle, StyleOptions, StyledDocument, style_document};
-use crate::tagging::{AccessibilityIssue, Severity, Tagger};
+use crate::tagging::{AccessibilityIssue, Severity, Tagger, UNTAGGED};
 use crate::text::{FontDb, FontFaceDiagnostics, GlyphRun, LineItem, TextContext};
 
 /// CSS pixels to PDF points.
@@ -58,6 +59,8 @@ pub struct PdfOptions<'a> {
     pub pdf_a: Option<PdfA>,
     /// The creation date. PDF/A needs one.
     pub date: Option<Date>,
+    /// Files to attach, each with a different name.
+    pub attachments: &'a [Attachment],
 }
 
 /// A written PDF.
@@ -90,12 +93,25 @@ pub fn write_pdf(
     crate::with_phase_stack(|| {
         let out = write_pdf_in(doc, tree, layout, options)?;
         // Some errors are only found while painting: the PDF cannot say it is PDF/UA-1.
-        if out.pdf_ua && out.issues.iter().any(|i| i.severity == Severity::Error) {
-            let options = PdfOptions {
-                pdf_ua: false,
-                ..*options
-            };
-            return write_pdf_in(doc, tree, layout, &options);
+        let error = |i: &AccessibilityIssue| i.severity == Severity::Error;
+        let inaccessible = out.issues.iter().any(error);
+        // Level A of PDF/A needs the structure of all the content, but no more than that:
+        // other accessibility errors do not count against it.
+        let untagged = out.issues.iter().any(|i| error(i) && i.rule == UNTAGGED);
+        let not_a = out.pdf_a.filter(|a| a.is_tagged() && untagged);
+        if !(out.pdf_ua && inaccessible) && not_a.is_none() {
+            return Ok(out);
+        }
+        let options = PdfOptions {
+            pdf_ua: options.pdf_ua && !inaccessible,
+            pdf_a: options.pdf_a.filter(|_| not_a.is_none()),
+            ..*options
+        };
+        let mut out = write_pdf_in(doc, tree, layout, &options)?;
+        if let Some(a) = not_a {
+            out.archival_issues.push(format!(
+                "content is missing from the structure tree, which {a} needs (level b or u does not)"
+            ));
         }
         Ok(out)
     })
@@ -304,6 +320,20 @@ fn write(
             painter.tagger.add_annotation(node, order, id);
         }
         pdf_page.finish();
+    }
+    for a in options.attachments {
+        let file = a.to_krilla(options.date.map(Date::to_krilla));
+        // (`None` for a repeated name, which the caller does not give.)
+        let _ = document.embed_file(file);
+        if a.description().is_none() {
+            tagger.issues.push(AccessibilityIssue::warning(
+                "ua1-7.11",
+                format!(
+                    "the attachment \"{}\" has no description: add a title to its <link>",
+                    a.name
+                ),
+            ));
+        }
     }
     document.set_metadata(metadata(doc, tagger.lang(), options.date));
     document.set_outline(tagger.outline());
@@ -2104,6 +2134,9 @@ pub struct RenderOptions<'a> {
     pub pdf_a: Option<PdfA>,
     /// The creation date, written when given. PDF/A needs one.
     pub date: Option<Date>,
+    /// Files to attach, besides those of the document (`<link rel="attachment">`). Of the
+    /// PDF/A levels, only 3a, 3b and 3u allow them.
+    pub attachments: Vec<Attachment>,
 }
 
 /// What [`render_html`] produced and what it could not use.
@@ -2121,6 +2154,8 @@ pub struct RenderOutput {
     pub unloaded_images: Vec<String>,
     /// Style sheets that could not be loaded.
     pub unloaded_stylesheets: Vec<String>,
+    /// Attachments of the document that could not be loaded.
+    pub unloaded_attachments: Vec<String>,
     /// Whether the PDF was written (and validated) as PDF/UA-1.
     pub pdf_ua: bool,
     /// The PDF/A level the PDF was written (and validated) as.
@@ -2274,6 +2309,8 @@ fn render_html_in(html: &str, options: &RenderOptions) -> Result<RenderOutput, S
     layout_margin_boxes(&doc, &mut tree, &mut layout, &mut text, &layout_options);
     layout.unfonted = std::mem::take(&mut text.unfonted);
     let missing_glyphs = missing_glyphs(&layout);
+    let (attachments, unloaded_attachments) =
+        attachments::collect(&doc.document, &options.attachments, &load);
     let out = write_pdf(
         &doc,
         &tree,
@@ -2283,9 +2320,11 @@ fn render_html_in(html: &str, options: &RenderOptions) -> Result<RenderOutput, S
             pdf_ua: true,
             pdf_a: options.pdf_a,
             date: options.date,
+            attachments: &attachments,
         },
     )?;
     Ok(RenderOutput {
+        unloaded_attachments,
         pdf: out.pdf,
         pdf_ua: out.pdf_ua,
         pdf_a: out.pdf_a,
@@ -2486,7 +2525,7 @@ fn decode_base64(s: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-fn percent_decode(s: &str) -> Vec<u8> {
+pub(crate) fn percent_decode(s: &str) -> Vec<u8> {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
