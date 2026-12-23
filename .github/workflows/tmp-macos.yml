@@ -1,0 +1,20 @@
+name: Temporary check of the arm64 macOS build
+on:
+  push:
+    branches: [claude/release-macos]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+      - run: cargo build --release --locked -p a11y-pdf-cli --target aarch64-apple-darwin
+      - run: |
+          bin=target/aarch64-apple-darwin/release/a11y-pdf
+          file "$bin"
+          test "$(lipo -archs "$bin")" = arm64
+          codesign --verify --verbose "$bin"
