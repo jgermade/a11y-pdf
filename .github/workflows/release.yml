@@ -3,7 +3,11 @@ name: Release
 # Run by hand from the Actions tab, on main. Bumps the workspace version in Cargo.toml
 # (patch, minor or major; `current` keeps it), commits the bump to main, then builds the
 # `a11y-pdf` command-line binary for each platform from that commit and publishes a GitHub
-# release `v<version>` with the archives and their SHA-256 sums.
+# release `v<version>` with the archives and their SHA-256 sums, and the archives of the npm packages (packages/).
+#
+# It ends by sending the packages to npm, unless the release is a draft: with trusted publishing (the OIDC token of
+# the job, no npm secret) and as staged versions, which are public only when a maintainer approves them on npm with
+# their second factor. Each package needs this workflow as its trusted publisher (npm: Settings > Trusted publishing).
 
 on:
   workflow_dispatch:
@@ -85,7 +89,7 @@ jobs:
               f.write(lock)
           PY
             cargo metadata --locked --format-version 1 >/dev/null
-            # the npm packages have the version of the workspace (npm.yml publishes them)
+            # the npm packages have the version of the workspace (job `npm` below)
             for package in packages/*/; do
               (cd "$package" && npm version "$version" --no-git-tag-version --allow-same-version >/dev/null)
             done
@@ -158,8 +162,41 @@ jobs:
             a11y-pdf-*.sha256
           if-no-files-found: error
 
+  packages:
+    needs: version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.version.outputs.sha }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - run: packages/render-wasm/build.sh
+      - run: packages/checker/build.sh
+      - run: npm test
+        working-directory: packages/render-wasm
+      - run: npm test
+        working-directory: packages/checker
+      - name: Pack
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          mkdir npm-packages
+          for package in packages/*/; do
+            test "$(jq -r .version "$package/package.json")" = "$VERSION"
+            cp LICENSE NOTICE.md "$package"
+            npm pack "./$package" --pack-destination npm-packages
+          done
+          ls -l npm-packages
+      - uses: actions/upload-artifact@v4
+        with:
+          name: npm-packages
+          path: npm-packages/
+          if-no-files-found: error
+
   release:
-    needs: [version, build]
+    needs: [version, build, packages]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -188,3 +225,33 @@ jobs:
           NOTES
           ls -l dist
           gh release create "v$VERSION" dist/* --target "$SHA" --title "v$VERSION" --notes-file notes.md ${{ inputs.draft && '--draft' || '' }}
+
+  # One job for each package: if one fails, it runs again alone
+  npm:
+    if: ${{ !inputs.draft }}
+    needs: [version, release]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    strategy:
+      fail-fast: false
+      matrix:
+        package: [checker, render-wasm]
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      - uses: actions/download-artifact@v4
+        with:
+          name: npm-packages
+          path: npm-packages
+      # `npm stage` needs npm 11.15 or later
+      - run: npm install --global npm@^11.15.0
+      - name: Send to npm, to be approved there
+        env:
+          ARCHIVE: a11y-pdf-${{ matrix.package }}-${{ needs.version.outputs.version }}.tgz
+        run: |
+          npm stage publish "./npm-packages/$ARCHIVE" --access public
+          echo "\`$ARCHIVE\` waits for approval on npm (Staged Packages)" >> "$GITHUB_STEP_SUMMARY"
