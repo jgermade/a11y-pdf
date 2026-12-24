@@ -133,6 +133,8 @@ pub struct GlyphRun {
     pub font: Blob<u8>,
     /// Index of the font in a collection file.
     pub font_index: u32,
+    /// The axes of a variable font that are not at their default, as `wght` for its weight.
+    pub variations: Vec<([u8; 4], f32)>,
     /// Font size in pixels.
     pub font_size: f32,
     /// Whether bold must be synthesized (the font is lighter than asked for).
@@ -1157,6 +1159,10 @@ fn glyph_run(
         id: BoxId(style.brush.0),
         font: font.data.clone(),
         font_index: font.index,
+        variations: synthesis
+            .variation_settings()
+            .map(|(tag, value)| (tag.to_bytes(), value))
+            .collect(),
         font_size: r.font_size(),
         synthetic_bold: synthesis.embolden(),
         synthetic_skew: synthesis.skew(),
