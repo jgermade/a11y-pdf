@@ -1,7 +1,7 @@
 # @a11y-pdf/render-wasm
 
 HTML and CSS to accessible PDF (PDF/UA-1), in the browser and in Node: the
-[a11y-pdf](../../README.md) renderer compiled to WebAssembly, with its scripts support
+[a11y-pdf](https://github.com/jgermade/a11y-pdf/blob/main/README.md) renderer compiled to WebAssembly, with its scripts support
 (QuickJS) and the PDF/UA checks it reports.
 
 ```js
@@ -16,9 +16,12 @@ if (!report.pdfUa) console.warn(report.accessibility);
 const url = URL.createObjectURL(new Blob([pdf], { type: "application/pdf" }));
 ```
 
-Not published yet (`"private": true`). Build it from the repository with
-`packages/render-wasm/build.sh` (needs Rust with the `wasm32-unknown-unknown` target
-and clang), then `npm test`.
+```bash
+npm install @a11y-pdf/render-wasm
+```
+
+To build it from the repository: `packages/render-wasm/build.sh` (needs Rust with the `wasm32-unknown-unknown` target and clang), then
+`npm test`.
 
 ## In a worker
 
