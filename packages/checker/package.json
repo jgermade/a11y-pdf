@@ -1,13 +1,26 @@
 {
   "name": "@a11y-pdf/checker",
-  "version": "0.2.1",
-  "private": true,
+  "version": "0.3.0",
   "publishConfig": {
     "access": "public"
   },
   "description": "Checks the accessibility of PDF files (PDF/UA-1 and PDF/UA-2), in the browser and in Node",
   "license": "MIT",
-  "repository": "github:jgermade/a11y-pdf",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/jgermade/a11y-pdf.git",
+    "directory": "packages/checker"
+  },
+  "homepage": "https://github.com/jgermade/a11y-pdf/tree/main/packages/checker#readme",
+  "keywords": [
+    "pdf",
+    "accessibility",
+    "a11y",
+    "pdf-ua",
+    "wcag",
+    "validator",
+    "wasm"
+  ],
   "type": "module",
   "exports": {
     ".": {
@@ -19,7 +32,8 @@
   "files": [
     "index.js",
     "index.d.ts",
-    "a11y_pdf_checker.wasm"
+    "a11y_pdf_checker.wasm",
+    "NOTICE.md"
   ],
   "engines": {
     "node": ">=20"

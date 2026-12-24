@@ -1,7 +1,7 @@
 # @a11y-pdf/checker
 
 Checks the accessibility of PDF files, in the browser and in Node: the
-[a11y-pdf](../../README.md) checker for PDF/UA-1 and PDF/UA-2, compiled to WebAssembly. It
+[a11y-pdf](https://github.com/jgermade/a11y-pdf/blob/main/README.md) checker for PDF/UA-1 and PDF/UA-2, compiled to WebAssembly. It
 takes any PDF, whatever made it. The file is checked where the code runs, and is not sent
 anywhere.
 
@@ -20,8 +20,11 @@ if (!report.passed) {
 `pdf` is the bytes (`ArrayBuffer`, `Uint8Array`, a Node `Buffer`), a `Blob` or a `File` from
 an `<input type="file">`, a `Response`, or a `URL` (in Node, also a `file:` one).
 
-Not published yet (`"private": true`). Build it from the repository with
-`packages/checker/build.sh` (needs Rust with the `wasm32-unknown-unknown` target), then
+```bash
+npm install @a11y-pdf/checker
+```
+
+To build it from the repository: `packages/checker/build.sh` (needs Rust with the `wasm32-unknown-unknown` target), then
 `npm test`.
 
 ## The standard
@@ -72,4 +75,4 @@ The module is 4.1 MiB, 1.7 MiB with gzip: serve it compressed.
 
 MIT. The rule numbering comes from the veraPDF validation profiles, and the failure
 conditions from the Matterhorn Protocol 1.1, both under CC BY 4.0: see
-[`NOTICE.md`](../../NOTICE.md).
+[`NOTICE.md`](https://github.com/jgermade/a11y-pdf/blob/main/NOTICE.md).

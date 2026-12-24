@@ -85,6 +85,10 @@ jobs:
               f.write(lock)
           PY
             cargo metadata --locked --format-version 1 >/dev/null
+            # the npm packages have the version of the workspace (npm.yml publishes them)
+            for package in packages/*/; do
+              (cd "$package" && npm version "$version" --no-git-tag-version --allow-same-version >/dev/null)
+            done
             git config user.name "github-actions[bot]"
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
             git commit -am "Version $version"
