@@ -5,9 +5,8 @@ name: Release
 # `a11y-pdf` command-line binary for each platform from that commit and publishes a GitHub
 # release `v<version>` with the archives and their SHA-256 sums, and the archives of the npm packages (packages/).
 #
-# It ends by sending the packages to npm, unless the release is a draft: with trusted publishing (the OIDC token of
-# the job, no npm secret) and as staged versions, which are public only when a maintainer approves them on npm with
-# their second factor. Each package needs this workflow as its trusted publisher (npm: Settings > Trusted publishing).
+# It ends by publishing the packages on npm, unless the release is a draft: with trusted publishing (the OIDC token of
+# the job, no npm secret). Each package needs this workflow as its trusted publisher (npm: Settings > Trusted publishing).
 
 on:
   workflow_dispatch:
@@ -247,11 +246,9 @@ jobs:
         with:
           name: npm-packages
           path: npm-packages
-      # `npm stage` needs npm 11.15 or later
+      # trusted publishing needs npm 11.5.1 or later
       - run: npm install --global npm@^11.15.0
-      - name: Send to npm, to be approved there
+      - name: Publish on npm
         env:
           ARCHIVE: a11y-pdf-${{ matrix.package }}-${{ needs.version.outputs.version }}.tgz
-        run: |
-          npm stage publish "./npm-packages/$ARCHIVE" --access public
-          echo "\`$ARCHIVE\` waits for approval on npm (Staged Packages)" >> "$GITHUB_STEP_SUMMARY"
+        run: npm publish "./npm-packages/$ARCHIVE" --access public
