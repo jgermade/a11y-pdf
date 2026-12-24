@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "a11y-pdf-check"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "a11y-pdf-model",
  "a11y-pdf-testkit",
@@ -15,7 +15,7 @@ dependencies = [
 
 [[package]]
 name = "a11y-pdf-check-wasm"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "a11y-pdf-check",
  "a11y-pdf-model",
@@ -26,7 +26,7 @@ dependencies = [
 
 [[package]]
 name = "a11y-pdf-cli"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "a11y-pdf-check",
  "a11y-pdf-model",
@@ -37,11 +37,11 @@ dependencies = [
 
 [[package]]
 name = "a11y-pdf-fonts"
-version = "0.3.1"
+version = "0.3.2"
 
 [[package]]
 name = "a11y-pdf-model"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "a11y-pdf-testkit",
  "hayro-interpret",
@@ -52,7 +52,7 @@ dependencies = [
 
 [[package]]
 name = "a11y-pdf-render"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "a11y-pdf-check",
  "a11y-pdf-fonts",
@@ -76,11 +76,11 @@ dependencies = [
 
 [[package]]
 name = "a11y-pdf-testkit"
-version = "0.3.1"
+version = "0.3.2"
 
 [[package]]
 name = "a11y-pdf-wasm"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "a11y-pdf-render",
  "serde",
@@ -1136,7 +1136,7 @@ checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 
 [[package]]
 name = "pac-runner"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "a11y-pdf-check",
  "a11y-pdf-model",
@@ -1616,7 +1616,7 @@ checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 
 [[package]]
 name = "script-fuzz"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "a11y-pdf-render",
  "clap",
@@ -2106,7 +2106,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "wasm-check"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "a11y-pdf-render",
 ]
@@ -2250,7 +2250,7 @@ dependencies = [
 
 [[package]]
 name = "wpt-runner"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "a11y-pdf-render",
  "clap",

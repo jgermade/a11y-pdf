@@ -5,7 +5,7 @@ members = ["crates/*", "tools/*"]
 exclude = ["tools/script-corpus"]
 
 [workspace.package]
-version = "0.3.1"
+version = "0.3.2"
 edition = "2024"
 rust-version = "1.96"
 repository = "https://github.com/jgermade/a11y-pdf"
