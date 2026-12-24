@@ -164,10 +164,11 @@ included (QuickJS is C: the build needs clang).
 [`packages/render-wasm`](packages/render-wasm/README.md) is `@a11y-pdf/render-wasm`, an ES
 module for browsers (main thread or a worker) and Node, with types. It loads the fonts
 on the first render instead of bundling them, and fetches the resources a document
-links to between renders. Not published yet.
+links to between renders: `npm install @a11y-pdf/render-wasm`.
 
 [`packages/checker`](packages/checker/README.md) is `@a11y-pdf/checker`: only the checker, for
-any PDF, in browsers and Node. It needs no fonts and no scripts engine. Not published yet.
+any PDF, in browsers and Node. It needs no fonts and no scripts engine:
+`npm install @a11y-pdf/checker`.
 
 `tools/wasm-check` is a minimal module around the renderer, without `wasm-bindgen`, and
 a Node runner:
