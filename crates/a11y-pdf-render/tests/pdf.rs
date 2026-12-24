@@ -225,6 +225,38 @@ fn contains(pdf: &[u8], text: &str) -> bool {
     pdf.windows(text.len()).any(|w| w == text.as_bytes())
 }
 
+#[test]
+fn variable_fonts_are_drawn_at_the_weight_asked_for() {
+    const FONT: &[u8] = include_bytes!("fixtures/mono-variable.woff2");
+    // As Google Fonts does: a rule for each weight, with the same file.
+    let load = |url: &str| (url == "v.woff2").then(|| FONT.to_vec());
+    let options = RenderOptions {
+        load: Some(&load),
+        ..RenderOptions::default()
+    };
+    let render = |body: &str| {
+        let html = format!(
+            "<!doctype html><html lang=en><title>T</title><style>
+             @font-face {{ font-family: V; font-weight: 400; src: url(v.woff2) }}
+             @font-face {{ font-family: V; font-weight: 700; src: url(v.woff2) }}
+             body {{ font-family: V }}</style>{body}"
+        );
+        let out = render_html(&html, &options).expect("render");
+        assert!(out.fonts.unloaded.is_empty(), "{:?}", out.fonts.unloaded);
+        let doc = a11y_pdf_model::Document::load(out.pdf.clone()).expect("our model reads it");
+        let report = a11y_pdf_check::check(&doc);
+        assert!(report.passed(), "{}", report.to_text());
+        out.pdf
+    };
+    let embedded = |pdf: &[u8]| {
+        pdf.windows(11)
+            .filter(|w| *w == b"/FontFile2 " || *w == b"/FontFile3 ")
+            .count()
+    };
+    assert_eq!(embedded(&render("<p>iW ab</p><p>iW ab</p>")), 1);
+    assert_eq!(embedded(&render("<p>iW ab</p><p><b>iW ab</b></p>")), 2);
+}
+
 const TABLE: &str = "<!doctype html><html lang=en><title>T</title><h1>H</h1>
     <table><tr><th>A<th>B<tr><td>1<td>2</table>";
 

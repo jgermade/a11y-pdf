@@ -23,7 +23,7 @@ use krilla::page::{NumberingStyle, PageLabel, PageSettings};
 use krilla::paint::{Fill, FillRule, Stroke, StrokeDash};
 use krilla::surface::Surface;
 use krilla::tagging::ArtifactType;
-use krilla::text::{Font, GlyphId, KrillaGlyph};
+use krilla::text::{Font, GlyphId, KrillaGlyph, Tag};
 use krilla::{Data, Document, SerializeSettings};
 use krilla_svg::{SurfaceExt, SvgSettings};
 
@@ -963,9 +963,12 @@ struct Layer<'f> {
     artifact: bool,
 }
 
+/// A font as it is embedded: the file, the index in it, and the axes of a variable font.
+type FontKey = (u64, u32, Vec<([u8; 4], u32)>);
+
 struct Painter<'a, 't> {
     tree: &'a BoxTree,
-    fonts: HashMap<(u64, u32), Option<Font>>,
+    fonts: HashMap<FontKey, Option<Font>>,
     images: Option<&'a HashMap<String, LoadedImage>>,
     tagger: &'t mut Tagger<'a>,
     /// Inside a repeated copy: everything is an artifact.
@@ -1219,10 +1222,22 @@ fn stroke_line(
 impl Painter<'_, '_> {
     fn font(&mut self, run: &GlyphRun) -> Option<Font> {
         self.fonts
-            .entry((run.font.id(), run.font_index))
+            .entry((
+                run.font.id(),
+                run.font_index,
+                run.variations
+                    .iter()
+                    .map(|(tag, value)| (*tag, value.to_bits()))
+                    .collect(),
+            ))
             .or_insert_with(|| {
                 let data: Arc<dyn AsRef<[u8]> + Send + Sync> = Arc::new(run.font.clone());
-                Font::new(Data::from(data), run.font_index)
+                let variations: Vec<_> = run
+                    .variations
+                    .iter()
+                    .map(|(tag, value)| (Tag::new(tag), *value))
+                    .collect();
+                Font::new_variable(Data::from(data), run.font_index, &variations)
             })
             .clone()
     }
