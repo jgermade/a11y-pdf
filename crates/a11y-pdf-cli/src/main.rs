@@ -435,6 +435,7 @@ fn render_report(out: &a11y_pdf_render::pdf::RenderOutput, written: bool) -> Str
         "issues": issues,
         "archival_issues": out.archival_issues,
         "missing_glyphs": out.missing_glyphs.iter().collect::<String>(),
+        "lost_text": out.lost_text,
         "unloaded_stylesheets": out.unloaded_stylesheets,
         "unloaded_images": out.unloaded_images,
         "fields": out.fields,

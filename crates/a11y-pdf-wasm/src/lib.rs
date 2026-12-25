@@ -112,6 +112,7 @@ pub fn report(out: &a11y_pdf_render::pdf::RenderOutput, missing: &[String]) -> s
         "archivalIssues": out.archival_issues,
         "scriptErrors": out.script_errors,
         "missingGlyphs": out.missing_glyphs.iter().collect::<String>(),
+        "lostText": out.lost_text,
         "unloadedImages": out.unloaded_images,
         "unloadedStylesheets": out.unloaded_stylesheets,
         "fields": out.fields,

@@ -326,6 +326,13 @@ impl BoxTree {
         self.margin_boxes.get(&id).copied()
     }
 
+    /// The page-margin boxes, in the order they were added.
+    pub fn margin_box_ids(&self) -> Vec<BoxId> {
+        let mut ids: Vec<BoxId> = self.margin_boxes.keys().copied().collect();
+        ids.sort();
+        ids
+    }
+
     /// Copies the subtree of a running element for a page-margin box, as an in-flow
     /// block (`position: static`); returns the copy of `id`, detached.
     pub fn copy_running(&mut self, id: BoxId) -> BoxId {

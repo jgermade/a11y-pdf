@@ -15,6 +15,7 @@ pub mod css;
 pub mod dom;
 pub mod forms;
 pub mod layout;
+pub mod lost_text;
 pub mod pdf;
 #[cfg(feature = "scripts")]
 pub mod script;

@@ -519,6 +519,11 @@ fn render_pages(root: &Path, path: &str, print: bool) -> Result<Vec<Pixmap>, Str
             eprintln!("{path}: {e}");
         }
     }
+    if std::env::var_os("WPT_LOST_TEXT").is_some() {
+        for t in &out.lost_text {
+            eprintln!("{path}: lost text: {t}");
+        }
+    }
     let pages = rasterize(out.pdf)?;
     // `<meta name="reftest-pages">` picks the pages to compare.
     let selected = tags(&html, "meta").into_iter().find_map(|tag| {
