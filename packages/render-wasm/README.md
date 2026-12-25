@@ -99,7 +99,7 @@ lists, check boxes and radio buttons can be filled in; `report.fields` is how ma
 
 `render` resolves to `{ pdf, report }`: `pdf` is a `Uint8Array`; `report` has `pages`,
 `pdfUa`, `accessibility` (issues with their PDF/UA rule), `pdfA`, `archivalIssues`,
-`scriptErrors`, `missingGlyphs`, `unloadedImages`, `unloadedStylesheets`,
+`scriptErrors`, `missingGlyphs`, `lostText`, `unloadedImages`, `unloadedStylesheets`,
 `unloadedAttachments`, `unloadedFonts`, `fields`, `unfillable`, `missing` and `rounds`. See `index.d.ts`.
 
 ## Limits

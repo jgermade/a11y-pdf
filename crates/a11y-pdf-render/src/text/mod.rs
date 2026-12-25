@@ -214,7 +214,7 @@ impl TextContext {
 
 /// Whether a character of paragraph text needs a glyph (not white space, a control or
 /// format character, or the placeholder of an atomic inline).
-fn is_drawn_char(c: char) -> bool {
+pub(crate) fn is_drawn_char(c: char) -> bool {
     !c.is_whitespace()
         && !c.is_control()
         && !matches!(c, OBJECT | '\u{ad}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'

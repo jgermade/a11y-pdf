@@ -368,6 +368,26 @@ impl<'a> Tagger<'a> {
                 ),
             ));
         }
+        let lost = crate::lost_text::lost_text(self.doc, self.tree, self.layout);
+        if !lost.is_empty() {
+            const SHOWN: usize = 5;
+            let mut list: Vec<String> = lost
+                .iter()
+                .take(SHOWN)
+                .map(|t| format!("\"{}\"", shorten(t)))
+                .collect();
+            if lost.len() > SHOWN {
+                list.push(format!("and {} more", lost.len() - SHOWN));
+            }
+            self.issues.push(AccessibilityIssue::error(
+                "wcag-1.3.1",
+                format!(
+                    "text missing from the PDF, by a fault of the renderer and not of the \
+                     document: {}",
+                    list.join(", ")
+                ),
+            ));
+        }
         if self.nodes[0].lang.is_none() {
             self.issues.push(AccessibilityIssue::error(
                 "ua1-7.2-34",

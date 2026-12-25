@@ -103,6 +103,11 @@ export interface RenderReport {
   scriptErrors: string[];
   /** Characters no font has a glyph for. */
   missingGlyphs: string;
+  /**
+   * Text of the document that is not in the PDF, by a fault of the renderer: the PDF is
+   * then not PDF/UA.
+   */
+  lostText: string[];
   unloadedImages: string[];
   unloadedStylesheets: string[];
   /** The number of fillable fields, when they were asked for. */

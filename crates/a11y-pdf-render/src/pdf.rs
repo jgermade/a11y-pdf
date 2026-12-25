@@ -2434,6 +2434,9 @@ pub struct RenderOutput {
     pub pages: usize,
     /// Characters no font had.
     pub missing_glyphs: Vec<char>,
+    /// Text of the document that is not in the PDF, by a bug or a limit of the renderer:
+    /// see [`crate::lost_text`].
+    pub lost_text: Vec<String>,
     /// `@font-face` fonts that could not be loaded.
     pub fonts: FontFaceDiagnostics,
     /// Image URLs that could not be loaded or decoded.
@@ -2634,6 +2637,7 @@ fn render_html_in(html: &str, options: &RenderOptions) -> Result<RenderOutput, S
         unfillable,
         pages: layout.pages.len(),
         missing_glyphs,
+        lost_text: crate::lost_text::lost_text(&doc, &tree, &layout),
         fonts: font_faces,
         unloaded_images,
         unloaded_stylesheets: doc.diagnostics.unloaded_stylesheets.clone(),

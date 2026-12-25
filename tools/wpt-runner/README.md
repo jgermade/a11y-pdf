@@ -44,5 +44,7 @@ cargo run --release -p wpt-runner -- --update
 - `--artifacts <dir>`: the pages of failing tests and of their references as PNG files.
 - `--jobs <n>`, `--timeout <seconds>`.
 - `--no-scripts`: do not run the tests' scripts (the expectations assume they run).
+- `WPT_LOST_TEXT=1` (environment): print the text that the renderer lost, by test, on
+  standard error. There should be none.
 - `WPT_SCRIPT_ERRORS=1` (environment): print the uncaught exceptions of the tests'
   scripts, by test, on standard error.
